@@ -46,6 +46,74 @@ pub enum GraphicsProtocol {
     HalfBlock,
 }
 
+/// Running in Windows Terminal: `WT_SESSION`, which it sets in its own tabs,
+/// or (Windows) a console window owned by `WindowsTerminal.exe`. A program
+/// started outside it — the Start menu shortcut, a double-click — reaches it
+/// through the default-terminal handoff, which sets no `WT_SESSION`
+/// (microsoft/terminal#13392), and drew half-blocks. Cached.
+pub fn in_windows_terminal() -> bool {
+    static CACHED: OnceLock<bool> = OnceLock::new();
+    *CACHED.get_or_init(|| std::env::var_os("WT_SESSION").is_some() || console_owned_by_windows_terminal())
+}
+
+#[cfg(windows)]
+fn console_owned_by_windows_terminal() -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStringExt;
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAncestor(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        fn GetWindowThreadProcessId(hwnd: *mut c_void, pid: *mut u32) -> u32;
+        fn IsWindowVisible(hwnd: *mut c_void) -> i32;
+    }
+    extern "system" {
+        fn GetConsoleWindow() -> *mut c_void;
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn QueryFullProcessImageNameW(process: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+    const GA_ROOTOWNER: u32 = 3;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    // Under ConPTY the console window is a hidden pseudo window that Windows
+    // Terminal makes its own (owner) window — after the default-terminal
+    // handoff, a moment AFTER Keet starts: checked once, every few launches
+    // drew half-blocks. So a hidden window nobody owns yet is asked again for
+    // up to `WAIT`. A visible one is the old console host's own (nothing to
+    // wait for), and a terminal that names itself (TERM, TERM_PROGRAM: VS
+    // Code, WezTerm, ssh) is not waited for either.
+    const WAIT: std::time::Duration = std::time::Duration::from_millis(300);
+    let named = std::env::var_os("TERM").is_some() || std::env::var_os("TERM_PROGRAM").is_some();
+    let start = std::time::Instant::now();
+    unsafe {
+        let console = GetConsoleWindow();
+        if console.is_null() { return false; }
+        let owner = loop {
+            let owner = GetAncestor(console, GA_ROOTOWNER);
+            if !owner.is_null() && owner != console { break owner; }
+            if named || IsWindowVisible(console) != 0 || start.elapsed() >= WAIT { return false; }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        let mut pid = 0u32;
+        if GetWindowThreadProcessId(owner, &mut pid) == 0 || pid == 0 { return false; }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() { return false; }
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(process);
+        ok && is_windows_terminal_exe(&std::ffi::OsString::from_wide(&buf[..len as usize]).to_string_lossy())
+    }
+}
+
+#[cfg(not(windows))]
+fn console_owned_by_windows_terminal() -> bool { false }
+
+/// The image path is Windows Terminal's (release, Preview and Canary alike).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn is_windows_terminal_exe(path: &str) -> bool {
+    path.rsplit(['\\', '/']).next().is_some_and(|f| f.eq_ignore_ascii_case("WindowsTerminal.exe"))
+}
+
 /// Detect once per process. Cheap env var reads, cached for later.
 pub fn detect_protocol() -> GraphicsProtocol {
     static CACHED: OnceLock<GraphicsProtocol> = OnceLock::new();
@@ -65,7 +133,7 @@ pub fn detect_protocol() -> GraphicsProtocol {
             term.as_deref(),
             std::env::var("KITTY_WINDOW_ID").is_ok(),
             lc_terminal.as_deref(),
-            std::env::var("WT_SESSION").is_ok(),
+            in_windows_terminal(),
             cfg!(windows),
         )
     })
@@ -1128,4 +1196,13 @@ mod viz_sixel_tests {
         assert_eq!(protocol_from_env(None, Some("xterm-kitty"), false, None, false, false), GraphicsProtocol::Kitty);
     }
 
+
+    #[test]
+    fn windows_terminal_is_known_by_its_image_name() {
+        assert!(is_windows_terminal_exe(r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.22.0_x64__8wekyb3d8bbwe\WindowsTerminal.exe"));
+        assert!(is_windows_terminal_exe(r"C:\x\windowsterminal.EXE"));
+        assert!(!is_windows_terminal_exe(r"C:\Windows\System32\conhost.exe"));
+        assert!(!is_windows_terminal_exe(r"C:\x\NotWindowsTerminal.exe"));
+        assert!(!is_windows_terminal_exe(""));
+    }
 }

@@ -596,7 +596,7 @@ thread_local! {
 /// (see `Player::draw_status`, which starts a fresh alternate screen there
 /// when the window changes size).
 pub fn sixel_survives_clear() -> bool {
-    sixel_survives_clear_with(crate::cover::detect_protocol(), std::env::var_os("WT_SESSION").is_some())
+    sixel_survives_clear_with(crate::cover::detect_protocol(), crate::cover::in_windows_terminal())
 }
 
 fn sixel_survives_clear_with(protocol: crate::cover::GraphicsProtocol, windows_terminal: bool) -> bool {

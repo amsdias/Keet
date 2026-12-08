@@ -2451,13 +2451,13 @@ static SIXEL_CELL: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::ne
 /// else Windows Terminal's virtual cell, else the floor. Never queried from
 /// the terminal (its reply would arrive as keystrokes).
 pub(crate) fn sixel_cell() -> (usize, usize) {
-    *SIXEL_CELL.get_or_init(|| sixel_cell_for(None, std::env::var_os("WT_SESSION").is_some()))
+    *SIXEL_CELL.get_or_init(|| sixel_cell_for(None, crate::cover::in_windows_terminal()))
 }
 
 /// Settle `sixel_cell` at startup with the configured size, if any. Call
 /// before the first image is sized.
 pub(crate) fn set_sixel_cell(configured: Option<(usize, usize)>) {
-    let _ = SIXEL_CELL.set(sixel_cell_for(configured, std::env::var_os("WT_SESSION").is_some()));
+    let _ = SIXEL_CELL.set(sixel_cell_for(configured, crate::cover::in_windows_terminal()));
 }
 
 /// Pure core of `sixel_cell`.
