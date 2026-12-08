@@ -19,7 +19,10 @@ runs:
         # Cargo.toml's version (the release workflow writes the tag into it),
         # less any pre-release suffix: an MSI version is numbers only.
         $version = (Select-String -Path Cargo.toml -Pattern '^version = "([^"]+)"').Matches[0].Groups[1].Value -replace '-.*$', ''
-        & $wix build wix/keet.wxs -arch x64 -d "Version=$version" -d "Bin=${{ inputs.bin }}" -o "${{ inputs.out }}" -pdbtype none
+        # The install dialogs (wix/keet.wxs's UI), pinned with WiX itself.
+        & $wix extension add WixToolset.UI.wixext/5.0.2
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        & $wix build wix/keet.wxs -ext WixToolset.UI.wixext -arch x64 -d "Version=$version" -d "Bin=${{ inputs.bin }}" -o "${{ inputs.out }}" -pdbtype none
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
         # The ICE checks (per-user rules, component rules) Windows Installer ships.
         & $wix msi validate "${{ inputs.out }}"

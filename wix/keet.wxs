@@ -3,7 +3,8 @@
   The Windows installer: per user (no admin prompt), into %LOCALAPPDATA%\Programs\Keet,
   with `keet` on the user's PATH and a Start menu shortcut. Uninstalling removes all of it.
   Built by .github/actions/windows-msi (WiX 5):
-    wix build wix/keet.wxs -arch x64 -d Version=2.0.4 -d Bin=path\to\keet.exe -o keet.msi
+    wix extension add WixToolset.UI.wixext/5.0.2
+    wix build wix/keet.wxs -ext WixToolset.UI.wixext -arch x64 -d Version=2.0.4 -d Bin=path\to\keet.exe -o keet.msi
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <!-- The UpgradeCode ties every version together (upgrades, winget): never change it. -->
@@ -16,6 +17,44 @@
     <Property Id="ARPPRODUCTICON" Value="keet.ico" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/amsdias/Keet" />
     <Property Id="ARPHELPLINK" Value="https://github.com/amsdias/Keet/issues" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <!-- Welcome, ready, progress, finish: WiX's own dialogs (WixToolset.UI.wixext,
+         pinned with WiX in .github/actions/windows-msi), without the licence page the
+         stock sets open with: the AGPL is not an agreement to accept. Without a UI
+         the installer closed when done, saying nothing. A silent install (winget's
+         /quiet) shows none of it. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALTEXT"
+              Value="Start Keet from the Start menu, or type keet in a terminal." />
+    <UI Id="KeetUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+      <DialogRef Id="VerifyReadyDlg" />
+      <DialogRef Id="MaintenanceWelcomeDlg" />
+      <DialogRef Id="MaintenanceTypeDlg" />
+
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="1" Condition="NOT Installed" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" Order="2" Condition="Installed" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+    </UI>
+    <UIRef Id="WixUI_Common" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsDir" Name="Programs">
