@@ -49,7 +49,7 @@ fn format(layout: (u16, u16), rate: u32, channels: u16) -> WaveFormat {
     WaveFormat::new(
         layout.0 as usize,
         layout.1 as usize,
-        &SampleType::Int,
+        SampleType::Int,
         rate as usize,
         channels as usize,
         None,
@@ -117,7 +117,7 @@ pub fn exclusive_report(device_id: &str, channels: u16) -> Vec<String> {
             };
             let checks: Vec<Check> = LAYOUTS
                 .iter()
-                .map(|&l| match client.is_supported(&format(l, rate, channels), &wasapi::ShareMode::Exclusive) {
+                .map(|&l| match client.is_supported(&format(l, rate, channels), wasapi::ShareMode::Exclusive) {
                     Ok(_) => Check::Ok,
                     Err(e) => match client.is_supported_exclusive_with_quirks(&format(l, rate, channels)) {
                         Ok(_) => Check::OkWithQuirks,
@@ -310,7 +310,7 @@ fn open(id: &str, rate: u32, channels: u16, layout: (u16, u16), checked: bool) -
     let period = client
         .calculate_aligned_period_near(default_period, Some(128), &fmt)
         .map_err(|e| fail("exclusive mode: period", e))?;
-    if let Err(e) = client.initialize_client(&fmt, &Direction::Render, &StreamMode::EventsExclusive { period_hns: period }) {
+    if let Err(e) = client.initialize_client(&fmt, Direction::Render, StreamMode::EventsExclusive { period_hns: period }, None) {
         if !logic::needs_realign(hresult(&e)) {
             return Err(fail("exclusive mode: open", e));
         }
@@ -319,7 +319,7 @@ fn open(id: &str, rate: u32, channels: u16, layout: (u16, u16), checked: bool) -
         let aligned = calculate_period_100ns(frames as i64, rate as i64);
         client = device.get_iaudioclient().map_err(|e| fail("exclusive mode: client", e))?;
         client
-            .initialize_client(&fmt, &Direction::Render, &StreamMode::EventsExclusive { period_hns: aligned })
+            .initialize_client(&fmt, Direction::Render, StreamMode::EventsExclusive { period_hns: aligned }, None)
             .map_err(|e| fail("exclusive mode: open", e))?;
     }
     let event = client.set_get_eventhandle().map_err(|e| fail("exclusive mode: event", e))?;
@@ -351,7 +351,7 @@ fn run(o: Opened, renderer: &mut OutputRenderer, stop: &AtomicBool, state: &Play
         let n = frames * o.channels;
         renderer.render(&mut samples[..n]);
         pack_samples(&samples[..n], o.layout.0, o.layout.1, &mut bytes[..n * bytes_per_sample]);
-        o.render.write_to_device(frames, &bytes[..n * bytes_per_sample], None)
+        o.render.write_to_device(&bytes[..n * bytes_per_sample], None)
     };
 
     // Fill the whole buffer before starting, so playback begins with audio.

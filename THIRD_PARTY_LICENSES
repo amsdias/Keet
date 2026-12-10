@@ -5,7 +5,7 @@ Keet is licensed under the GNU Affero General Public License v3.0 or later
 (see LICENSE). It is built with the open-source crates below, under these
 licences:
 
-  MIT License: 204
+  MIT License: 197
   Mozilla Public License 2.0: 15
   Apache License 2.0: 6
   Community Data License Agreement Permissive 2.0: 1
@@ -436,7 +436,7 @@ Used by:
 --------------------------------------------------------------------------------
 Apache License 2.0
 Used by:
-  openssl 0.10.81 (https://github.com/rust-openssl/rust-openssl)
+  openssl 0.10.82 (https://github.com/rust-openssl/rust-openssl)
 
                                  Apache License
                            Version 2.0, January 2004
@@ -726,7 +726,7 @@ limitations under the License.
 --------------------------------------------------------------------------------
 Community Data License Agreement Permissive 2.0
 Used by:
-  webpki-root-certs 1.0.9 (https://github.com/rustls/webpki-roots)
+  webpki-root-certs 1.0.12 (https://github.com/rustls/webpki-roots)
 
 # Community Data License Agreement - Permissive - Version 2.0
 
@@ -866,45 +866,10 @@ DBUS_END_DECLS
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  lazy_static 1.5.0 (https://github.com/rust-lang-nursery/lazy-static.rs)
-
-Copyright (c) 2010 The Rust Project Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-
---------------------------------------------------------------------------------
-MIT License
-Used by:
-  cocoa-foundation 0.1.2 (https://github.com/servo/core-foundation-rs)
-  cocoa 0.24.1 (https://github.com/servo/core-foundation-rs)
   core-foundation-sys 0.8.7 (https://github.com/servo/core-foundation-rs)
   core-foundation 0.10.1 (https://github.com/servo/core-foundation-rs)
-  core-foundation 0.9.4 (https://github.com/servo/core-foundation-rs)
-  core-graphics-types 0.1.3 (https://github.com/servo/core-foundation-rs)
-  core-graphics 0.22.3 (https://github.com/servo/core-foundation-rs)
+  core-graphics-types 0.2.0 (https://github.com/servo/core-foundation-rs)
+  core-graphics 0.25.0 (https://github.com/servo/core-foundation-rs)
 
 Copyright (c) 2012-2013 Mozilla Foundation
 
@@ -969,8 +934,8 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 Used by:
   cfg-if 1.0.5 (https://github.com/rust-lang/cfg-if)
-  openssl-probe 0.2.1 (https://github.com/rustls/openssl-probe)
-  openssl-sys 0.9.117 (https://github.com/rust-openssl/rust-openssl)
+  openssl-probe 0.2.2 (https://github.com/rustls/openssl-probe)
+  openssl-sys 0.9.118 (https://github.com/rust-openssl/rust-openssl)
 
 Copyright (c) 2014 Alex Crichton
 
@@ -1002,7 +967,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  mio 1.2.3 (https://github.com/tokio-rs/mio)
+  mio 1.2.5 (https://github.com/tokio-rs/mio)
 
 Copyright (c) 2014 Carl Lerche and other MIO contributors
 
@@ -1028,7 +993,7 @@ THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  errno 0.3.14 (https://github.com/lambda-fairy/rust-errno)
+  errno 0.3.15 (https://github.com/lambda-fairy/rust-errno)
 
 Copyright (c) 2014 Chris Wong
 
@@ -1124,9 +1089,8 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  bitflags 1.3.2 (https://github.com/bitflags/bitflags)
   bitflags 2.13.2 (https://github.com/bitflags/bitflags)
-  log 0.4.34 (https://github.com/rust-lang/log)
+  log 0.4.35 (https://github.com/rust-lang/log)
   num-complex 0.4.6 (https://github.com/rust-num/num-complex)
   num-integer 0.1.47 (https://github.com/rust-num/num-integer)
   num-traits 0.2.19 (https://github.com/rust-num/num-traits)
@@ -1189,7 +1153,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  flate2 1.1.10 (https://github.com/rust-lang/flate2-rs)
+  flate2 1.1.11 (https://github.com/rust-lang/flate2-rs)
 
 Copyright (c) 2014-2026 Alex Crichton
 
@@ -1223,7 +1187,7 @@ MIT License
 Used by:
   coreaudio-rs 0.14.2 (https://github.com/RustAudio/coreaudio-rs.git)
   coreaudio-sys 0.2.18 (https://github.com/RustAudio/coreaudio-sys.git)
-  either 1.18.0 (https://github.com/rayon-rs/either)
+  either 1.19.0 (https://github.com/rayon-rs/either)
   itertools 0.14.0 (https://github.com/rust-itertools/itertools)
 
 Copyright (c) 2015
@@ -1256,7 +1220,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  ordered-float 5.5.0 (https://github.com/reem/rust-ordered-float)
+  ordered-float 5.5.1 (https://github.com/reem/rust-ordered-float)
 
 Copyright (c) 2015 Jonathan Reem
 
@@ -1439,9 +1403,10 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  schannel 0.1.29 (https://github.com/steffengy/schannel-rs)
+  schannel 0.1.31 (https://github.com/steffengy/schannel-rs)
 
 Copyright (c) 2015 steffengy
+Portions of `src/link.rs` copyright (c) Microsoft Corporation.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the "Software"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
 
@@ -1506,8 +1471,7 @@ THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  hashbrown 0.16.1 (https://github.com/rust-lang/hashbrown)
-  hashbrown 0.17.1 (https://github.com/rust-lang/hashbrown)
+  hashbrown 0.17.2 (https://github.com/rust-lang/hashbrown)
 
 Copyright (c) 2016 Amanieu d'Antras
 
@@ -1631,7 +1595,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  equivalent 1.0.2 (https://github.com/indexmap-rs/equivalent)
+  equivalent 1.0.3 (https://github.com/indexmap-rs/equivalent)
 
 Copyright (c) 2016--2023
 
@@ -1727,8 +1691,11 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
+  foreign-types-macros 0.2.4 (https://github.com/sfackler/foreign-types)
   foreign-types-shared 0.1.1 (https://github.com/sfackler/foreign-types)
+  foreign-types-shared 0.3.1 (https://github.com/sfackler/foreign-types)
   foreign-types 0.3.2 (https://github.com/sfackler/foreign-types)
+  foreign-types 0.5.0 (https://github.com/sfackler/foreign-types)
 
 Copyright (c) 2017 The foreign-types Developers
 
@@ -1754,7 +1721,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  http 1.5.0 (https://github.com/hyperium/http)
+  http 1.6.0 (https://github.com/hyperium/http)
 
 Copyright (c) 2017 http-rs authors
 
@@ -1787,7 +1754,7 @@ DEALINGS IN THE SOFTWARE.
 MIT License
 Used by:
   signal-hook-mio 0.2.5 (https://github.com/vorner/signal-hook)
-  signal-hook-registry 1.4.8 (https://github.com/vorner/signal-hook)
+  signal-hook-registry 1.4.9 (https://github.com/vorner/signal-hook)
   signal-hook 0.3.18 (https://github.com/vorner/signal-hook)
 
 Copyright (c) 2017 tokio-jsonrpc developers
@@ -1820,7 +1787,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  bytes 1.12.1 (https://github.com/tokio-rs/bytes)
+  bytes 1.12.2 (https://github.com/tokio-rs/bytes)
 
 Copyright (c) 2018 Carl Lerche
 
@@ -1852,7 +1819,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  rand_xoshiro 0.8.1 (https://github.com/rust-random/rngs)
+  rand_xoshiro 0.8.2 (https://github.com/rust-random/rngs)
 
 Copyright (c) 2018 Developers of the Rand project
 
@@ -1884,7 +1851,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  smallvec 1.16.1 (https://github.com/servo/rust-smallvec)
+  smallvec 1.16.6 (https://github.com/smallvec/smallvec)
 
 Copyright (c) 2018 The Servo Project Developers
 
@@ -1948,7 +1915,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  zeroize 1.9.0 (https://github.com/RustCrypto/utils)
+  zeroize 1.9.2 (https://github.com/RustCrypto/utils)
 
 Copyright (c) 2018-2026 The RustCrypto Project Developers
 
@@ -1980,7 +1947,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  getrandom 0.4.3 (https://github.com/rust-random/getrandom)
+  getrandom 0.4.4 (https://github.com/rust-random/getrandom)
 
 Copyright (c) 2018-2026 The rust-random Project Developers
 Copyright (c) 2014 The Rust Project Developers
@@ -2077,7 +2044,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  rubato 5.0.0 (https://github.com/HEnquist/rubato)
+  rubato 5.1.0 (https://github.com/HEnquist/rubato)
 
 Copyright (c) 2020 Henrik Enquist
 
@@ -2102,7 +2069,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  wasapi 0.25.0 (https://github.com/HEnquist/wasapi-rs)
+  wasapi 0.28.0 (https://github.com/HEnquist/wasapi-rs)
 
 Copyright (c) 2020 Henrik Enquist
 
@@ -2153,7 +2120,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  litrs 1.0.0 (https://github.com/LukasKalbertodt/litrs)
+  litrs 1.1.0 (https://github.com/LukasKalbertodt/litrs)
 
 Copyright (c) 2020 Project Developers
 
@@ -2185,7 +2152,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  der 0.8.2 (https://github.com/RustCrypto/formats)
+  der 0.8.3 (https://github.com/RustCrypto/formats)
 
 Copyright (c) 2020-2026 The RustCrypto Project Developers
 
@@ -2339,7 +2306,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  rustls-pki-types 1.15.1 (https://github.com/rustls/pki-types)
+  rustls-pki-types 1.16.0 (https://github.com/rustls/pki-types)
 
 Copyright (c) 2023 Dirkjan Ochtman <dirkjan@ochtman.nl>
 
@@ -2424,7 +2391,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  libc 0.2.189 (https://github.com/rust-lang/libc)
+  libc 0.2.191 (https://github.com/rust-lang/libc)
 
 Copyright (c) The Rust Project Developers
 
@@ -2456,7 +2423,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  rand 0.10.2 (https://github.com/rust-random/rand)
+  rand 0.10.4 (https://github.com/rust-random/rand)
 
 Copyright 2018 Developers of the Rand project
 Copyright (c) 2014 The Rust Project Developers
@@ -2515,7 +2482,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  ureq-proto 0.6.4 (https://github.com/algesten/ureq-proto)
+  ureq-proto 0.7.2 (https://github.com/algesten/ureq-proto)
 
 Copyright 2022 Martin Algesten
 
@@ -2670,7 +2637,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  crc32fast 1.5.2 (https://github.com/srijs/rust-crc32fast)
+  crc32fast 1.5.6 (https://github.com/srijs/rust-crc32fast)
 
 MIT License
 
@@ -2772,7 +2739,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  ureq 3.4.2 (https://github.com/algesten/ureq)
+  ureq 3.6.0 (https://github.com/algesten/ureq)
 
 MIT License
 
@@ -2885,6 +2852,34 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
+  realfft 3.5.1 (https://github.com/HEnquist/realfft)
+
+MIT License
+
+Copyright (c) 2020 Henrik Enquist and RealFFT contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+
+--------------------------------------------------------------------------------
+MIT License
+Used by:
   funty 2.0.0 (https://github.com/myrrlyn/funty)
 
 MIT License
@@ -2913,7 +2908,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  souvlaki 0.8.3 (https://github.com/Sinono3/souvlaki)
+  souvlaki 0.9.3 (https://github.com/Sinono3/souvlaki)
 
 MIT License
 
@@ -3143,10 +3138,9 @@ Used by:
   objc2-core-foundation 0.3.2 (https://github.com/madsmtm/objc2)
   objc2-encode 4.1.0 (https://github.com/madsmtm/objc2)
   objc2-foundation 0.3.2 (https://github.com/madsmtm/objc2)
-  objc2 0.6.4 (https://github.com/madsmtm/objc2)
+  objc2 0.6.5 (https://github.com/madsmtm/objc2)
   palette_math 0.7.7 (https://github.com/Ogeon/palette)
   quantette 0.6.0 (https://github.com/IanManske/quantette)
-  realfft 3.5.0 (https://github.com/HEnquist/realfft)
   windows-collections 0.3.2 (https://github.com/microsoft/windows-rs)
   windows-core 0.62.2 (https://github.com/microsoft/windows-rs)
   windows-future 0.3.2 (https://github.com/microsoft/windows-rs)
@@ -3157,11 +3151,8 @@ Used by:
   windows-result 0.4.1 (https://github.com/microsoft/windows-rs)
   windows-strings 0.5.1 (https://github.com/microsoft/windows-rs)
   windows-sys 0.61.2 (https://github.com/microsoft/windows-rs)
-  windows-targets 0.42.2 (https://github.com/microsoft/windows-rs)
   windows-threading 0.2.1 (https://github.com/microsoft/windows-rs)
-  windows 0.44.0 (https://github.com/microsoft/windows-rs)
   windows 0.62.2 (https://github.com/microsoft/windows-rs)
-  windows_x86_64_msvc 0.42.2 (https://github.com/microsoft/windows-rs)
 
 MIT License
 
@@ -3242,7 +3233,7 @@ SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  zune-core 0.5.3 (https://github.com/etemesi254/zune-image)
+  zune-core 0.5.4 (https://github.com/etemesi254/zune-image)
   zune-jpeg 0.5.15 (https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg)
 
 MIT License
@@ -3337,7 +3328,7 @@ SOFTWARE.
 MIT License
 Used by:
   fdeflate 0.3.7 (https://github.com/image-rs/fdeflate)
-  image-webp 0.2.4 (https://github.com/image-rs/image-webp)
+  image-webp 0.2.5 (https://github.com/image-rs/image-webp)
   image 0.25.10 (https://github.com/image-rs/image)
 
 MIT License
@@ -3428,27 +3419,26 @@ Used by:
   adler2 2.0.1 (https://github.com/oyvindln/adler2)
   fastrand 2.5.0 (https://github.com/smol-rs/fastrand)
   indoc 2.0.8 (https://github.com/dtolnay/indoc)
-  itoa 1.0.18 (https://github.com/dtolnay/itoa)
+  itoa 1.0.19 (https://github.com/dtolnay/itoa)
+  lazy_static 1.5.1 (https://github.com/rust-lang-nursery/lazy-static.rs)
   linux-raw-sys 0.12.1 (https://github.com/sunfishcode/linux-raw-sys)
   once_cell 1.21.4 (https://github.com/matklad/once_cell)
   proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
   quote 1.0.47 (https://github.com/dtolnay/quote)
   ref-cast-impl 1.0.27 (https://github.com/dtolnay/ref-cast)
   ref-cast 1.0.27 (https://github.com/dtolnay/ref-cast)
-  rtrb 0.4.0 (https://github.com/mgeier/rtrb)
-  rustix 1.1.5 (https://github.com/bytecodealliance/rustix)
+  rtrb 0.4.1 (https://github.com/mgeier/rtrb)
+  rustix 1.1.6 (https://github.com/bytecodealliance/rustix)
   rustversion 1.0.23 (https://github.com/dtolnay/rustversion)
-  serde 1.0.229 (https://github.com/serde-rs/serde)
-  serde_core 1.0.229 (https://github.com/serde-rs/serde)
-  serde_derive 1.0.229 (https://github.com/serde-rs/serde)
-  serde_json 1.0.151 (https://github.com/serde-rs/json)
+  serde 1.0.230 (https://github.com/serde-rs/serde)
+  serde_core 1.0.230 (https://github.com/serde-rs/serde)
+  serde_derive 1.0.230 (https://github.com/serde-rs/serde)
+  serde_json 1.0.157 (https://github.com/serde-rs/json)
   syn 2.0.119 (https://github.com/dtolnay/syn)
-  syn 3.0.6 (https://github.com/dtolnay/syn)
-  thiserror-impl 1.0.69 (https://github.com/dtolnay/thiserror)
-  thiserror-impl 2.0.20 (https://github.com/dtolnay/thiserror)
-  thiserror 1.0.69 (https://github.com/dtolnay/thiserror)
-  thiserror 2.0.20 (https://github.com/dtolnay/thiserror)
-  unicode-ident 1.0.26 (https://github.com/dtolnay/unicode-ident)
+  syn 3.0.10 (https://github.com/dtolnay/syn)
+  thiserror-impl 2.0.21 (https://github.com/dtolnay/thiserror)
+  thiserror 2.0.21 (https://github.com/dtolnay/thiserror)
+  unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
   utf8-zero 0.8.1 (https://github.com/algesten/utf8-zero)
   zmij 1.0.23 (https://github.com/dtolnay/zmij)
 
@@ -3480,7 +3470,7 @@ DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  allocator-api2 0.2.21 (https://github.com/zakarumych/allocator-api2)
+  allocator-api2 0.2.22 (https://github.com/zakarumych/allocator-api2)
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -3539,7 +3529,7 @@ THE SOFTWARE.
 MIT License
 Used by:
   byteorder-lite 0.1.0 (https://github.com/image-rs/byteorder-lite)
-  memchr 2.8.3 (https://github.com/BurntSushi/memchr)
+  memchr 2.8.4 (https://github.com/BurntSushi/memchr)
 
 The MIT License (MIT)
 
@@ -3655,7 +3645,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 --------------------------------------------------------------------------------
 MIT License
 Used by:
-  kasuari 0.4.12 (https://github.com/ratatui/kasuari)
+  kasuari 0.4.13 (https://github.com/ratatui/kasuari)
 
 The MIT License (MIT)
 
@@ -4194,7 +4184,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 --------------------------------------------------------------------------------
 Unicode License v3
 Used by:
-  unicode-ident 1.0.26 (https://github.com/dtolnay/unicode-ident)
+  unicode-ident 1.0.27 (https://github.com/dtolnay/unicode-ident)
 
 UNICODE LICENSE V3
 

@@ -5,7 +5,6 @@ edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "A low-CPU terminal audio player with real-time visualizations, a parametric EQ and synced lyrics"
 repository = "https://github.com/amsdias/Keet"
-homepage = "https://github.com/amsdias/Keet"
 readme = "README.md"
 keywords = ["audio", "music", "player", "terminal", "tui"]
 categories = ["multimedia::audio", "command-line-utilities"]
@@ -60,7 +59,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = { version = "1.0", features = ["preserve_order"] }
 
 # OS media transport controls (media keys, AirPods, Bluetooth headphones)
-souvlaki = "0.8"
+souvlaki = "0.9"
 
 # Lightweight HTTP client for lyrics fetching (LRCLIB)
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
@@ -92,7 +91,7 @@ coreaudio-sys = "0.2"
 # through the Windows audio engine (mixed and resampled), so bit-perfect output
 # needs its own exclusive-mode path. By rubato's author; MIT.
 [target.'cfg(target_os = "windows")'.dependencies]
-wasapi = "0.25"
+wasapi = "0.28"
 
 # Windows icon embedding
 [target.'cfg(target_os = "windows")'.build-dependencies]
