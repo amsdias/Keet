@@ -59,11 +59,73 @@ fn coreaudio_device_id(device: &cpal::Device) -> Option<u32> {
 /// hogging the default makes macOS move the system default elsewhere, and a
 /// default-following stream would drift off the device Keet hogged —
 /// audio on one device, hog mode and rate switches on another.
+/// Linux: the card `device` plays on is reserved from the sound server
+/// (reserve.rs) whenever the device names one — exclusive or not: `hw:`,
+/// `plughw:`, `front:`, `sysdefault:` … of a card all open it directly, and
+/// with PipeWire holding it they failed as "busy" (a `--device` name matches
+/// whichever of them comes first). A route through the sound server
+/// (`default`, `pipewire`) names no card: any card held is given back.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn claim_card_for(device: &cpal::Device) {
+    #[cfg(target_os = "linux")]
+    {
+        match device.id().ok().and_then(|i| hw_pcm_id_for(i.id())) {
+            Some(hw) => {
+                if let Err(e) = crate::reserve::hold(&hw) {
+                    notice(format!("could not reserve the card: {e}"));
+                }
+            }
+            None => crate::reserve::release(),
+        }
+    }
+}
+
+/// A device's lasting identity, for finding it again (unplugged and back,
+/// the next launch): cpal's id as text, except that an ALSA card NUMBER is
+/// replaced by the card's name — cpal lists cards only by number
+/// (`hw:CARD=0,DEV=0`), and numbers are handed out again: unplugged, the
+/// FiiO's 0 went to the dock plugged in next, and exclusive mode "came
+/// back" on the dock. The name (`/proc/asound/cardN/id`) stays with it.
+pub fn device_key(device: &cpal::Device) -> Option<String> {
+    let id = device.id().ok()?;
+    let text = id.to_string();
+    if !cfg!(target_os = "linux") || !id.id().starts_with("hw:") {
+        return Some(text);
+    }
+    let hw = hw_pcm_id_for(id.id())?;
+    let named = named_card(&hw, |n| std::fs::read_to_string(format!("/proc/asound/card{n}/id")).ok());
+    Some(text.replace(id.id(), &named))
+}
+
+/// The listed output device whose `device_key` is `key` (an older saved
+/// session's plain id text is matched too).
+pub fn find_by_key(host: &cpal::Host, key: &str) -> Option<cpal::Device> {
+    crate::trace::trace!("find_by_key: listing devices for {key}");
+    if crate::trace::on() {
+        for d in host.output_devices().into_iter().flatten() {
+            if let Ok(id) = d.id() {
+                if id.id().starts_with("hw:") {
+                    crate::trace::trace!("find_by_key:   listed {id} -> key {:?}", device_key(&d));
+                }
+            }
+        }
+    }
+    let found = host.output_devices().ok()?.find(|d| {
+        device_key(d).as_deref() == Some(key) || d.id().ok().is_some_and(|i| i.to_string() == key)
+    });
+    crate::trace::trace!("find_by_key: {}", if found.is_some() { "found" } else { "not there" });
+    found
+}
+
 pub fn pin_device(host: &cpal::Host, device: &cpal::Device) -> Option<cpal::Device> {
+    crate::trace::trace!("pin_device: asking the device its id");
     let want = device.id().ok()?;
-    host.output_devices()
+    crate::trace::trace!("pin_device: listing devices for {want}");
+    let found = host.output_devices()
         .ok()?
-        .find(|d| d.id().ok().as_ref() == Some(&want))
+        .find(|d| d.id().ok().as_ref() == Some(&want));
+    crate::trace::trace!("pin_device: {}", if found.is_some() { "found" } else { "gone" });
+    found
 }
 
 /// Pick the device whose name matches `wanted`: an exact (case-insensitive)
@@ -823,6 +885,22 @@ pub(crate) fn hw_pcm_id_for(pcm_id: &str) -> Option<String> {
     Some(format!("hw:CARD={},DEV={}", card?, dev))
 }
 
+/// A `hw:` id with a card NUMBER (`hw:CARD=0,DEV=0`) as the same device by
+/// the card's name (`hw:CARD=KA17,DEV=0`), read through `card_id` (Linux:
+/// /proc/asound/cardN/id). Ids already by name, or a number with no card,
+/// stay as they are. For `device_key`.
+pub(crate) fn named_card(hw: &str, card_id: impl Fn(&str) -> Option<String>) -> String {
+    let Some(rest) = hw.strip_prefix("hw:CARD=") else { return hw.to_string() };
+    let (card, dev) = rest.split_once(',').unwrap_or((rest, "DEV=0"));
+    if card.is_empty() || !card.chars().all(|c| c.is_ascii_digit()) {
+        return hw.to_string();
+    }
+    match card_id(card).map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
+        Some(name) => format!("hw:CARD={name},{dev}"),
+        None => hw.to_string(),
+    }
+}
+
 /// One sample format a device lists, for choosing an output format.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FormatRange {
@@ -882,11 +960,18 @@ pub fn prepare_exclusive_device(host: &cpal::Host, device: &cpal::Device) -> Res
                 id.id()
             )
         })?;
-        return host
+        let found = host
             .output_devices()
             .map_err(|e| e.to_string())?
             .find(|d| d.id().ok().is_some_and(|i| i.id() == hw))
-            .ok_or_else(|| format!("no raw hardware device {hw} to open exclusively"));
+            .ok_or_else(|| format!("no raw hardware device {hw} to open exclusively"))?;
+        // The sound server holds every card: ask it for this one first. A
+        // failure is not fatal — the open still says "busy" in plain words.
+        #[cfg(target_os = "linux")]
+        if let Err(e) = crate::reserve::hold(&hw) {
+            notice(format!("could not reserve the card: {e}"));
+        }
+        return Ok(found);
     }
     if cfg!(target_os = "windows") {
         // WASAPI exclusive binds to this endpoint by id: already pinned.
@@ -2017,6 +2102,11 @@ mod tests {
         assert_eq!(hw_pcm_id_for("plughw:CARD=0,DEV=1").as_deref(), Some("hw:CARD=0,DEV=1"));
         assert_eq!(hw_pcm_id_for("sysdefault:CARD=KA17").as_deref(), Some("hw:CARD=KA17,DEV=0"));
         assert_eq!(hw_pcm_id_for("hw:1,0").as_deref(), Some("hw:CARD=1,DEV=0"));
+        let ids = |n: &str| match n { "0" => Some("KA17\n".to_string()), "1" => Some("PCH".to_string()), _ => None };
+        assert_eq!(named_card("hw:CARD=0,DEV=0", ids), "hw:CARD=KA17,DEV=0");
+        assert_eq!(named_card("hw:CARD=1,DEV=3", ids), "hw:CARD=PCH,DEV=3");
+        assert_eq!(named_card("hw:CARD=KA17,DEV=0", ids), "hw:CARD=KA17,DEV=0", "already a name");
+        assert_eq!(named_card("hw:CARD=7,DEV=0", ids), "hw:CARD=7,DEV=0", "no such card: as it was");
         // Sound servers and the default route name no card: nothing to own.
         for id in ["default", "pipewire", "pulse", "sysdefault"] {
             assert_eq!(hw_pcm_id_for(id), None, "{id}");

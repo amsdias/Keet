@@ -916,6 +916,7 @@ dependencies = [
  "coreaudio-sys",
  "cpal",
  "crossterm",
+ "dbus",
  "flate2",
  "icy_sixel",
  "image",

@@ -87,6 +87,11 @@ roxmltree = "0.21"
 [target.'cfg(target_os = "macos")'.dependencies]
 coreaudio-sys = "0.2"
 
+# Linux exclusive mode asks the sound server for the card through the D-Bus
+# device reservation (src/reserve.rs). Already in the tree through souvlaki.
+[target.'cfg(target_os = "linux")'.dependencies]
+dbus = "0.9"
+
 # WASAPI exclusive mode (Windows). cpal only opens SHARED mode, which always goes
 # through the Windows audio engine (mixed and resampled), so bit-perfect output
 # needs its own exclusive-mode path. By rubato's author; MIT.

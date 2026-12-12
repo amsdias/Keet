@@ -105,6 +105,19 @@ pub struct Player {
     /// the OS can move playback without telling us.
     pub shown_device_name: String,
     pub last_device_poll: Instant,
+    /// Started in shared mode because last session's exclusive device was
+    /// missing: its id, saved so the next launch is exclusive again.
+    exclusive_away: Option<String>,
+    /// The device exclusive mode is pinned to, by id, noted while it plays:
+    /// once it is gone its handle cannot say who it was (CoreAudio).
+    exclusive_id: Option<String>,
+    /// Exclusive mode's device was unplugged: its id and name, while Keet
+    /// plays on in shared mode on the default and watches for it
+    /// (`watch_exclusive_home`), and the last look.
+    exclusive_home: Option<(String, String)>,
+    last_home_poll: Instant,
+    /// The device came back: the next recovery opens it exclusively.
+    returning_home: Option<cpal::Device>,
     /// Media-key now-playing throttle (see `render_frame`).
     pub last_mk_push: Instant,
     pub last_mk_paused: bool,
@@ -145,11 +158,15 @@ pub struct PlayerSetup {
     pub media_controls: Option<souvlaki::MediaControls>,
     pub resume_position: i64,
     pub shown_device_name: String,
+    /// Exclusive mode wanted, its device missing at startup: shared mode,
+    /// and the session saved as exclusive (`Player::save`).
+    pub exclusive_away: Option<String>,
 }
 
 impl Player {
     pub fn new(s: PlayerSetup) -> Self {
         let stream_rate = s.stream_rate;
+        let exclusive_id = if s.state.exclusive.load(Ordering::Relaxed) { audio::device_key(&s.device) } else { None };
         Self {
             stream: Some(s.stream),
             device_restore: s.device_restore,
@@ -187,6 +204,11 @@ impl Player {
             last_transition_count: 0,
             shown_device_name: s.shown_device_name,
             last_device_poll: Instant::now(),
+            exclusive_id,
+            exclusive_away: s.exclusive_away,
+            exclusive_home: None,
+            last_home_poll: Instant::now(),
+            returning_home: None,
             last_mk_push: Instant::now() - Duration::from_secs(2),
             last_mk_paused: false,
             producer: None,
@@ -243,10 +265,22 @@ impl Player {
     /// Queue a resume-state save (written off the main thread).
     fn save(&self) {
         if let Some(tx) = &self.save_tx {
-            let _ = tx.send(build_resume_state(
+            let mut rs = build_resume_state(
                 &self.ui, &self.playlist, &self.state,
                 &self.eq_presets, &self.fx_presets, &self.cf_presets, &self.device_arg,
-            ));
+            );
+            // Away from its unplugged device, the session is still an
+            // exclusive one: the next launch opens the DAC exclusively.
+            if let Some((id, _)) = &self.exclusive_home {
+                rs.exclusive = Some(true);
+                rs.exclusive_device = Some(id.clone());
+            } else if self.state.exclusive.load(Ordering::Relaxed) {
+                rs.exclusive_device = self.exclusive_id.clone();
+            } else if let Some(id) = &self.exclusive_away {
+                rs.exclusive = Some(true);
+                rs.exclusive_device = (!id.is_empty()).then(|| id.clone());
+            }
+            let _ = tx.send(rs);
         }
     }
 
@@ -713,6 +747,9 @@ impl Player {
                 self.viz_cons = v;
                 self.stream = Some(s);
                 self.stream_rate = rate;
+                if self.state.exclusive.load(Ordering::Relaxed) {
+                    self.exclusive_id = audio::device_key(&self.device);
+                }
                 if by_recovery {
                     self.ui.output_opened_at = Some(Instant::now());
                 }
@@ -1119,18 +1156,55 @@ impl Player {
             return Flow::Continue;
         }
         self.ui.recovery_retry_at = None;
+        crate::trace::trace!("recovery: start (exclusive {}, returning {})", state.exclusive.load(Ordering::Relaxed), self.returning_home.is_some());
         // Normal mode follows the current default output device. Exclusive
         // mode stays on ITS device while that device exists (chasing the
         // default is what split the stream from the hogged device); only if
         // it is gone does it move to the new default, pinned again.
-        let replacement = if state.exclusive.load(Ordering::Relaxed) {
-            audio::pin_device(&self.host, &self.device).or_else(|| {
+        //
+        // Gone, exclusive mode does NOT move to the new default: taking
+        // whatever device that is exclusively is rarely wanted, and a virtual
+        // one (SteelSeries Sonar, Voicemeeter) accepted the stream and played
+        // nothing. Playback goes on in shared mode on the default, and Keet
+        // returns to the device, exclusively, when it is back
+        // (`watch_exclusive_home`).
+        let mut left_home = None;
+        let returned = self.returning_home.is_some();
+        let replacement = if let Some(home) = self.returning_home.take() {
+            state.exclusive.store(true, Ordering::Relaxed);
+            Some(home)
+        } else if state.exclusive.load(Ordering::Relaxed) {
+            // Still there? By its lasting key: by cpal's id, a card number the
+            // device lost could already belong to another one.
+            let still = match &self.exclusive_id {
+                Some(key) => audio::find_by_key(&self.host, key),
+                None => audio::pin_device(&self.host, &self.device),
+            };
+            still.or_else(|| {
+                let name = self.ui.device_name.clone();
+                if let Some(id) = self.exclusive_id.clone() {
+                    self.exclusive_home = Some((id, name.clone()));
+                    self.last_home_poll = Instant::now();
+                }
+                left_home = Some(name);
+                state.exclusive.store(false, Ordering::Relaxed);
+                if let Ok(mut caps) = state.exclusive_caps.lock() {
+                    *caps = None;
+                }
+                if let Some(old_id) = self.device_restore.hog.take() {
+                    audio::release_exclusive_mode(old_id);
+                }
+                // The card's reservation goes too: the sound server may take
+                // it back (shared mode can play on it once it is replugged).
+                #[cfg(target_os = "linux")]
+                crate::reserve::release();
+                crate::trace::trace!("recovery: asking for the default device");
                 self.host.default_output_device()
-                    .and_then(|d| audio::prepare_exclusive_device(&self.host, &d).ok())
             })
         } else {
             self.host.default_output_device()
         };
+        crate::trace::trace!("recovery: replacement chosen ({}, left home: {})", replacement.is_some(), left_home.is_some());
         let Some(new_device) = replacement else {
             // No default device right now — Windows can report none for a
             // while after a USB DAC is yanked. The swap above already consumed
@@ -1152,25 +1226,38 @@ impl Player {
         // sleep loop since the audio callback stopped draining the ring.
         state.jump_to(self.ui.current);
         // Kept for the next producer should this attempt fail.
+        crate::trace::trace!("recovery: joining the producer");
         if !self.join_producer() {
             return Flow::Quit;
         }
+        crate::trace::trace!("recovery: producer joined");
         // Consume the unstick signal: it was only set to break the old
         // producer out of its buffer-full sleep. Leaving it set would make the
         // producer respawned next peek jump_to_track >= 0 and exit
         // immediately, wasting a spawn/join cycle before playback resumes.
         state.take_jump();
+        crate::trace::trace!("recovery: dropping the old stream");
         self.stream = None;
+        crate::trace::trace!("recovery: old stream dropped");
 
         let moved = self.device.id().ok() != new_device.id().ok();
         self.device = new_device;
+        // Shared mode on a device that names a card holds that card, and one
+        // through the sound server holds none (exclusive mode's card is taken
+        // by prepare_exclusive_device).
+        if !state.exclusive.load(Ordering::Relaxed) {
+            audio::claim_card_for(&self.device);
+        }
 
         // Re-label the header: recovery has moved playback to a different
         // endpoint, and it still names the one that was unplugged.
         if let Ok(desc) = self.device.description() {
             let new_name = desc.name().to_string();
             self.ui.device_name = crate::ansi::sanitize_display(&new_name);
-            if moved {
+            if let Some(gone) = &left_home {
+                let back = if self.exclusive_home.is_some() { "; exclusive again when it is back" } else { "" };
+                self.ui.set_status_for(format!("{gone} is gone: shared mode on {new_name}{back}"), Duration::from_secs(8));
+            } else if moved && !returned {
                 self.ui.set_status(format!("output moved to {new_name}"));
             }
         }
@@ -1222,7 +1309,9 @@ impl Player {
             device_rate
         };
 
+        crate::trace::trace!("recovery: opening {} Hz (device {} Hz)", target_rate, device_rate);
         self.reopen_output(device_rate, target_rate, true);
+        crate::trace::trace!("recovery: open done (stream: {})", self.stream.is_some());
         // Resume the current track where it left off. After a failed attempt
         // nothing plays, so the clock stays here and the next attempt resumes
         // at the same point.
@@ -1253,6 +1342,7 @@ impl Player {
     /// pass of the loop; whatever changes what the screen shows asks for a
     /// frame.
     fn collect_background(&mut self) {
+        self.watch_exclusive_home();
         self.follow_default_device();
 
         // A damaged stretch the producer skipped, or a device note.
@@ -1394,6 +1484,32 @@ impl Player {
     /// sound. Only meaningful when we follow the default (an explicit
     /// --device stays put), and polled at ~1 Hz because enumerating endpoints
     /// is a COM call.
+    /// While exclusive mode's device is unplugged, look for it every 2 s by
+    /// its id (not its name, nor the system default, which need not come
+    /// back to it); found, a recovery reopens it exclusively and playback
+    /// carries on where it was.
+    fn watch_exclusive_home(&mut self) {
+        if self.exclusive_home.is_none() || self.last_home_poll.elapsed() < HOME_POLL {
+            return;
+        }
+        self.last_home_poll = Instant::now();
+        let Some((id, name)) = self.exclusive_home.clone() else { return };
+        crate::trace::trace!("watch: listing devices");
+        let found = audio::find_by_key(&self.host, &id);
+        crate::trace::trace!("watch: listed ({})", if found.is_some() { "found" } else { "not there" });
+        let Some(found) = found else {
+            return;
+        };
+        let Ok(home) = audio::prepare_exclusive_device(&self.host, &found) else { return };
+        self.exclusive_home = None;
+        self.returning_home = Some(home);
+        self.ui.recovery_retry_at = None;
+        self.ui.recovery_failures = 0;
+        self.ui.output_opened_at = None;
+        self.ui.set_status_for(format!("{name} is back: exclusive mode"), Duration::from_secs(4));
+        self.state.stream_error.store(true, Ordering::Relaxed);
+    }
+
     fn follow_default_device(&mut self) {
         // The OS rerouted our default-device stream (cpal DeviceChanged, e.g.
         // AirPods connecting). The stream is STILL PLAYING on the new output
@@ -1430,6 +1546,9 @@ impl Player {
         }
     }
 }
+
+/// How often an unplugged exclusive-mode device is looked for.
+const HOME_POLL: Duration = Duration::from_secs(2);
 
 /// The loop's longest wait: the producer's questions, track changes and
 /// media keys are answered at least this often.

@@ -36,6 +36,11 @@ pub struct ResumeState {
     pub device: Option<String>,
     #[serde(default)]
     pub exclusive: Option<bool>,
+    /// Exclusive mode's device, by its permanent id (cpal's `DeviceId` as
+    /// text): missing at the next launch, Keet starts in shared mode on the
+    /// default instead of taking that exclusively.
+    #[serde(default)]
+    pub exclusive_device: Option<String>,
     #[serde(default)]
     pub crossfeed_preset: Option<String>,
     #[serde(default)]

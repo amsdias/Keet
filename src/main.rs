@@ -30,6 +30,8 @@ mod eq;
 mod effects;
 mod media_keys;
 mod resume;
+#[cfg(target_os = "linux")]
+mod reserve;
 mod crossfeed;
 mod metadata;
 mod lyrics;
@@ -41,6 +43,7 @@ mod tab_sync;
 mod fade;
 mod signal;
 mod term;
+mod trace;
 mod tui;
 mod text_input;
 mod input;
@@ -935,6 +938,7 @@ fn build_resume_state(
         rg_mode: Some(player_state.rg_mode().name().to_lowercase()),
         device: device_name.clone(),
         exclusive: Some(player_state.exclusive.load(std::sync::atomic::Ordering::Relaxed)),
+        exclusive_device: None, // the Player's: it knows the device (Player::save)
         crossfeed_preset: Some(cf_presets[player_state.crossfeed_index()].name.clone()),
         balance: Some(player_state.balance_value()),
         theme: Some(player_state.theme_kind().name().to_string()),
@@ -1375,9 +1379,50 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Audio setup
     let host = cpal::default_host();
-    let (device, device_warning) = select_device(&host, device_arg.as_deref())?;
+    let (mut device, device_warning) = select_device(&host, device_arg.as_deref())?;
+    // Exclusive mode on a device that is not here (a named one not found, or
+    // last session's exclusive device unplugged) starts in SHARED mode on
+    // the default: taking the default exclusively instead was silent on a
+    // virtual device (SteelSeries Sonar). No switching back when the device
+    // turns up — a change nobody asked for mid-session; the session stays
+    // exclusive for the next launch (`exclusive_away`).
+    let mut exclusive_away = None;
+    if exclusive {
+        let saved_missing = || {
+            let id = resume_state_loaded.as_ref()?.exclusive_device.clone()?;
+            let present = audio::find_by_key(&host, &id).is_some();
+            (!present).then_some(id)
+        };
+        let away = if device_warning.is_some() {
+            Some(resume_state_loaded.as_ref().and_then(|rs| rs.exclusive_device.clone()).unwrap_or_default())
+        } else if opts.resume && opts.device.is_none() {
+            saved_missing()
+        } else {
+            None
+        };
+        if let Some(id) = away {
+            exclusive = false;
+            state.exclusive.store(false, Ordering::Relaxed);
+            exclusive_away = Some(id);
+            let default = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+            ui.queue_notice(format!("exclusive-mode device not connected: shared mode on {default}"), std::time::Duration::from_secs(8));
+        }
+    }
     if let Some(w) = device_warning {
         ui.queue_notice(w, std::time::Duration::from_secs(8));
+    }
+    // Linux: the card is reserved from the sound server (reserve.rs) before
+    // anything opens it — reading a raw hw: device's default config below
+    // opens it, and with PipeWire holding the card that failed as "busy"
+    // and ended Keet before the reservation was asked for. A device that
+    // cannot be exclusive is left as it is: open_startup_output says why.
+    if exclusive && cfg!(target_os = "linux") {
+        if let Ok(d) = audio::prepare_exclusive_device(&host, &device) {
+            device = d;
+        }
+    } else {
+        // Not exclusive, the card a named device plays on is reserved too.
+        audio::claim_card_for(&device);
     }
     let current_output_rate = {
         let device_name = device.description()
@@ -1486,6 +1531,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         media_controls,
         resume_position,
         shown_device_name,
+        exclusive_away,
     });
     player.run();
 
