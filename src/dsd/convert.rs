@@ -634,10 +634,10 @@ pub(crate) mod tests {
             let q = p.wrapping_sub(CTABLES) & 15;
             self.fifo[q] = self.fifo[q].reverse_bits();
             let mut acc = 0.0;
-            for i in 0..CTABLES {
+            for (i, table) in t.iter().enumerate() {
                 let b1 = self.fifo[p.wrapping_sub(i) & 15];
                 let b2 = self.fifo[p.wrapping_sub(CTABLES * 2 - 1).wrapping_add(i) & 15];
-                acc += t[i][b1 as usize] + t[i][b2 as usize];
+                acc += table[b1 as usize] + table[b2 as usize];
             }
             self.pos = (p + 1) & 15;
             acc
