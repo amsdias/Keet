@@ -62,6 +62,22 @@ pub struct Config {
     pub save_lyrics_lrc: bool,
     #[serde(default)]
     pub classic_colors: ClassicColors,
+    /// The devices that take DSD over DoP (matched like `--device`).
+    #[serde(default)]
+    pub dop_devices: Option<Vec<String>>,
+    /// DSD → PCM filter: `precise` (default), `minimum` or `standard`.
+    #[serde(default)]
+    pub dsd_filter: Option<String>,
+    /// DSD → PCM rate in kHz: 88.2, 176.4 or 352.8.
+    #[serde(default)]
+    pub dsd_pcm_rate: Option<f64>,
+    /// Gain for converted DSD, 0 to 6 dB in 0.5 dB steps.
+    #[serde(default)]
+    pub dsd_gain_db: Option<f32>,
+    /// Always stereo, even on a device with the channels for a multichannel
+    /// file (a system set to 5.1, listened to on headphones).
+    #[serde(default)]
+    pub downmix: Option<bool>,
     /// Keys that were present but unreadable (wrong type), skipped one by
     /// one; shown on the status line at startup.
     #[serde(skip)]
@@ -146,6 +162,31 @@ fn parse(contents: &str) -> Config {
     c.crossfeed = field(&obj, "crossfeed", "", &mut problems);
     c.classic_use_truecolor = field(&obj, "classic_use_truecolor", "", &mut problems).unwrap_or(false);
     c.save_lyrics_lrc = field(&obj, "save_lyrics_lrc", "", &mut problems).unwrap_or(false);
+    c.dop_devices = field(&obj, "dop_devices", "", &mut problems);
+    c.downmix = field(&obj, "downmix", "", &mut problems);
+    c.dsd_filter = field(&obj, "dsd_filter", "", &mut problems);
+    if let Some(f) = &c.dsd_filter {
+        if parse_dsd_filter(f).is_none() {
+            problems.push(format!("dsd_filter \"{f}\" (precise, minimum or standard)"));
+            c.dsd_filter = None;
+        }
+    }
+    c.dsd_pcm_rate = field(&obj, "dsd_pcm_rate", "", &mut problems);
+    if let Some(r) = c.dsd_pcm_rate {
+        let used = DSD_PCM_RATES.iter().copied().min_by(|a, b| (a - r).abs().total_cmp(&(b - r).abs())).unwrap_or(88.2);
+        if (used - r).abs() > 1e-9 {
+            c.adjusted.push(format!("dsd_pcm_rate {r} is not 88.2, 176.4 or 352.8: {used} used"));
+            c.dsd_pcm_rate = Some(used);
+        }
+    }
+    c.dsd_gain_db = field(&obj, "dsd_gain_db", "", &mut problems);
+    if let Some(g) = c.dsd_gain_db {
+        let used = ((g.clamp(0.0, 6.0) * 2.0).round()) / 2.0;
+        if used != g {
+            c.adjusted.push(format!("dsd_gain_db {g} is outside 0–6 dB in 0.5 dB steps: {used} used"));
+            c.dsd_gain_db = Some(used);
+        }
+    }
     match obj.get("classic_colors") {
         Some(serde_json::Value::Object(colors)) => {
             c.classic_colors = ClassicColors {
@@ -159,6 +200,34 @@ fn parse(contents: &str) -> Config {
     }
     c.problems = problems;
     c
+}
+
+/// The DSD → PCM rates offered, in kHz.
+const DSD_PCM_RATES: [f64; 3] = [88.2, 176.4, 352.8];
+
+fn parse_dsd_filter(name: &str) -> Option<crate::dsd::convert::DsdFilter> {
+    use crate::dsd::convert::DsdFilter;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "standard" => Some(DsdFilter::Standard),
+        "precise" => Some(DsdFilter::Precise),
+        "minimum" => Some(DsdFilter::Minimum),
+        _ => None,
+    }
+}
+
+impl Config {
+    pub fn dsd_filter(&self) -> crate::dsd::convert::DsdFilter {
+        self.dsd_filter.as_deref().and_then(parse_dsd_filter).unwrap_or_default()
+    }
+
+    /// In Hz.
+    pub fn dsd_pcm_rate(&self) -> u32 {
+        (self.dsd_pcm_rate.unwrap_or(88.2) * 1000.0).round() as u32
+    }
+
+    pub fn dsd_gain_db(&self) -> f32 {
+        self.dsd_gain_db.unwrap_or(0.0)
+    }
 }
 
 /// One key of an object: its value, or None when absent; a value of the wrong
@@ -421,5 +490,42 @@ mod tests {
         let c = parse(r#"{"sixel_cell": "10x20", "theme": "hifi"}"#);
         assert_eq!(c.sixel_cell, None);
         assert_eq!(c.theme.as_deref(), Some("hifi"));
+    }
+
+    #[test]
+    fn dsd_settings_parse() {
+        let c = parse(r#"{"dop_devices":["FIIO KA17"],"dsd_filter":"precise","dsd_pcm_rate":176.4,"dsd_gain_db":6}"#);
+        assert_eq!(c.dop_devices.as_deref(), Some(&["FIIO KA17".to_string()][..]));
+        assert_eq!(c.dsd_filter(), crate::dsd::convert::DsdFilter::Precise);
+        assert_eq!(c.dsd_pcm_rate(), 176_400);
+        assert_eq!(c.dsd_gain_db(), 6.0);
+        assert!(c.problems.is_empty() && c.adjusted.is_empty(), "{:?} {:?}", c.problems, c.adjusted);
+        // Defaults.
+        let d = parse("{}");
+        assert_eq!((d.dsd_filter(), d.dsd_pcm_rate(), d.dsd_gain_db()), (crate::dsd::convert::DsdFilter::Precise, 88_200, 0.0));
+    }
+
+    #[test]
+    fn dsd_settings_out_of_range_are_said() {
+        let c = parse(r#"{"dsd_filter":"warm"}"#);
+        assert!(c.problems.iter().any(|p| p.contains("dsd_filter")), "{:?}", c.problems);
+        assert_eq!(c.dsd_filter(), crate::dsd::convert::DsdFilter::Precise);
+        let c = parse(r#"{"dsd_pcm_rate":96}"#);
+        assert_eq!(c.dsd_pcm_rate(), 88_200);
+        assert!(c.adjusted.iter().any(|a| a.contains("dsd_pcm_rate") && a.contains("88.2")), "{:?}", c.adjusted);
+        let c = parse(r#"{"dsd_gain_db":9}"#);
+        assert_eq!(c.dsd_gain_db(), 6.0);
+        assert!(c.adjusted.iter().any(|a| a.contains("dsd_gain_db")));
+        let c = parse(r#"{"dsd_gain_db":-1}"#);
+        assert_eq!(c.dsd_gain_db(), 0.0);
+        assert!(c.adjusted.iter().any(|a| a.contains("dsd_gain_db")));
+        let c = parse(r#"{"dsd_gain_db":2.3}"#);
+        assert_eq!(c.dsd_gain_db(), 2.5, "0.5 dB steps");
+    }
+
+    #[test]
+    fn downmix_parses() {
+        assert_eq!(parse(r#"{"downmix":true}"#).downmix, Some(true));
+        assert_eq!(parse("{}").downmix, None);
     }
 }

@@ -851,13 +851,13 @@ mod tests {
         if let Some(ext) = std::path::Path::new(path).extension().and_then(|e| e.to_str()) {
             hint.with_extension(ext);
         }
-        let mut format = symphonia::default::get_probe()
+        let mut format = crate::codecs::probe()
             .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
             .unwrap();
         let track = format.default_track(TrackType::Audio).unwrap().clone();
         let params = track.codec_params.as_ref().and_then(|c| c.audio()).unwrap().clone();
         let rate = params.sample_rate.unwrap();
-        let mut dec = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).unwrap();
+        let mut dec = crate::codecs::codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()).unwrap();
         let (mut out, mut channels) = (Vec::new(), 2);
         while let Ok(Some(pkt)) = format.next_packet() {
             let Ok(buf) = dec.decode(&pkt) else { continue };

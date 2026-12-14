@@ -5,8 +5,9 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 ## Features
 
 - **Switchable themes**: Three UI themes — **Classic** (the terminal's own colours, or truecolor ones of your choice), **Minimal** (warm-cyan editorial), **Hi-Fi** (an amber hi-fi stack: transport, peak meters, graphic EQ and tape-deck library, one unit above the other) — cycled at runtime with `T`, with a launch default via `--theme` or `~/.config/keet/config.json`. Every screen (Player, Library, Lyrics, EQ) is themed
-- **Multi-format support**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF — decoded by symphonia 0.6 with SIMD enabled
-- **Any channel layout**: Mono, stereo, quad, 5.1, and 7.1 sources all play correctly — surround is downmixed to stereo (ITU-style: center at -3dB into both sides, LFE dropped)
+- **Multi-format support**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF — decoded by symphonia 0.6 with SIMD enabled — and DSD (DSF, DFF)
+- **DSD**: native in exclusive mode, bit-perfect — on Linux in ALSA's own DSD formats when the DAC's driver offers them (no setup), else over DoP for a DAC you name in `config.json` `dop_devices` (or `--dop` for one run); everywhere else converted to PCM (`dsd_filter`, `dsd_pcm_rate`, `dsd_gain_db`), gapless across tracks
+- **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
 - **Low CPU usage**: <0.5% total system CPU (release mode)
 - **64-bit filter math**: EQ and crossfeed biquads run in f64 internally. f32 coefficients disintegrate at low centre frequencies — a 20 Hz Q=10 +12 dB band at 192 kHz lands at +2.4 dB in f32 and +12.0 dB in f64
 - **Synced lyrics**: `.lrc` files beside the tracks, embedded lyrics, and automatic fetching from LRCLIB (~3M songs, optionally saved beside the track), with an adjustable sync offset kept per track
@@ -120,6 +121,14 @@ keet --list-devices
 
 # Play on a specific device with exclusive mode
 keet ~/Music/ --device "USB Audio DAC" --exclusive
+
+# DSD natively over DoP, on a DAC that takes it (try it at a low volume first:
+# a DAC that does not take DoP plays a steady hiss)
+keet ~/Music/DSD --device "FIIO KA17" --exclusive --dop
+
+# On Linux, a DAC whose driver lists DSD formats (cat /proc/asound/card*/stream0)
+# plays DSD natively in exclusive mode, no --dop needed
+keet ~/Music/DSD --device "FIIO KA17" --exclusive
 
 # Resume last session (no files or folders; options given win over the saved ones).
 # With no session yet, a welcome screen asks for a folder: pick it in the system
@@ -304,6 +313,11 @@ For a *persistent* default that applies on every launch (including with explicit
 | `classic_use_truecolor` | `false` (default: Classic uses the terminal's ANSI green / yellow / red, which follow its colour scheme) \| `true` (use `classic_colors`) |
 | `classic_colors` | `{"highlight": "#7DD3B8", "warning": "#E9B65C", "error": "#F07A78"}` — any left out keep these defaults |
 | `save_lyrics_lrc` | `false` (default) \| `true`: save synced lyrics found on LRCLIB as a `.lrc` beside the track (`song.flac` → `song.lrc`), for other players too; never over a file already there |
+| `dop_devices` | the devices that take DSD over DoP, e.g. `["FIIO KA17"]` (matched like `--device`). In exclusive mode a DSD track on one of them plays natively, bit-perfect; anywhere else it is converted. No system reports DoP support, so Keet only sends it where you say |
+| `dsd_filter` | `precise` (default: flat to 20 kHz within ±0.01 dB, ≥ 140 dB rejection) \| `minimum` (the same, minimum phase: no pre-ringing) \| `standard` (one Kaiser halfband at every stage: about 120 dB, and three times the work) — for converted DSD |
+| `dsd_pcm_rate` | `88.2` (default) \| `176.4` \| `352.8` (kHz; 96/192/384 for 48 kHz-family DSD) — the rate converted DSD plays at |
+| `dsd_gain_db` | `0` (default) to `6`, in 0.5 dB steps — converted DSD's reference level is about −6 dBFS; overs go to the limiter |
+| `downmix` | `true` to always play surround as stereo, even on an output with the channels (a system set to 5.1, listened to on headphones). Default `false` |
 
 `Shift+W` writes the current theme, visualization and style, docked panels, EQ preset, crossfeed and ReplayGain mode into `config.json` as the defaults, keeping every other key (a Custom EQ is not a preset and is left out). A file that is not valid JSON is never overwritten: fix or remove it first.
 

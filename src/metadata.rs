@@ -400,7 +400,7 @@ pub fn is_audio_file(path: &Path) -> bool {
         hint.with_extension(ext.to_str().unwrap_or(""));
     }
     let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
-    symphonia::default::get_probe()
+    crate::codecs::probe()
         .probe(&hint, mss, FormatOptions::default(), meta_opts)
         .is_ok_and(|f| f.default_track(TrackType::Audio).is_some())
 }
@@ -420,7 +420,7 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
     // rather than a struct literal (limit_metadata_bytes is now limit_tag_bytes,
     // left at its default).
     let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
-    let mut format = symphonia::default::get_probe()
+    let mut format = crate::codecs::probe()
         .probe(&hint, mss, FormatOptions::default(), meta_opts)
         .ok()?;
 

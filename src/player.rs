@@ -108,6 +108,9 @@ pub struct Player {
     /// Started in shared mode because last session's exclusive device was
     /// missing: its id, saved so the next launch is exclusive again.
     exclusive_away: Option<String>,
+    /// Whether a device takes DoP (see `PlayerSetup`).
+    dop_devices: Vec<String>,
+    dop_flag: bool,
     /// The device exclusive mode is pinned to, by id, noted while it plays:
     /// once it is gone its handle cannot say who it was (CoreAudio).
     exclusive_id: Option<String>,
@@ -158,6 +161,9 @@ pub struct PlayerSetup {
     pub media_controls: Option<souvlaki::MediaControls>,
     pub resume_position: i64,
     pub shown_device_name: String,
+    /// `config.json` `dop_devices` and `--dop`: whether a device takes DoP.
+    pub dop_devices: Vec<String>,
+    pub dop_flag: bool,
     /// Exclusive mode wanted, its device missing at startup: shared mode,
     /// and the session saved as exclusive (`Player::save`).
     pub exclusive_away: Option<String>,
@@ -206,6 +212,8 @@ impl Player {
             last_device_poll: Instant::now(),
             exclusive_id,
             exclusive_away: s.exclusive_away,
+            dop_devices: s.dop_devices,
+            dop_flag: s.dop_flag,
             exclusive_home: None,
             last_home_poll: Instant::now(),
             returning_home: None,
@@ -454,20 +462,46 @@ impl Player {
         }
     }
 
+    /// A DSD track converted in exclusive mode says why, once per reason
+    /// per session ("DSD → PCM" alone left the fix unsaid).
+    fn note_dsd_conversion(&mut self) {
+        let state = &self.state;
+        let dsd = state.dsd_rate.load(Ordering::Relaxed);
+        if dsd == 0 {
+            return;
+        }
+        let caps = state.exclusive_caps.lock().ok().and_then(|c| c.clone());
+        let Some(note) = crate::dsd::pcm_reason(
+            dsd,
+            state.channels.load(Ordering::Relaxed),
+            state.exclusive.load(Ordering::Relaxed),
+            state.dop_device.load(Ordering::Relaxed),
+            caps.as_ref(),
+            state.stream_mode(),
+        ) else {
+            return;
+        };
+        if !self.ui.dsd_notes_shown.contains(&note) {
+            self.ui.queue_notice(note.clone(), Duration::from_secs(8));
+            self.ui.dsd_notes_shown.push(note);
+        }
+    }
+
     /// "03:42 • 16bit stereo • 44100Hz" for the track the producer published.
     fn build_track_info(&self) -> String {
         let state = &self.state;
         let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
         let channels = state.channels.load(Ordering::Relaxed);
         let bits = state.bits_per_sample.load(Ordering::Relaxed);
-        let ch_str = match channels {
-            1 => "mono".to_string(),
-            2 => "stereo".to_string(),
-            n => format!("{}ch", n),
+        let ch_str = crate::signal::channel_label(channels, state.ring_channels.load(Ordering::Relaxed));
+        let dsd = state.dsd_rate.load(Ordering::Relaxed);
+        let rate_str = if dsd > 0 {
+            crate::signal::dsd_info(dsd, state.stream_mode(), src_rate)
+        } else {
+            rate_label(src_rate, self.stream_rate, state)
         };
-        let rate_str = rate_label(src_rate, self.stream_rate, state);
         // 0 = a lossy codec: it has no bit depth to show.
-        let depth = if bits > 0 { format!("{bits}bit ") } else { String::new() };
+        let depth = if bits > 0 && dsd == 0 { format!("{bits}bit ") } else { String::new() };
         format!("{} • {depth}{ch_str} • {rate_str}", format_time(state.total_secs()))
     }
 
@@ -569,6 +603,7 @@ impl Player {
         }
 
         self.track_info = self.build_track_info();
+        self.note_dsd_conversion();
 
         // Load lyrics off the main thread so skip stays responsive.
         let dur = { let t = state.total_secs(); if t > 0.0 { Some(t as u32) } else { None } };
@@ -721,12 +756,20 @@ impl Player {
     /// at song C's rate after skipping back. The ring is empty here (every
     /// respawn path drains it first), so the stream can be rebuilt.
     fn match_rate_to_track(&mut self) {
-        if !self.state.exclusive.load(Ordering::Relaxed) || self.stream.is_none() {
+        if self.stream.is_none() {
             return;
         }
-        let Some(track_rate) = audio::probe_sample_rate(&self.playlist[self.ui.current]) else { return };
-        let target = self.state.exclusive_target_rate(track_rate, self.stream_rate);
-        if target != self.stream_rate {
+        let exclusive = self.state.exclusive.load(Ordering::Relaxed);
+        let Some((track_rate, mode, layout)) = audio::track_playback(&self.state, &self.playlist[self.ui.current]) else { return };
+        // Shared mode keeps the device's rate; the ring's width follows the
+        // track in both modes.
+        let target = if exclusive { self.state.target_rate(track_rate, mode, self.stream_rate) } else { self.stream_rate };
+        if target != self.stream_rate
+            || mode != self.state.stream_mode()
+            || layout != self.state.ring_layout()
+        {
+            self.state.set_stream_mode(mode);
+            self.state.set_ring(&layout);
             // Stream first, then the rate (see handle_rate_change): no stream
             // may be alive while the rate changes.
             self.stream = None;
@@ -741,7 +784,24 @@ impl Player {
     /// was working: an unplug right after it is an ordinary loss, recovered
     /// at once, not a failed open retried after a backoff.
     fn reopen_output(&mut self, current_rate: u32, target: u32, by_recovery: bool) {
-        match open_output(&self.device, current_rate, target, self.out_channels, self.buffer_size, &self.state) {
+        let opened = open_output(&self.device, current_rate, target, self.out_channels, self.buffer_size, &self.state);
+        // DoP the device refused, or that does not run at the DoP rate
+        // exactly: DoP is off for this device, and the track converts.
+        let bits = self.state.output_bits.load(Ordering::Relaxed);
+        if !crate::dsd::dsd_open_ok(self.state.stream_mode(), opened.as_ref().ok().map(|o| o.3), target, bits) {
+            drop(opened);
+            self.state.dop_device.store(false, Ordering::Relaxed);
+            if let Ok(mut native) = self.state.native_dsd.lock() {
+                native.clear();
+            }
+            self.state.set_stream_mode(crate::dsd::PlayMode::Pcm);
+            self.ui.queue_notice(crate::DOP_REFUSED.to_string(), Duration::from_secs(6));
+            let pcm = self.playlist.get(self.ui.current)
+                .and_then(|p| audio::track_playback(&self.state, p))
+                .map_or(target, |(r, m, _)| self.state.target_rate(r, m, current_rate));
+            return self.reopen_output(current_rate, pcm, by_recovery);
+        }
+        match opened {
             Ok((p, v, s, rate)) => {
                 self.prod = Some(p);
                 self.viz_cons = v;
@@ -1029,6 +1089,7 @@ impl Player {
         spawn_cover_worker(ui, new_path, cover::CoverSize::for_theme(state.theme_kind()));
 
         self.track_info = self.build_track_info();
+        self.note_dsd_conversion();
         self.publish_now_playing(0.0);
         self.save();
     }
@@ -1046,21 +1107,15 @@ impl Player {
         // consume the drain request before the respawned producer can
         // push — otherwise the drain may fire late and discard the new
         // track's first samples.
-        let free = self.prod.as_ref().map_or(0, |p| p.slots());
-        if state.ring_capacity.load(Ordering::Relaxed) - free > 0 {
-            state.reset_consumer_counter.store(true, Ordering::Release);
-            await_consumer_drain(&state);
-        }
+        let used = self.prod.as_ref().is_some_and(|p| p.slots() < p.buffer().capacity());
+        let target = take_jump_and_drain(&state, self.ui.current, used);
         // The respawn clears decode_error, so show it first — a producer that
         // caught a decoder crash jumps here to skip.
         if let Some(msg) = state.decode_error.lock().ok().and_then(|mut e| e.take()) {
             self.report_skip(msg);
         }
-        if let Some(target) = state.take_jump() {
+        if let Some(target) = target {
             ui::advance_to(&mut self.ui, &state, target);
-        } else if state.take_skip_prev() {
-            let back = self.ui.current.saturating_sub(1);
-            ui::advance_to(&mut self.ui, &state, back);
         }
         Flow::NextTrack
     }
@@ -1111,7 +1166,17 @@ impl Player {
         // ratio of it, else the next rate up — never just capped to the
         // device maximum (352.8k -> 192k).
         let new_rate = state.next_track_rate.load(Ordering::Relaxed);
-        let target_rate = state.exclusive_target_rate(new_rate, self.stream_rate);
+        // Shared mode keeps the device's rate (a rebuild there is for the
+        // ring's width).
+        let mode = state.next_track_mode.lock().map(|m| *m).unwrap_or_default();
+        let target_rate = if state.exclusive.load(Ordering::Relaxed) {
+            state.target_rate(new_rate, mode, self.stream_rate)
+        } else {
+            self.stream_rate
+        };
+        state.set_stream_mode(mode);
+        let layout = state.next_track_layout.lock().map(|l| l.clone()).unwrap_or_else(|_| crate::channels::STEREO.to_vec());
+        state.set_ring(&layout);
         self.reopen_output(self.stream_rate, target_rate, false);
 
         // Continue the playlist from the track that needs the new rate — or,
@@ -1191,6 +1256,9 @@ impl Player {
                 if let Ok(mut caps) = state.exclusive_caps.lock() {
                     *caps = None;
                 }
+                if let Ok(mut native) = state.native_dsd.lock() {
+                    native.clear();
+                }
                 if let Some(old_id) = self.device_restore.hog.take() {
                     audio::release_exclusive_mode(old_id);
                 }
@@ -1242,6 +1310,9 @@ impl Player {
 
         let moved = self.device.id().ok() != new_device.id().ok();
         self.device = new_device;
+        // DoP is the user's statement about a device: asked again for this one.
+        let name = self.device.description().map(|d| d.name().to_string()).unwrap_or_default();
+        state.dop_device.store(self.dop_flag || crate::dsd::dop_matches(&self.dop_devices, &name), Ordering::Relaxed);
         // Shared mode on a device that names a card holds that card, and one
         // through the sound server holds none (exclusive mode's card is taken
         // by prepare_exclusive_device).
@@ -1269,6 +1340,7 @@ impl Player {
             .map(|c| c.channels())
             .unwrap_or(2)
             .max(1);
+        audio::note_device_layout(&self.state, &self.device, self.out_channels);
         let device_rate = self.device.default_output_config()
             .map(|c| c.sample_rate())
             .unwrap_or(48000);
@@ -1293,6 +1365,9 @@ impl Player {
             if let Ok(mut caps) = state.exclusive_caps.lock() {
                 if moved || caps.is_none() {
                     *caps = audio::probe_rate_caps(&self.device);
+                    if let Ok(mut native) = state.native_dsd.lock() {
+                        *native = audio::probe_native_dsd(&self.device);
+                    }
                 }
             }
             if let Some(note) = locked_rate_note(&state, &self.device) {
@@ -1301,11 +1376,22 @@ impl Player {
             // Straight to the current track's rate: opening at the device's
             // default first meant a second reopen at the track start a moment
             // later.
-            self.playlist
-                .get(self.ui.current)
-                .and_then(|p| audio::probe_sample_rate(p))
-                .map_or(device_rate, |r| state.exclusive_target_rate(r, device_rate))
+            match self.playlist.get(self.ui.current).and_then(|p| audio::track_playback(&state, p)) {
+                Some((r, mode, layout)) => {
+                    state.set_stream_mode(mode);
+                    state.set_ring(&layout);
+                    state.target_rate(r, mode, device_rate)
+                }
+                None => device_rate,
+            }
         } else {
+            state.set_stream_mode(crate::dsd::PlayMode::Pcm);
+            let layout = self
+                .playlist
+                .get(self.ui.current)
+                .and_then(|p| audio::track_playback(&state, p))
+                .map_or_else(|| crate::channels::STEREO.to_vec(), |t| t.2);
+            state.set_ring(&layout);
             device_rate
         };
 
@@ -1663,8 +1749,47 @@ fn default_values(
     out
 }
 
+/// After the producer is joined: the track a jump or a skip back goes to,
+/// then the ring drained. The signal is taken FIRST: while it is pending
+/// `await_consumer_drain` returns at once (it unsticks a producer), the drain
+/// request outlived the wait, and the next stream's first callback threw the
+/// new track's opening away (a skip back from DSD to PCM rebuilds the stream).
+fn take_jump_and_drain(state: &PlayerState, current: usize, ring_used: bool) -> Option<usize> {
+    let target = state.take_jump().or_else(|| state.take_skip_prev().then(|| current.saturating_sub(1)));
+    if ring_used {
+        state.reset_consumer_counter.store(true, Ordering::Release);
+        await_consumer_drain(state);
+    }
+    target
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_jump_waits_for_the_drain() {
+        let state = Arc::new(PlayerState::new());
+        state.skip_prev.store(true, Ordering::Relaxed);
+        // The audio callback, acknowledging a drain request 30 ms later.
+        let cb = {
+            let state = Arc::clone(&state);
+            thread::spawn(move || {
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(300) {
+                    if t.elapsed() > Duration::from_millis(30) && state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(1));
+                }
+            })
+        };
+        assert_eq!(take_jump_and_drain(&state, 5, true), Some(4), "a skip back goes one track back");
+        assert!(!state.reset_consumer_counter.load(Ordering::Acquire), "returned before the callback drained");
+        cb.join().unwrap();
+        state.jump_to_track.store(9, Ordering::Relaxed);
+        assert_eq!(take_jump_and_drain(&state, 5, false), Some(9));
+        assert_eq!(take_jump_and_drain(&state, 5, false), None);
+    }
+
     use super::*;
 
     #[test]

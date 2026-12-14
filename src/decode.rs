@@ -24,7 +24,7 @@ use crate::state::RgMode;
 /// every decoded layout must pass through here. Mono is duplicated to L/R,
 /// quad and SMPTE-ordered surround layouts are downmixed (center and surrounds
 /// at -3 dB, LFE dropped).
-fn interleaved_to_stereo(input: &[f32], channels: usize, out: &mut Vec<f32>) {
+pub(crate) fn interleaved_to_stereo(input: &[f32], channels: usize, out: &mut Vec<f32>) {
     const G: f32 = std::f32::consts::FRAC_1_SQRT_2; // -3 dB
     match channels {
         0 => {}
@@ -157,7 +157,7 @@ fn enter_next_link(
     if params.sample_rate.unwrap_or(sample_rate) != sample_rate {
         return false;
     }
-    let Ok(d) = symphonia::default::get_codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()) else {
+    let Ok(d) = crate::codecs::codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()) else {
         return false;
     };
     links.start_secs += track.num_frames.unwrap_or(0) as f64 / sample_rate as f64;
@@ -190,13 +190,13 @@ fn open_first_link(
         hint.with_extension(ext);
     }
     let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
-    let format = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), meta_opts).ok()?;
+    let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta_opts).ok()?;
     let track = format.default_track(TrackType::Audio)?.clone();
     let params = track.codec_params.as_ref()?.audio()?.clone();
     if params.sample_rate.unwrap_or(sample_rate) != sample_rate {
         return None;
     }
-    let decoder = symphonia::default::get_codecs()
+    let decoder = crate::codecs::codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .ok()?;
     Some((format, track, decoder))
@@ -266,12 +266,23 @@ impl Lineup for MainLineup {
 /// The rate an exclusive-mode stream must be rebuilt at for `path`, or None
 /// when the current one serves (shared mode, or the device cannot follow —
 /// then a rebuild would land on the same rate and only cost a gap).
-fn rate_change_for(state: &PlayerState, path: &std::path::Path, output_rate: u32) -> Option<u32> {
-    if !state.exclusive.load(Ordering::Relaxed) {
-        return None;
-    }
-    let next_rate = crate::audio::probe_sample_rate(path)?;
-    (state.exclusive_target_rate(next_rate, output_rate) != output_rate).then_some(next_rate)
+///
+/// Also when the track needs another MODE at the same rate (DoP after PCM
+/// at 176.4 kHz, or the reverse): the output frames DoP, so a PCM track on
+/// a DoP stream would play as noise, and the reverse would lose the DSD.
+///
+/// And when its WIDTH differs (a discrete 5.1 track after a stereo one, or
+/// the reverse) — in shared mode too: the ring carries one width.
+fn rate_change_for(
+    state: &PlayerState,
+    path: &std::path::Path,
+    output_rate: u32,
+) -> Option<(u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>)> {
+    let (next_rate, mode, layout) = crate::audio::track_playback(state, path)?;
+    let exclusive = state.exclusive.load(Ordering::Relaxed);
+    let rate_or_mode = exclusive
+        && (state.target_rate(next_rate, mode, output_rate) != output_rate || mode != state.stream_mode());
+    (rate_or_mode || layout != state.ring_layout()).then_some((next_rate, mode, layout))
 }
 
 /// True when the producer must stop waiting and unwind: main sets one of these
@@ -652,8 +663,9 @@ fn flush_resampler(
     crossfade_samples: usize,
     mut tail_buf: Option<&mut std::collections::VecDeque<f32>>,
     chain_bufs: &mut ChainBufs,
+    channels: usize,
+    mut wide_dsp: Option<&mut crate::wide_dsp::WideDsp>,
 ) {
-    let channels = 2usize;
     let chunk_size = resampler.input_frames_next();
     let pending_frames = pending.len() / channels;
     let ratio = output_rate as f64 / src_rate as f64;
@@ -692,13 +704,21 @@ fn flush_resampler(
                 // Through the full DSP chain, same as the packet loop — pushing
                 // raw here skipped EQ/RG/etc. for the final ~20 ms of every
                 // resampled track.
-                apply_chain_and_push(
-                    &resamp_out[..take * channels], producer, state,
-                    eq, effects, crossfeed, rg_linear,
-                    xfade_in, crossfade_pos, crossfade_samples,
-                    tail_buf.as_deref_mut(),
-                    chain_bufs,
-                );
+                if channels == 2 {
+                    apply_chain_and_push(
+                        &resamp_out[..take * channels], producer, state,
+                        eq, effects, crossfeed, rg_linear,
+                        xfade_in, crossfade_pos, crossfade_samples,
+                        tail_buf.as_deref_mut(),
+                        chain_bufs,
+                    );
+                } else {
+                    let block = &mut resamp_out[..take * channels];
+                    if let Some(w) = wide_dsp.as_deref_mut() {
+                        w.process(block, rg_linear, state.balance_value());
+                    }
+                    push_all(producer, state, block);
+                }
                 frames_wanted -= take;
             }
             Err(_) => break,
@@ -724,7 +744,7 @@ fn flush_carry(
     let mut pos = 0;
     flush_resampler(
         &mut c.resampler, &c.pending, c.src_rate, output_rate, &mut out, &mut planes,
-        producer, state, eq, effects, crossfeed, c.rg_linear, None, &mut pos, 0, None, &mut bufs,
+        producer, state, eq, effects, crossfeed, c.rg_linear, None, &mut pos, 0, None, &mut bufs, 2, None,
     );
 }
 
@@ -845,6 +865,8 @@ fn request_rate_change(
     effects: &mut crate::effects::EffectsChain,
     crossfeed: &mut crate::crossfeed::CrossfeedFilter,
     rate: u32,
+    mode: crate::dsd::PlayMode,
+    layout: Vec<crate::channels::Pos>,
     next: Pick,
 ) {
     if let Some(mut t) = crossfade_tail.take() {
@@ -854,6 +876,12 @@ fn request_rate_change(
         flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
     }
     state.next_track_rate.store(rate, Ordering::Relaxed);
+    if let Ok(mut m) = state.next_track_mode.lock() {
+        *m = mode;
+    }
+    if let Ok(mut l) = state.next_track_layout.lock() {
+        *l = layout;
+    }
     if let Ok(mut p) = state.producer_pick.lock() {
         *p = Some(next);
     }
@@ -885,6 +913,11 @@ pub fn decode_playlist(
     let mut first_iteration = true;
     // Resampler handed from the previous track across a gapless join.
     let mut carry: Option<ResamplerCarry> = None;
+    // A DSD→PCM decoder carried across a gapless join (its filters hold the
+    // last track's final microseconds): the next DSD track at the same rate
+    // and channel count continues it instead of starting from silence,
+    // which dipped at every join of a DSD album. (DSD rate, channels.)
+    let mut dsd_carry: Option<(u32, usize, Box<dyn symphonia::core::codecs::audio::AudioDecoder>)> = None;
     // The previous track ended by a user skip rather than running out. Only a
     // jump in the audio (skip, seek, a new producer) should reset the DSP
     // filters; a natural track change is continuous audio and must not.
@@ -976,7 +1009,7 @@ pub fn decode_playlist(
         // here is just allocator churn we throw away. `Limit::Maximum(0)`
         // makes the demuxer skip the visual entirely.
         let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
-        let mut format = match symphonia::default::get_probe()
+        let mut format = match crate::codecs::probe()
             .probe(&hint, mss, FormatOptions::default(), meta_opts)
         {
             Ok(p) => p,
@@ -1009,21 +1042,62 @@ pub fn decode_playlist(
         // resampler, DSP chain, ring buffer, audio callback — runs on stereo;
         // interleaved_to_stereo converts right after each packet is decoded.
         let src_channels = audio_params.channels.as_ref().map(|c| c.count()).unwrap_or(2);
-        let channels = 2usize;
         // 0 = no bit depth: lossy codecs (AAC, MP3, Vorbis, Opus) have none,
         // and showing "16-bit" for them (a guess) put it on every .m4a.
         let bits_per_sample = audio_params.bits_per_sample.unwrap_or(0);
         let total = track.num_frames.unwrap_or(0);
 
-        let mut decoder = match symphonia::default::get_codecs()
-            .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
-        {
+        // DSD on a DoP or native-DSD stream decodes to payload frames that
+        // nothing may touch (no resampler, DSP, crossfade or limiter: see
+        // `payload` below); any other DSD converts to PCM like a PCM file.
+        let is_dsd = audio_params.codec == crate::dsd::CODEC_DSD;
+        let payload = is_dsd && state.stream_mode().is_payload();
+        let dsd_key = (audio_params.sample_rate.unwrap_or(0), audio_params.channels.as_ref().map_or(0, |c| c.count()));
+        let carried = dsd_carry.take().filter(|c| is_dsd && !payload && (c.0, c.1) == dsd_key);
+        let made = if let Some((_, _, d)) = carried {
+            Ok(d)
+        } else if payload {
+            crate::dsd::decoder::DsdDecoder::with_output(&audio_params, crate::dsd::decoder::DsdOutput::Payload)
+                .map(|d| Box::new(d) as Box<dyn symphonia::core::codecs::audio::AudioDecoder>)
+                .map_err(|e| e.to_string())
+        } else {
+            crate::codecs::codecs()
+                .make_audio_decoder(&audio_params, &AudioDecoderOptions::default())
+                .map_err(|e| e.to_string())
+        };
+        let mut decoder = match made {
             Ok(d) => d,
             Err(e) => {
                 state.report_skip_error(path, &e);
                 skip_track!();
             }
         };
+        // A DSD decoder outputs its own rate (PCM, or DSD / 16): that is the
+        // track's rate from here on, and its length is counted in it.
+        let (sample_rate, total) = match decoder.codec_params().sample_rate {
+            Some(out) if is_dsd && out > 0 => (out, total / u64::from((sample_rate / out).max(1))),
+            _ => (sample_rate, total),
+        };
+        // Discrete multichannel: the stream was opened as wide as this
+        // track (see `rate_change_for`); otherwise everything runs stereo,
+        // downmixed right after decode.
+        let wide = !payload && src_channels > 2 && state.ring_channels.load(Ordering::Relaxed) == src_channels;
+        let channels = if wide { src_channels } else { 2 };
+        // Its DSP (EQ by pairs, ReplayGain, balance by side, a linked
+        // limiter); crossfeed and the effects are stereo ideas, left out.
+        let mut wide_dsp = wide.then(|| {
+            let positions = crate::channels::file_positions(audio_params.channels.as_ref(), src_channels);
+            crate::wide_dsp::WideDsp::new(positions, output_rate, eq)
+        });
+        if wide && (effects.is_active() || crossfeed.is_active()) {
+            if let Ok(mut n) = state.decode_notice.lock() {
+                *n = Some("crossfeed and effects are off for multichannel".to_string());
+            }
+        }
+        if payload && sample_rate != output_rate {
+            state.report_skip_error(path, format!("native DSD needs the output at {sample_rate} Hz, it runs at {output_rate} Hz"));
+            skip_track!();
+        }
 
         // --- Read ReplayGain tags ---
         // 0.6 unifies probe-side and container metadata into the format reader,
@@ -1110,9 +1184,9 @@ pub fn decode_playlist(
                 match lineup.next_after(state, prev) {
                     Some(fresh) if fresh.path == pick.path => pick = fresh,
                     Some(fresh) => {
-                        if let Some(rate) = rate_change_for(state, &fresh.path, output_rate) {
+                        if let Some((rate, mode, layout)) = rate_change_for(state, &fresh.path, output_rate) {
                             request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                                output_rate, eq, effects, crossfeed, rate, fresh);
+                                output_rate, eq, effects, crossfeed, rate, mode, layout, fresh);
                             break;
                         }
                         pick = fresh;
@@ -1188,6 +1262,7 @@ pub fn decode_playlist(
         // --- Update track info ---
         state.track_info_ready.store(false, Ordering::Relaxed);
         state.sample_rate.store(sample_rate as u64, Ordering::Relaxed);
+        state.dsd_rate.store(if is_dsd { dsd_key.0 } else { 0 }, Ordering::Relaxed);
         state.total_samples.store(total, Ordering::Relaxed);
         state.samples_played.store(0, Ordering::Relaxed);
         // Whatever is still queued belongs to the previous track; the clock
@@ -1222,9 +1297,17 @@ pub fn decode_playlist(
         first_iteration = false;
 
         // --- Crossfade setup for this track ---
-        let xfade_in = crossfade_tail.take();
+        // A payload track never crossfades: mixing would destroy the DSD
+        // bits. A tail held from the track before plays out in full first.
+        let xfade_in = match crossfade_tail.take() {
+            Some(mut t) if payload => {
+                push_held_tail(producer, state, &mut t);
+                None
+            }
+            t => t,
+        };
         let mut crossfade_pos: usize = 0;
-        let capture_tail = crossfade_samples > 0;
+        let capture_tail = crossfade_samples > 0 && !payload && !wide;
         let mut tail_buf: std::collections::VecDeque<f32> = if capture_tail { std::collections::VecDeque::with_capacity(crossfade_samples) } else { std::collections::VecDeque::new() };
 
         let chunk_size = resampler.as_ref().map(|r| r.input_frames_next()).unwrap_or(1024);
@@ -1430,6 +1513,9 @@ pub fn decode_playlist(
                         eq.load_preset(&eq_presets[idx], output_rate as f32);
                     }
                 }
+                if let Some(w) = wide_dsp.as_mut() {
+                    w.resync_eq(eq);
+                }
             }
 
             // Check for live effects preset change
@@ -1518,13 +1604,22 @@ pub fn decode_playlist(
                 had_audio = true;
                 state.produced_audio.store(true, Ordering::Relaxed);
             }
+            // DSD payload: straight to the ring, untouched.
+            if payload {
+                push_all(producer, state, &raw_buf);
+                continue;
+            }
 
             // Convert the source layout to interleaved stereo (appends to pending).
             // The layout comes from THIS buffer, not the codec parameters: a
             // stream can change channel count mid-file (concatenated MP3s going
             // mono -> stereo), and reading it with the old count misreads the
             // interleave — half- or double-speed playback.
-            downmix_to_stereo(&raw_buf, decoded.spec().channels(), &mut pending);
+            if wide {
+                pending.extend_from_slice(&raw_buf);
+            } else {
+                downmix_to_stereo(&raw_buf, decoded.spec().channels(), &mut pending);
+            }
 
             // Resample if needed
             decoded_buf.clear();
@@ -1570,12 +1665,17 @@ pub fn decode_playlist(
                 decoded_buf.extend_from_slice(&pending);
                 pending.clear();
             };
-            apply_chain_and_push(
-                &decoded_buf, producer, state, eq, effects, crossfeed, rg_linear,
-                xfade_in.as_ref(), &mut crossfade_pos, crossfade_samples,
-                if capture_tail { Some(&mut tail_buf) } else { None },
-                &mut chain_bufs,
-            );
+            if let Some(w) = wide_dsp.as_mut() {
+                w.process(&mut decoded_buf, rg_linear, state.balance_value());
+                push_all(producer, state, &decoded_buf);
+            } else {
+                apply_chain_and_push(
+                    &decoded_buf, producer, state, eq, effects, crossfeed, rg_linear,
+                    xfade_in.as_ref(), &mut crossfade_pos, crossfade_samples,
+                    if capture_tail { Some(&mut tail_buf) } else { None },
+                    &mut chain_bufs,
+                );
+            }
         }
 
         // What comes next: the same track (repeat-one), or main's answer
@@ -1612,12 +1712,15 @@ pub fn decode_playlist(
         // next track reuses them at the same source rate, or flushes them first
         // at any other. Otherwise drain it now. A skip or producer exit
         // discards it: that audio is being thrown away.
+        if is_dsd && !payload && !skipped && !broke_for_skip {
+            dsd_carry = Some((dsd_key.0, dsd_key.1, decoder));
+        }
         if let Some(mut r) = resampler.take() {
             if !skipped && !broke_for_skip {
                 // Kept with no next track too: one queued while this one plays
                 // out continues it (see the final wait below), and the carry
                 // is flushed there if none comes.
-                if crossfade_samples == 0 {
+                if crossfade_samples == 0 && !wide {
                     carry = Some(ResamplerCarry {
                         resampler: r,
                         src_rate: sample_rate,
@@ -1632,6 +1735,8 @@ pub fn decode_playlist(
                         xfade_in.as_ref(), &mut crossfade_pos, crossfade_samples,
                         if capture_tail { Some(&mut tail_buf) } else { None },
                         &mut chain_bufs,
+                        channels,
+                        wide_dsp.as_mut(),
                     );
                 }
             }
@@ -1664,9 +1769,9 @@ pub fn decode_playlist(
         match next {
             Some(next) => {
                 // Exclusive mode: the next track needs the stream at another rate.
-                if let Some(rate) = rate_change_for(state, &next.path, output_rate) {
+                if let Some((rate, mode, layout)) = rate_change_for(state, &next.path, output_rate) {
                     request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                        output_rate, eq, effects, crossfeed, rate, next);
+                        output_rate, eq, effects, crossfeed, rate, mode, layout, next);
                     break; // Exit decode_playlist for stream rebuild
                 }
                 let finished = std::mem::replace(&mut pick, next);
@@ -1748,9 +1853,9 @@ pub fn decode_playlist(
                 }
                 match next {
                     Some(next) => {
-                        if let Some(rate) = rate_change_for(state, &next.path, output_rate) {
+                        if let Some((rate, mode, layout)) = rate_change_for(state, &next.path, output_rate) {
                             request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                                output_rate, eq, effects, crossfeed, rate, next);
+                                output_rate, eq, effects, crossfeed, rate, mode, layout, next);
                             break;
                         }
                         asked_after = Some(std::mem::replace(&mut pick, next));
@@ -2005,6 +2110,25 @@ mod chain_tests {
     use std::sync::Arc;
     use std::time::Instant;
 
+    /// A DoP stream at 176.4 kHz followed by a 176.4 kHz PCM file: the rate
+    /// is the same, the mode is not — the stream must be rebuilt, or PCM
+    /// would be framed as DoP.
+    #[test]
+    fn a_mode_change_at_the_same_rate_rebuilds() {
+        let dir = std::env::temp_dir().join(format!("keet_mode_change_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pcm_176k.wav");
+        write_wav(&path, 176_400, 2, WavFmt::Pcm16, &vec![0.0; 2 * 1764]);
+        let state = PlayerState::new();
+        state.exclusive.store(true, std::sync::atomic::Ordering::Relaxed);
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 352_800)], max: 352_800, ..Default::default() });
+        state.set_stream_mode(crate::dsd::PlayMode::Dop);
+        assert_eq!(super::rate_change_for(&state, &path, 176_400), Some((176_400, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())));
+        state.set_stream_mode(crate::dsd::PlayMode::Pcm);
+        assert_eq!(super::rate_change_for(&state, &path, 176_400), None, "same rate, same mode");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // ---- WAV synthesis -----------------------------------------------------
 
     #[derive(Clone, Copy)]
@@ -2117,6 +2241,14 @@ mod chain_tests {
         let cap = 1 << 16;
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.rg_mode.store(rg as u8, Ordering::Relaxed);
+        if let Some(width) = WIDE_FOR_TEST.with(|w| w.get()) {
+            state.set_ring(&crate::channels::DeviceOrder::Wave.positions(width));
+            state.device_channels.store(8, Ordering::Relaxed);
+        }
+        if let Some(balance) = DOP_MODE_FOR_TEST.with(|m| m.get()) {
+            state.set_stream_mode(crate::dsd::PlayMode::Dop);
+            state.balance.store(balance, Ordering::Relaxed);
+        }
         let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
         let st = Arc::clone(&state);
         let list = paths.to_vec();
@@ -2158,6 +2290,146 @@ mod chain_tests {
             }
         }
         (out, state)
+    }
+
+    /// A DSF test file, channel `c`'s byte `i` = `fill(c, i)` (as stored).
+    fn tmp_dsf(name: &str, samples: u64, fill: impl Fn(u32, u64) -> u8) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("keet_chain_{name}_{}.dsf", std::process::id()));
+        std::fs::write(&p, crate::dsd::dsf::tests::make_dsf(2, 2_822_400, samples, 4096, fill, None)).unwrap();
+        p
+    }
+
+    /// The payload frames a file decodes to, straight from the decoder.
+    fn direct_payload(path: &PathBuf) -> Vec<f32> {
+        let mss = MediaSourceStream::new(Box::new(std::fs::File::open(path).unwrap()), Default::default());
+        let mut hint = Hint::new();
+        hint.with_extension("dsf");
+        let mut f = crate::codecs::probe().probe(&hint, mss, Default::default(), Default::default()).unwrap();
+        let p = f.default_track(TrackType::Audio).unwrap().codec_params.as_ref().and_then(|c| c.audio()).unwrap().clone();
+        let mut d = crate::dsd::decoder::DsdDecoder::with_output(&p, crate::dsd::decoder::DsdOutput::Payload).unwrap();
+        let mut out = Vec::new();
+        while let Some(pk) = f.next_packet().unwrap() {
+            let buf = symphonia::core::codecs::audio::AudioDecoder::decode(&mut d, &pk).unwrap();
+            let mut v = vec![0.0f32; buf.samples_interleaved()];
+            buf.copy_to_slice_interleaved(&mut v);
+            out.extend(v);
+        }
+        out
+    }
+
+    /// `run_chain_state` on a DoP stream (the producer reads the mode).
+    fn run_chain_dop(paths: &[PathBuf], eq_preset: Option<usize>, crossfade_secs: u32, balance: i32) -> Vec<f32> {
+        DOP_MODE_FOR_TEST.with(|m| m.set(Some(balance)));
+        let out = run_chain_state(paths, 176_400, RgMode::Track, crossfade_secs, false, eq_preset).0;
+        DOP_MODE_FOR_TEST.with(|m| m.set(None));
+        out
+    }
+
+    thread_local! {
+        /// Set by `run_chain_dop`: the next `run_chain_state` runs on a DoP
+        /// stream with this balance.
+        static DOP_MODE_FOR_TEST: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn dop_payload_reaches_the_ring_unchanged() {
+        let path = tmp_dsf("dop_payload", 4096 * 8 * 6, |c, i| (i as u8).wrapping_mul(31).wrapping_add(c as u8));
+        let want = direct_payload(&path);
+        let got = run_chain_dop(&[path], Some(1), 3, -20);
+        assert_eq!(got.len(), want.len(), "every frame, nothing added or lost");
+        assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "bit for bit");
+    }
+
+    /// Converted DSD is gapless too: the converter's filters carry across the
+    /// join, as the resampler does, so a DSD album split into tracks plays
+    /// as one stream.
+    #[test]
+    fn converted_dsd_split_vs_whole() {
+        let fill = |c: u32, i: u64| (i as u8).wrapping_mul(13) ^ ((c as u8) << 4);
+        let whole = tmp_dsf("pcm_whole", 4096 * 8 * 4, fill);
+        let a = tmp_dsf("pcm_a", 4096 * 8 * 2, fill);
+        let b = tmp_dsf("pcm_b", 4096 * 8 * 2, move |c, i| fill(c, i + 4096 * 2));
+        let split = run_chain(&[a, b], 88_200, RgMode::Off);
+        let one = run_chain(&[whole], 88_200, RgMode::Off);
+        assert_eq!(split.len(), one.len());
+        assert!(max_abs_diff(&split, &one) < 1e-6, "join differs by {}", max_abs_diff(&split, &one));
+    }
+
+    #[test]
+    fn dop_split_vs_whole() {
+        let fill = |c: u32, i: u64| (i as u8).wrapping_mul(7) ^ (c as u8);
+        let whole = tmp_dsf("dop_whole", 4096 * 8 * 4, fill);
+        let a = tmp_dsf("dop_a", 4096 * 8 * 2, fill);
+        let b = tmp_dsf("dop_b", 4096 * 8 * 2, move |c, i| fill(c, i + 4096 * 2));
+        let split = run_chain_dop(&[a, b], None, 0, 0);
+        let one = run_chain_dop(&[whole], None, 0, 0);
+        assert_eq!(split.len(), one.len());
+        assert!(split.iter().zip(&one).all(|(x, y)| x.to_bits() == y.to_bits()), "a split DoP stream plays as the whole");
+    }
+
+    thread_local! {
+        /// Set by `run_chain_wide`: the next `run_chain_state` runs on a ring
+        /// this many channels wide.
+        static WIDE_FOR_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn run_chain_wide(paths: &[PathBuf], rate: u32, width: usize) -> Vec<f32> {
+        WIDE_FOR_TEST.with(|w| w.set(Some(width)));
+        let out = run_chain_state(paths, rate, RgMode::Off, 0, false, None).0;
+        WIDE_FOR_TEST.with(|w| w.set(None));
+        out
+    }
+
+    /// Six channels, each its own ramp (channel c, frame i = c/10 + i/1e5).
+    fn six_channel_wav(name: &str, frames: usize, rate: u32) -> (PathBuf, Vec<f32>) {
+        let data: Vec<f32> = (0..frames).flat_map(|i| (0..6).map(move |c| c as f32 / 10.0 + i as f32 / 100_000.0)).collect();
+        let p = tmp_wav(name);
+        write_wav(&p, rate, 6, WavFmt::F32, &data);
+        (p, data)
+    }
+
+    #[test]
+    fn a_six_channel_wav_fills_a_six_wide_ring() {
+        let (p, data) = six_channel_wav("wide6", 4800, 48_000);
+        let out = run_chain_wide(&[p], 48_000, 6);
+        assert_eq!(out.len(), data.len(), "six wide, every frame");
+        assert!(out.iter().zip(&data).all(|(a, b)| a.to_bits() == b.to_bits()), "sample-exact with everything off");
+    }
+
+    #[test]
+    fn the_channel_id_file_plays_each_burst_in_its_own_channel() {
+        let out = run_chain_wide(&[fixture("channel_id_7_1.flac")], 48_000, 8);
+        assert_eq!(out.len(), 8 * 48_000 * 8, "8 s, 8 channels wide");
+        for burst in 0..8 {
+            // The middle of the burst: the energy per channel.
+            let frames = burst * 48_000 + 10_000..burst * 48_000 + 30_000;
+            let energy: Vec<f32> = (0..8).map(|c| frames.clone().map(|f| out[f * 8 + c].powi(2)).sum()).collect();
+            let loudest = (0..8).max_by(|&a, &b| energy[a].total_cmp(&energy[b])).unwrap();
+            assert_eq!(loudest, burst, "burst {burst}: {energy:?}");
+            assert!(energy.iter().enumerate().all(|(c, &e)| c == burst || e == 0.0), "only its channel");
+        }
+    }
+
+    #[test]
+    fn a_stereo_ring_still_downmixes_six_channels() {
+        let (p, _) = six_channel_wav("wide6_down", 4800, 48_000);
+        let out = run_chain_wide(&[p], 48_000, 2);
+        assert_eq!(out.len(), 4800 * 2, "stereo, as today");
+    }
+
+    #[test]
+    fn a_change_of_width_rebuilds_the_stream() {
+        let (six, _) = six_channel_wav("width_six", 480, 48_000);
+        let stereo = tmp_wav("width_stereo");
+        write_wav(&stereo, 48_000, 2, WavFmt::F32, &vec![0.0; 960]);
+        let state = PlayerState::new();
+        state.device_channels.store(8, std::sync::atomic::Ordering::Relaxed);
+        state.set_ring(&crate::channels::DeviceOrder::Wave.positions(6));
+        // Shared mode too: an 8-channel device in shared mode is just as wide.
+        assert_eq!(super::rate_change_for(&state, &stereo, 48_000).map(|c| c.2.len()), Some(2));
+        assert_eq!(super::rate_change_for(&state, &six, 48_000), None, "same layout, same rate");
+        state.set_ring(&crate::channels::STEREO);
+        assert_eq!(super::rate_change_for(&state, &six, 48_000).map(|c| c.2.len()), Some(6));
     }
 
     // ---- analysis ----------------------------------------------------------
@@ -2587,7 +2859,7 @@ mod chain_tests {
         // decided the outcome, and 4x still failed now and then on slow cores.
         const SPEEDUP: f64 = 2.0;
         let state = Arc::new(PlayerState::new());
-        let cap = crate::state::ring_capacity_for(rate);
+        let cap = crate::state::ring_capacity(rate, 2);
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.output_rate.store(rate as u64, Ordering::Relaxed);
         state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
@@ -2925,13 +3197,13 @@ mod chain_tests {
         let mss = MediaSourceStream::new(Box::new(file), Default::default());
         let mut hint = Hint::new();
         hint.with_extension("flac");
-        let mut format = symphonia::default::get_probe()
+        let mut format = crate::codecs::probe()
             .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
             .unwrap();
         let track = format.default_track(TrackType::Audio).unwrap().clone();
         let params = track.codec_params.as_ref().and_then(|c| c.audio()).unwrap().clone();
         assert_eq!(params.bits_per_sample, Some(24));
-        let mut dec = symphonia::default::get_codecs()
+        let mut dec = crate::codecs::codecs()
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
             .unwrap();
         let mut direct: Vec<f32> = Vec::new();
@@ -3092,7 +3364,7 @@ mod chain_tests {
         ui.current = start;
 
         let state = Arc::new(PlayerState::new());
-        let cap = crate::state::ring_capacity_for(rate);
+        let cap = crate::state::ring_capacity(rate, 2);
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.output_rate.store(rate as u64, Ordering::Relaxed);
         state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);

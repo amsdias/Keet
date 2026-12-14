@@ -4,7 +4,7 @@ use std::thread::JoinHandle;
 use std::time::Instant;
 use std::path::PathBuf;
 
-pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "aac", "m4a", "mp4", "m4b", "aiff", "aif"];
+pub const SUPPORTED_EXTENSIONS: &[&str] = &["mp3", "flac", "wav", "ogg", "aac", "m4a", "mp4", "m4b", "aiff", "aif", "dsf", "dff"];
 pub const VIZ_BUFFER_SIZE: usize = 8192; // The viz tap's smallest ring
 
 /// The viz tap's ring at an output rate: the analyser drains it once a
@@ -16,11 +16,16 @@ pub fn viz_capacity_for(output_rate: u32) -> usize {
     (output_rate as usize / 2).max(VIZ_BUFFER_SIZE)
 }
 
-/// Ring buffer capacity for a given output rate: ~4 seconds of stereo f32.
-/// Sized per-stream rather than worst-case — 48 kHz output => 1.5 MB, 192 kHz => 6 MB.
-#[inline]
-pub const fn ring_capacity_for(output_rate: u32) -> usize {
-    output_rate as usize * 2 * 4
+/// The most samples a ring holds (16 MB): native DSD512 runs its ring at
+/// 1.41 MHz, where 4 s was 45 MB — and on Linux, glibc kept the heap that
+/// size once it had been. Still 1.5 s of DSD512, 3 s of DSD256.
+pub const RING_MAX_SAMPLES: usize = 1 << 22;
+
+/// Ring capacity in samples: ~4 s of `channels` at `rate`, at most
+/// `RING_MAX_SAMPLES`, always whole frames.
+pub fn ring_capacity(rate: u32, channels: usize) -> usize {
+    let ch = channels.max(1);
+    (rate as usize * 4 * ch).min(RING_MAX_SAMPLES / ch * ch)
 }
 
 // Visualization constants
@@ -354,6 +359,12 @@ impl RateCaps {
         }
     }
 
+    /// The device can run at exactly `rate` (a device that never switches,
+    /// Bluetooth, offers none).
+    pub fn offers(&self, rate: u32) -> bool {
+        !self.fixed && (self.any || self.ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&rate)))
+    }
+
     /// The rate a track at `desired` should play at on this device. Chosen from
     /// the device's rates alone — never from what played before, or the result
     /// would depend on history (keeping the current rate when the file's is not
@@ -593,6 +604,32 @@ pub struct PlayerState {
     /// Set by main (which owns the device); read by the producer at a track
     /// boundary to decide whether a stream rebuild would change anything.
     pub(crate) exclusive_caps: Mutex<Option<RateCaps>>,
+    /// The device in use takes DSD over DoP (`--dop`, or `dop_devices`
+    /// names it): set by main for every device it opens.
+    pub dop_device: AtomicBool,
+    /// The playing track's DSD rate (0 = a PCM track), set by the producer
+    /// with the rest of the track info.
+    pub dsd_rate: AtomicU32,
+    /// How many channels the ring carries (2, or a discrete multichannel
+    /// track's count), set before every open like the mode.
+    pub ring_channels: AtomicUsize,
+    /// The ring's speaker layout (`ring_channels` long): two files of one
+    /// width can still route differently (5.1 with side or back surrounds).
+    ring_layout: Mutex<Vec<crate::channels::Pos>>,
+    /// The layout the next track needs (with `next_track_rate`).
+    pub next_track_layout: Mutex<Vec<crate::channels::Pos>>,
+    /// The output device's channel count and order (set at every open).
+    pub device_channels: AtomicUsize,
+    pub device_order: Mutex<crate::channels::DeviceOrder>,
+    /// `config.json` `downmix`: always stereo.
+    pub downmix: AtomicBool,
+    /// Native DSD formats the exclusive device offers (Linux, part 3).
+    pub native_dsd: Mutex<Vec<crate::dsd::NativeDsdCap>>,
+    /// How the open stream plays (PCM, DoP, native DSD): set right before
+    /// every open, read by the producer and the output.
+    stream_mode: Mutex<crate::dsd::PlayMode>,
+    /// The mode the next track needs (with `next_track_rate`).
+    pub next_track_mode: Mutex<crate::dsd::PlayMode>,
     /// The track the producer is opening/decoding right now. Unlike
     /// producer_pick (updated once a track's audio is about to play), this is
     /// current the moment decoding starts — what a crash report needs.
@@ -644,7 +681,7 @@ impl PlayerState {
             producer_done: AtomicBool::new(false),
             track_info_ready: AtomicBool::new(false),
             buffer_level: AtomicUsize::new(0),
-            ring_capacity: AtomicUsize::new(ring_capacity_for(48_000)),
+            ring_capacity: AtomicUsize::new(ring_capacity(48_000, 2)),
             reset_consumer_counter: AtomicBool::new(false),
             viz_mode: AtomicU8::new(VizMode::None as u8),
             peak_left: AtomicU32::new(0),
@@ -697,6 +734,17 @@ impl PlayerState {
             balance: AtomicI32::new(0),
             exclusive: AtomicBool::new(false),
             exclusive_caps: Mutex::new(None),
+            dop_device: AtomicBool::new(false),
+            dsd_rate: AtomicU32::new(0),
+            ring_channels: AtomicUsize::new(2),
+            ring_layout: Mutex::new(crate::channels::STEREO.to_vec()),
+            next_track_layout: Mutex::new(crate::channels::STEREO.to_vec()),
+            device_channels: AtomicUsize::new(2),
+            device_order: Mutex::new(crate::channels::DeviceOrder::platform()),
+            downmix: AtomicBool::new(false),
+            native_dsd: Mutex::new(Vec::new()),
+            stream_mode: Mutex::new(crate::dsd::PlayMode::Pcm),
+            next_track_mode: Mutex::new(crate::dsd::PlayMode::Pcm),
             producer_decoding: Mutex::new(None),
             xrun_count: AtomicU64::new(0),
             device_rerouted: AtomicBool::new(false),
@@ -787,6 +835,35 @@ impl PlayerState {
     /// The rate an exclusive-mode switch toward `desired` would actually land
     /// on, starting from `current`. Without captured caps, assume the switch
     /// succeeds.
+    /// Set the ring's layout (and width) before an open.
+    pub fn set_ring(&self, layout: &[crate::channels::Pos]) {
+        if let Ok(mut l) = self.ring_layout.lock() {
+            *l = layout.to_vec();
+        }
+        self.ring_channels.store(layout.len().max(2), Ordering::Relaxed);
+    }
+
+    pub fn ring_layout(&self) -> Vec<crate::channels::Pos> {
+        self.ring_layout.lock().map(|l| l.clone()).unwrap_or_else(|_| crate::channels::STEREO.to_vec())
+    }
+
+    pub fn stream_mode(&self) -> crate::dsd::PlayMode {
+        self.stream_mode.lock().map(|m| *m).unwrap_or_default()
+    }
+
+    pub fn set_stream_mode(&self, mode: crate::dsd::PlayMode) {
+        if let Ok(mut m) = self.stream_mode.lock() {
+            *m = mode;
+        }
+    }
+
+    /// The rate a stream for a track in `mode` opens at: native DSD runs at
+    /// its payload rate whatever the device's PCM rates are (the device
+    /// opens at the word rate); everything else by `exclusive_target_rate`.
+    pub fn target_rate(&self, desired: u32, mode: crate::dsd::PlayMode, current: u32) -> u32 {
+        if matches!(mode, crate::dsd::PlayMode::NativeDsd(_)) { desired } else { self.exclusive_target_rate(desired, current) }
+    }
+
     pub fn exclusive_target_rate(&self, desired: u32, current: u32) -> u32 {
         self.exclusive_caps
             .lock()
@@ -1470,6 +1547,8 @@ pub struct UiState {
     /// A first Esc in the player view asked "press Esc again to quit" and
     /// waits until then for the second.
     pub esc_quit_until: Option<Instant>,
+    /// The reasons for converting DSD already shown this session (each once).
+    pub dsd_notes_shown: Vec<String>,
     /// The output device's name, for Classic's header (kept current by
     /// recovery and the default-device poll).
     pub device_name: String,
@@ -1753,6 +1832,7 @@ impl UiState {
             lyrics_source: None,
             too_small: false,
             esc_quit_until: None,
+            dsd_notes_shown: Vec::new(),
             help_return: ViewMode::Player,
             eq_return: ViewMode::Player,
             device_name: String::new(),
@@ -1920,6 +2000,16 @@ impl UiState {
 
 #[cfg(test)]
 mod state_tests {
+    #[test]
+    fn the_ring_holds_four_seconds_up_to_a_cap() {
+        assert_eq!(ring_capacity(48_000, 2), 384_000);
+        assert_eq!(ring_capacity(44_100, 6), 1_058_400);
+        // Native DSD512 runs its ring at 1.41 MHz: 4 s was 45 MB.
+        assert_eq!(ring_capacity(1_411_200, 2), RING_MAX_SAMPLES);
+        let six = ring_capacity(192_000, 6);
+        assert!(six <= RING_MAX_SAMPLES && six.is_multiple_of(6) && six > RING_MAX_SAMPLES - 6, "whole frames: {six}");
+    }
+
     #[test]
     fn the_raw_peaks_keep_the_loudest_until_taken() {
         let st = PlayerState::new();

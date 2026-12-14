@@ -33,6 +33,9 @@ pub struct Options {
     pub rg_mode: RgMode,
     pub device: Option<String>,
     pub exclusive: bool,
+    /// `--dop`: the device played on takes DoP, for this run only (never
+    /// saved: a DAC swapped later must not inherit it).
+    pub dop: bool,
     pub cover: bool,
     pub theme: Option<ThemeKind>,
     /// A `--theme` value that names no theme (warned about, then ignored).
@@ -57,6 +60,7 @@ impl Default for Options {
             rg_mode: RgMode::Track,
             device: None,
             exclusive: false,
+            dop: false,
             cover: true,
             theme: None,
             unknown_theme: None,
@@ -89,6 +93,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--repeat" | "-r" => o.repeat = true,
             "--quality" | "-q" => o.hq_resampler = true,
             "--exclusive" => o.exclusive = true,
+            "--dop" => o.dop = true,
             "--no-cover" => o.cover = false,
             "--verbose" => {}
             "--eq" | "-e" => o.eq = value(),
@@ -201,6 +206,12 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
 ];
 
 /// The `--help` text.
+/// `--dop` in the help: what it is, and how to find out whether a DAC
+/// takes it (Keet cannot ask: no OS reports DoP support).
+pub const DOP_HELP: &str = "      --dop              With --exclusive: this DAC takes DSD over DoP (this run only;
+                         config.json dop_devices for good). Try it at a low volume:
+                         a DAC that takes DoP shows DSD and plays music; one that does not plays a steady hiss";
+
 pub fn print_help() {
     println!("\x1B[1mKeet\x1B[0m {VERSION} — Terminal audio player with real-time visualization and parametric EQ");
     println!();
@@ -220,6 +231,7 @@ pub fn print_help() {
     println!("                         (exact before part of it, any case)");
     println!("      --exclusive        Exclusive mode: bit-perfect, per-track sample rate, device lock");
     println!("                         (macOS: any device; Linux: a card's hw: device, see --list-devices)");
+    println!("{DOP_HELP}");
     println!("      --no-cover         Disable album cover display");
     println!("      --theme <name>     UI theme: classic (default), minimal, hifi");
     println!("      --list-devices     List available output devices and exit");
@@ -227,7 +239,7 @@ pub fn print_help() {
     println!("  -h, --help             Show this help");
     println!("  -V, --version          Show the version");
     println!();
-    println!("\x1B[1mFORMATS\x1B[0m  MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF");
+    println!("\x1B[1mFORMATS\x1B[0m  MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF, DSF/DFF (DSD)");
     println!();
     for (title, keys) in KEYS {
         println!("\x1B[1m{title}\x1B[0m");
@@ -334,5 +346,20 @@ mod tests {
         assert!(opts("a.mp3 -V").unwrap().version);
         assert!(opts("--bogus --version").unwrap().version, "version even beside a mistake");
         assert!(!opts("-v").is_ok_and(|o| o.version), "-v is not -V");
+    }
+
+    #[test]
+    fn dop_is_a_flag_for_this_run_only() {
+        assert!(opts("--exclusive --dop a.dsf").unwrap().dop);
+        assert!(!opts("--exclusive a.dsf").unwrap().dop);
+        let rs: crate::resume::ResumeState = serde_json::from_str("{}").unwrap();
+        let saved = serde_json::to_string(&rs).unwrap();
+        assert!(!saved.contains("dop"), "{saved}");
+    }
+
+    #[test]
+    fn dop_help_says_how_to_test_a_dac() {
+        assert!(DOP_HELP.contains("--dop"));
+        assert!(DOP_HELP.contains("a DAC that takes DoP shows DSD and plays music; one that does not plays a steady hiss"));
     }
 }

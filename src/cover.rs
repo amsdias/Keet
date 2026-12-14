@@ -504,7 +504,7 @@ fn read_embedded(track_path: &Path) -> Option<Vec<u8>> {
     if let Some(ext) = track_path.extension() {
         hint.with_extension(ext.to_str().unwrap_or(""));
     }
-    let mut format = symphonia::default::get_probe()
+    let mut format = crate::codecs::probe()
         .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
         .ok()?;
 

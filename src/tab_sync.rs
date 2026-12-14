@@ -384,12 +384,12 @@ pub fn decode_mono(path: &Path, max_secs: f64) -> Result<(Vec<f32>, u32), String
     }
     let meta = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
     let mut format =
-        symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), meta).map_err(|e| e.to_string())?;
+        crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta).map_err(|e| e.to_string())?;
     let track = format.default_track(TrackType::Audio).ok_or("no audio track")?;
     let id = track.id;
     let params = track.codec_params.as_ref().and_then(|c| c.audio()).ok_or("no audio parameters")?.clone();
     let rate = params.sample_rate.ok_or("no sample rate")?;
-    let mut dec = symphonia::default::get_codecs()
+    let mut dec = crate::codecs::codecs()
         .make_audio_decoder(&params, &AudioDecoderOptions::default())
         .map_err(|e| e.to_string())?;
     // AAC's priming is not song time (playback drops it): kicks would read late.

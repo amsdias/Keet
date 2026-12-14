@@ -158,11 +158,10 @@ fn info_lines(
     } else {
         format!("{} → {}", khz(src_rate), khz(out_rate))
     };
-    let channels = match state.channels.load(Ordering::Relaxed) {
-        1 => "mono".to_string(),
-        2 => "stereo".to_string(),
-        n => format!("{n} ch"),
-    };
+    let channels = crate::signal::channel_label(
+        state.channels.load(Ordering::Relaxed),
+        state.ring_channels.load(Ordering::Relaxed),
+    );
     let format_items = vec![
         tui::line(codec, p.fg),
         tui::line(rate, p.dim),

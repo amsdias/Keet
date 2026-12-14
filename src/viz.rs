@@ -307,6 +307,12 @@ pub struct VizAnalyser {
     vu_peak_timer_l: f32,
     vu_peak_timer_r: f32,
     sample_rate: u32,
+    /// DoP/native DSD: the tap carries DSD payload frames, converted to PCM
+    /// at the stream's own rate (16:1) before any analysis. Built on the
+    /// first payload, rebuilt if the rate changes.
+    dsd: Option<(u32, crate::dsd::convert::DsdToPcm)>,
+    dsd_bytes: Vec<u8>,
+    dsd_pcm: Vec<f32>,
     // Spectrum bar/dot ballistics for this rate's hop length.
     ballistics: Ballistics,
     // Recent raw (L, R) samples, newest at back. Used by oscilloscope and lissajous.
@@ -438,6 +444,9 @@ impl VizAnalyser {
             vu_peak_timer_l: 0.0,
             vu_peak_timer_r: 0.0,
             sample_rate,
+            dsd: None,
+            dsd_bytes: Vec::new(),
+            dsd_pcm: Vec::new(),
             ballistics: Ballistics::for_rate(sample_rate),
             waveform_buf: VecDeque::with_capacity(WAVEFORM_BUF_SIZE),
             correlation: Correlation::default(),
@@ -456,6 +465,41 @@ impl VizAnalyser {
     }
 
     pub fn process(&mut self, samples: &[f32], channels: usize, state: &PlayerState) {
+        if state.stream_mode().is_payload() && channels == 2 {
+            return self.process_dsd_payload(samples, state);
+        }
+        self.dsd = None;
+        self.process_pcm(samples, channels, state);
+    }
+
+    /// DSD payload frames (16 bits a channel, see `dsd::decoder`) → PCM at
+    /// the stream's rate, then the usual analysis: every visualization shows
+    /// the music, not the 1-bit stream.
+    fn process_dsd_payload(&mut self, samples: &[f32], state: &PlayerState) {
+        let rate = self.sample_rate;
+        if self.dsd.as_ref().is_none_or(|(r, _)| *r != rate) {
+            let conv = crate::dsd::convert::DsdToPcm::new(rate * 16, rate, 2, crate::dsd::convert::DsdFilter::Precise, 0.0);
+            self.dsd = conv.ok().map(|c| (rate, c));
+        }
+        let Some((_, conv)) = self.dsd.as_mut() else { return };
+        let frames = samples.len() / 2;
+        self.dsd_bytes.clear();
+        self.dsd_bytes.resize(frames * 4, 0);
+        for (f, pair) in samples.as_chunks::<2>().0.iter().enumerate() {
+            for (c, &v) in pair.iter().enumerate() {
+                let word = (v * 8_388_608.0) as u32;
+                self.dsd_bytes[c * frames * 2 + f * 2] = (word >> 8) as u8;
+                self.dsd_bytes[c * frames * 2 + f * 2 + 1] = word as u8;
+            }
+        }
+        let mut pcm = std::mem::take(&mut self.dsd_pcm);
+        pcm.clear();
+        conv.process(&self.dsd_bytes, frames * 2, &mut pcm);
+        self.process_pcm(&pcm, 2, state);
+        self.dsd_pcm = pcm;
+    }
+
+    fn process_pcm(&mut self, samples: &[f32], channels: usize, state: &PlayerState) {
         if channels == 0 || samples.is_empty() {
             return;
         }
@@ -2910,6 +2954,40 @@ mod analysis_tests {
         let frame: VecDeque<f32> = (0..FFT_SIZE).map(|i| signal(i as f32 / rate as f32)).collect();
         load_frame(&mut a.fft_input, &frame, &a.window);
         VizAnalyser::run_fft_and_compute(&*a.fft, &mut a.fft_input, &mut a.fft_output, &mut a.fft_scratch, rate)
+    }
+
+    #[test]
+    fn dop_payload_is_analysed_as_music() {
+        use std::sync::atomic::Ordering;
+        let rate = 176_400u32;
+        let dsd = crate::dsd::convert::tests::sdm_sine(1000.0, 0.5, 0.6, rate * 16);
+        // The PCM view: the same DSD converted, fed as PCM.
+        let mut conv = crate::dsd::convert::DsdToPcm::new(rate * 16, rate, 1, crate::dsd::convert::DsdFilter::Standard, 0.0).unwrap();
+        let mut mono = Vec::new();
+        conv.process(&dsd, dsd.len(), &mut mono);
+        let pcm: Vec<f32> = mono.iter().flat_map(|&v| [v, v]).collect();
+        // The payload view: 16 bits a frame, both channels.
+        let payload: Vec<f32> = dsd.chunks(2).flat_map(|b| {
+            let v = (u32::from(b[0]) << 8 | u32::from(b[1])) as f32 / 8_388_608.0;
+            [v, v]
+        }).collect();
+        let run = |samples: &[f32], dop: bool| {
+            let state = PlayerState::new();
+            if dop {
+                state.set_stream_mode(crate::dsd::PlayMode::Dop);
+            }
+            let mut a = VizAnalyser::new(rate);
+            for chunk in samples.chunks(8192) {
+                a.process(chunk, 2, &state);
+            }
+            assert!(!state.clipping.load(Ordering::Relaxed));
+            state.get_spectrum()
+        };
+        let (p, d) = (run(&pcm, false), run(&payload, true));
+        let k = ISO_CENTERS.iter().position(|&f| f == 1000.0).unwrap();
+        let loudest = d.iter().enumerate().fold((0, f32::MIN), |b, (i, &v)| if v > b.1 { (i, v) } else { b }).0;
+        assert_eq!(loudest, k, "1 kHz is the loudest band: {d:?}");
+        assert!((d[k] - p[k]).abs() <= 3.0 / 60.0 || (20.0 * (d[k] / p[k]).log10()).abs() <= 3.0, "payload {} vs PCM {}", d[k], p[k]);
     }
 
     #[test]

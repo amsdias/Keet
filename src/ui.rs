@@ -1600,6 +1600,11 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<Path
                     // instead of scrolling the whole screen up.
                     ui.terminal_resized = true;
                 }
+                // Native DSD cannot be scaled: any gain would destroy it. The
+                // setting stays as it is for the next PCM track.
+                KeyEvent { code: KeyCode::Char('+' | '=' | '-'), .. } if state.stream_mode().is_payload() => {
+                    ui.set_status("volume is fixed while playing native DSD".to_string());
+                }
                 KeyEvent { code: KeyCode::Char('+'), .. } |
                 KeyEvent { code: KeyCode::Char('='), .. } => state.volume_up(),
                 KeyEvent { code: KeyCode::Char('-'), .. } => state.volume_down(),
@@ -3933,6 +3938,21 @@ mod ui_tests {
             ui.pressed.push_back(KeyEvent::new(k, m));
         }
         poll_input(state, ui, playlist);
+    }
+
+    #[test]
+    fn volume_keys_leave_native_dsd_alone() {
+        let state = PlayerState::new();
+        let mut ui = test_ui(2);
+        let mut playlist = vec![p("/A/a.dsf"), p("/A/b.dsf")];
+        state.set_stream_mode(crate::dsd::PlayMode::Dop);
+        let before = state.volume.load(std::sync::atomic::Ordering::Relaxed);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('-'), KeyCode::Char('=')]);
+        assert_eq!(state.volume.load(std::sync::atomic::Ordering::Relaxed), before);
+        assert_eq!(ui.active_status().as_deref(), Some("volume is fixed while playing native DSD"));
+        state.set_stream_mode(crate::dsd::PlayMode::Pcm);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('-')]);
+        assert!(state.volume.load(std::sync::atomic::Ordering::Relaxed) < before, "PCM: the key works");
     }
 
     #[test]

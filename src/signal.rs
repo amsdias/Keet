@@ -25,6 +25,31 @@ pub struct PathInputs {
     pub rg_db: f32,
     pub balance: i32,
     pub crossfade_secs: u32,
+    /// A DSD track, and how it plays (None for PCM).
+    pub dsd: Option<DsdPath>,
+    /// Discrete multichannel: the ring as wide as the file (no downmix;
+    /// crossfeed and effects are not applied to it).
+    pub wide: bool,
+}
+
+/// How a DSD track reaches the DAC.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DsdPath {
+    /// DoP or native DSD: the bits untouched.
+    Native,
+    /// Converted to PCM (an alteration).
+    ToPcm,
+}
+
+/// The track info's DSD part: `DSD64 · 2.8224 MHz`, then how it plays.
+pub fn dsd_info(dsd_rate: u32, mode: crate::dsd::PlayMode, pcm_rate: u32) -> String {
+    use crate::dsd::PlayMode;
+    let path = match mode {
+        PlayMode::Dop => "native DSD (DoP)".to_string(),
+        PlayMode::NativeDsd(_) => "native DSD (ALSA)".to_string(),
+        PlayMode::Pcm => format!("→ PCM {} kHz", f64::from(pcm_rate) / 1000.0),
+    };
+    format!("{} · {} MHz · {path}", crate::dsd::decoder::dsd_label(dsd_rate), f64::from(dsd_rate) / 1e6)
 }
 
 impl PathInputs {
@@ -47,6 +72,10 @@ impl PathInputs {
             rg_db: state.rg_gain_db(),
             balance: state.balance_value(),
             crossfade_secs: state.crossfade_secs.load(Ordering::Relaxed),
+            wide: state.ring_channels.load(Ordering::Relaxed) > 2,
+            dsd: (state.dsd_rate.load(Ordering::Relaxed) > 0).then(|| {
+                if state.stream_mode().is_payload() { DsdPath::Native } else { DsdPath::ToPcm }
+            }),
         }
     }
 }
@@ -58,6 +87,8 @@ pub enum Verdict {
     /// claim either way.
     Shared,
     BitPerfect,
+    /// Native DSD (DoP or ALSA): every stage is bypassed by construction.
+    BitPerfectDsd,
     /// Exclusive mode, but these stages change the samples (in path order).
     Altered(Vec<String>),
 }
@@ -71,8 +102,14 @@ pub fn verdict(i: &PathInputs) -> Verdict {
     if !i.exclusive {
         return Verdict::Shared;
     }
+    if i.dsd == Some(DsdPath::Native) {
+        return Verdict::BitPerfectDsd;
+    }
     let mut why = Vec::new();
-    if i.src_channels > 2 {
+    if i.dsd == Some(DsdPath::ToPcm) {
+        why.push("DSD → PCM".to_string());
+    }
+    if i.src_channels > 2 && !i.wide {
         why.push("downmixed to stereo".to_string());
     }
     if i.src_rate != i.out_rate {
@@ -81,13 +118,13 @@ pub fn verdict(i: &PathInputs) -> Verdict {
     if i.eq {
         why.push("EQ".to_string());
     }
-    if i.fx {
+    if i.fx && !i.wide {
         why.push("effects".to_string());
     }
     if i.rg_db.abs() >= 0.01 {
         why.push(format!("ReplayGain {:+.1} dB", i.rg_db));
     }
-    if i.crossfeed {
+    if i.crossfeed && !i.wide {
         why.push("crossfeed".to_string());
     }
     if i.balance != 0 {
@@ -125,6 +162,7 @@ pub fn summary(v: &Verdict) -> Option<(bool, &'static str, &[String])> {
     match v {
         Verdict::Shared => None,
         Verdict::BitPerfect => Some((true, "✓ bit-perfect", &[])),
+        Verdict::BitPerfectDsd => Some((true, "✓ bit-perfect · native DSD", &[])),
         Verdict::Altered(why) => Some((false, "▲ not bit-perfect", why)),
     }
 }
@@ -142,6 +180,20 @@ pub fn fitted(v: &Verdict, sep: &str, width: usize) -> Option<(bool, String)> {
     Some((ok, crate::ansi::fit_segments(&segments, sep, width)))
 }
 
+/// The channels as heard: "stereo", or for multichannel where they go —
+/// "5.1 → 5.1" (discrete) or "5.1 → stereo" (downmixed).
+pub fn channel_label(src: usize, ring: usize) -> String {
+    let name = |n: usize| match n {
+        1 => "mono".to_string(),
+        2 => "stereo".to_string(),
+        6 => "5.1".to_string(),
+        7 => "6.1".to_string(),
+        8 => "7.1".to_string(),
+        n => format!("{n}ch"),
+    };
+    if src <= 2 { name(src) } else { format!("{} → {}", name(src), name(ring)) }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -157,6 +209,52 @@ mod tests {
             volume: 100,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn channels_say_where_they_go() {
+        assert_eq!(channel_label(1, 2), "mono");
+        assert_eq!(channel_label(2, 2), "stereo");
+        assert_eq!(channel_label(6, 6), "5.1 → 5.1");
+        assert_eq!(channel_label(6, 2), "5.1 → stereo");
+        assert_eq!(channel_label(8, 8), "7.1 → 7.1");
+        assert_eq!(channel_label(4, 2), "4ch → stereo");
+    }
+
+    #[test]
+    fn discrete_multichannel_is_not_a_downmix() {
+        // Crossfeed and effects are not applied to it: not alterations.
+        let i = PathInputs { src_channels: 6, wide: true, crossfeed: true, fx: true, ..clean() };
+        assert_eq!(verdict(&i), Verdict::BitPerfect);
+        let downmixed = PathInputs { src_channels: 6, ..clean() };
+        let Verdict::Altered(why) = verdict(&downmixed) else { panic!() };
+        assert_eq!(why[0], "downmixed to stereo");
+    }
+
+    #[test]
+    fn native_dsd_is_bit_perfect_whatever_is_set() {
+        // DoP/native bypass every stage by construction: nothing can alter it.
+        let i = PathInputs { dsd: Some(DsdPath::Native), eq: true, volume: 40, crossfade_secs: 3, ..clean() };
+        assert_eq!(verdict(&i), Verdict::BitPerfectDsd);
+        assert_eq!(summary(&verdict(&i)).map(|s| s.1), Some("✓ bit-perfect · native DSD"));
+        assert_eq!(verdict(&PathInputs { exclusive: false, ..i }), Verdict::Shared);
+    }
+
+    #[test]
+    fn converted_dsd_says_so_first() {
+        let i = PathInputs { dsd: Some(DsdPath::ToPcm), eq: true, ..clean() };
+        let Verdict::Altered(why) = verdict(&i) else { panic!() };
+        assert_eq!(why.first().map(String::as_str), Some("DSD → PCM"));
+        assert!(why.iter().any(|w| w == "EQ"));
+    }
+
+    #[test]
+    fn dsd_track_info() {
+        use crate::dsd::{NativeDsdCap, NativeDsdFormat, PlayMode};
+        assert_eq!(dsd_info(2_822_400, PlayMode::Dop, 176_400), "DSD64 · 2.8224 MHz · native DSD (DoP)");
+        let n = NativeDsdCap { format: NativeDsdFormat::U32Be, word_rate: 88_200 };
+        assert_eq!(dsd_info(5_644_800, PlayMode::NativeDsd(n), 88_200), "DSD128 · 5.6448 MHz · native DSD (ALSA)");
+        assert_eq!(dsd_info(2_822_400, PlayMode::Pcm, 88_200), "DSD64 · 2.8224 MHz · → PCM 88.2 kHz");
     }
 
     #[test]

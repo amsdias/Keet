@@ -8,7 +8,11 @@
 // Controls: Space=Pause, ↑↓=Tracks, ←→=Seek ±10s, V=Viz, +/-=Vol, Q=Quit
 
 mod ansi;
+#[cfg(target_os = "linux")]
+mod alsa_dsd_out;
+mod channels;
 mod cli;
+mod codecs;
 mod state;
 mod theme;
 mod player;
@@ -16,11 +20,13 @@ mod config;
 mod library;
 mod eq_ui;
 mod viz;
+mod wide_dsp;
 mod viz_cymatics;
 mod viz_galaxy;
 mod viz_polar;
 mod audio;
 mod decode;
+mod dsd;
 mod playlist;
 mod ui;
 mod ui_hifi;
@@ -69,8 +75,8 @@ use cpal::StreamConfig;
 use crossterm::terminal;
 use rtrb::RingBuffer;
 
-use state::{PlayerState, UiState, RgMode, ring_capacity_for};
-use audio::{build_stream, set_output_sample_rate, probe_sample_rate, fix_bluetooth_sample_rate};
+use state::{PlayerState, UiState, RgMode};
+use audio::{build_stream, set_output_sample_rate, fix_bluetooth_sample_rate};
 use playlist::{build_playlist, shuffle_list};
 use ui::arm_auto_sort;
 use resume::{ResumeState, save_state, load_state};
@@ -143,7 +149,7 @@ fn open_startup_output(
     host: &cpal::Host,
     mut device: cpal::Device,
     mut exclusive: bool,
-    source_rate: u32,
+    first_track: &std::path::Path,
     current_output_rate: u32,
     state: &Arc<PlayerState>,
     restore: &mut audio::DeviceRestore,
@@ -187,12 +193,24 @@ fn open_startup_output(
         if let Ok(mut caps) = state.exclusive_caps.lock() {
             *caps = audio::probe_rate_caps(&device);
         }
+        if let Ok(mut native) = state.native_dsd.lock() {
+            *native = audio::probe_native_dsd(&device);
+        }
         if startup_note.is_none() {
             startup_note = locked_rate_note(state, &device);
         }
     }
-    let persistent_output_rate = if exclusive {
-        let target = state.exclusive_target_rate(source_rate, current_output_rate);
+    // The first track's rate and mode, now that the device's rates are
+    // known (DoP needs its rate among them).
+    audio::note_device_layout(state, &device, device.default_output_config().map_or(2, |c| c.channels()));
+    let (source_rate, mode, layout) =
+        audio::track_playback(state, first_track).unwrap_or((44_100, dsd::PlayMode::Pcm, channels::STEREO.to_vec()));
+    state.set_stream_mode(mode);
+    state.set_ring(&layout);
+    let persistent_output_rate = if exclusive && matches!(mode, dsd::PlayMode::NativeDsd(_)) {
+        source_rate // the payload rate; the ALSA DSD output opens at the word rate
+    } else if exclusive {
+        let target = state.target_rate(source_rate, mode, current_output_rate);
         set_output_sample_rate(target, current_output_rate, &device)
     } else {
         current_output_rate
@@ -249,8 +267,22 @@ fn open_startup_output(
         cpal::BufferSize::Default
     };
 
-    let (prod, viz_cons, stream, built_rate) =
-        rebuild_stream(&device, stream_rate, out_channels, buffer_size, state)?;
+    let built = rebuild_stream(&device, stream_rate, out_channels, buffer_size, state);
+    // A DoP open the device refused, or that does not run at the DoP rate
+    // exactly: DoP is off for this device, and the track converts.
+    let bits = state.output_bits.load(Ordering::Relaxed);
+    if !dsd::dsd_open_ok(mode, built.as_ref().ok().map(|b| b.3), source_rate, bits) {
+        drop(built);
+        state.dop_device.store(false, Ordering::Relaxed);
+        if let Ok(mut native) = state.native_dsd.lock() {
+            native.clear();
+        }
+        state.set_stream_mode(dsd::PlayMode::Pcm);
+        let mut out = open_startup_output(host, device, exclusive, first_track, current_output_rate, state, restore)?;
+        out.note = Some(DOP_REFUSED.to_string());
+        return Ok(out);
+    }
+    let (prod, viz_cons, stream, built_rate) = built?;
     stream.play()?;
 
     // Set exclusive mode if requested (macOS only: hog mode + per-track rate switching)
@@ -521,7 +553,10 @@ fn open_output(
     buffer_size: cpal::BufferSize,
     state: &Arc<PlayerState>,
 ) -> Result<StreamParts, Box<dyn std::error::Error>> {
-    let rate = if state.exclusive.load(Ordering::Relaxed) {
+    // Native DSD's rate is the payload's, not a PCM rate of the device (its
+    // ALSA output opens at the word rate itself).
+    let native = matches!(state.stream_mode(), dsd::PlayMode::NativeDsd(_));
+    let rate = if state.exclusive.load(Ordering::Relaxed) && !native {
         set_output_sample_rate(target_rate, current_rate, device)
     } else {
         target_rate
@@ -610,6 +645,14 @@ fn repaint_if_needed(ui: &mut state::UiState) -> bool {
 
 /// The startup notices for config.json's unreadable values: the ignored
 /// keys, and the Classic colours that fell back to their defaults.
+/// Said when a device refuses a DoP stream.
+pub(crate) const DOP_REFUSED: &str = "native DSD refused by the device: converting";
+
+/// `--dop` without `--exclusive` does nothing: said once at startup.
+fn dop_notice(dop: bool, exclusive: bool) -> Option<String> {
+    (dop && !exclusive).then(|| "--dop needs --exclusive".to_string())
+}
+
 fn config_notices(problems: &[String], colours: &[&str]) -> Vec<String> {
     let mut notes = Vec::new();
     if !problems.is_empty() {
@@ -973,8 +1016,12 @@ fn rebuild_stream(
     // `state.ring_capacity` (the UI's buffer gauge) is stored only once a
     // stream has opened: a failed open keeps the old ring, and the size has
     // to stay the old ring's. The producer reads the size from its own ring.
-    let ring_cap = ring_capacity_for(stream_rate);
+    // A discrete multichannel ring holds the same ~4 s as a stereo one.
+    let ring_cap = state::ring_capacity(stream_rate, state.ring_channels.load(Ordering::Relaxed).max(2));
     let (prod, cons) = RingBuffer::<f32>::new(ring_cap);
+    // A new ring holds nothing to drain: a request left by the old stream
+    // would throw away the first audio pushed here.
+    state.reset_consumer_counter.store(false, Ordering::Release);
     let (viz_prod, viz_cons) = RingBuffer::<f32>::new(state::viz_capacity_for(stream_rate));
 
     // Windows exclusive mode: Keet's own WASAPI exclusive stream (cpal only
@@ -1011,6 +1058,25 @@ fn rebuild_stream(
         state.output_bits.store(layout.1 as u32, Ordering::Relaxed);
         state.ring_capacity.store(ring_cap, Ordering::Relaxed);
         return Ok((prod, viz_cons, audio::Output::Wasapi(out), stream_rate));
+    }
+
+    // Linux native DSD: Keet's own ALSA output in the device's DSD format
+    // (cpal opens PCM only), at the format's word rate; the stream itself
+    // runs at the payload rate (`stream_rate`).
+    #[cfg(target_os = "linux")]
+    if let dsd::PlayMode::NativeDsd(cap) = state.stream_mode() {
+        let id = device.id().map(|i| i.id().to_string())?;
+        let hw = audio::hw_pcm_id_for(&id).ok_or("native DSD needs a hw: device")?;
+        let out = crate::alsa_dsd_out::AlsaDsdOutput::start(&hw, cap, cons, viz_prod, Arc::clone(state))
+            .map_err(|e| -> Box<dyn std::error::Error> {
+                if audio::is_device_busy(e.as_ref()) {
+                    format!("the output device is busy: another program is using it ({e})").into()
+                } else {
+                    e
+                }
+            })?;
+        state.ring_capacity.store(ring_cap, Ordering::Relaxed);
+        return Ok((prod, viz_cons, audio::Output::AlsaDsd(out), stream_rate));
     }
 
     // `channels` is the DEVICE's channel count, not the ring's. The ring is
@@ -1076,7 +1142,7 @@ fn rebuild_stream(
                 return Err(e);
             }
             let rate = fallback.sample_rate();
-            let ring_cap = ring_capacity_for(rate);
+            let ring_cap = state::ring_capacity(rate, state.ring_channels.load(Ordering::Relaxed).max(2));
             state.output_rate.store(rate as u64, Ordering::Relaxed);
             let (p, c) = RingBuffer::<f32>::new(ring_cap);
             let (vp, vc) = RingBuffer::<f32>::new(state::viz_capacity_for(rate));
@@ -1097,7 +1163,28 @@ fn rebuild_stream(
 /// Errors that end startup are printed plainly (`keet: No audio files
 /// found`) with exit code 1 — returned from `main` they came out in Debug
 /// form, quotes and all.
+/// Linux (glibc): large buffers always get their own mapping, so freeing
+/// one gives the memory back. By default glibc raises that size limit each
+/// time such a block is freed (up to 32 MB): after a big ring (native DSD) was
+/// freed, every smaller ring came from the heap, which keeps what it held —
+/// the process grew with each track and never shrank. A fixed limit turns
+/// that adjustment off.
+fn pin_large_allocations() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        // SAFETY: a plain glibc call, made before any other thread exists.
+        unsafe {
+            mallopt(M_MMAP_THRESHOLD, 256 * 1024);
+        }
+    }
+}
+
 fn main() {
+    pin_large_allocations();
     if let Err(e) = run() {
         eprintln!("keet: {e}");
         std::process::exit(1);
@@ -1214,9 +1301,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let theme_arg: Option<theme::ThemeKind> = opts.theme;
     // Persistent user preferences (config.json) — applies on every launch.
     let app_config = config::load();
+    // DSD conversion settings, before anything decodes (the metadata scan,
+    // the producer, the tab panel's onset decode all make DSD decoders).
+    dsd::decoder::set_pcm_settings(app_config.dsd_pcm_rate(), app_config.dsd_filter(), app_config.dsd_gain_db());
 
     let (playlist, skipped_sources) = load_initial_playlist(&source_paths, shuffle)?;
     let state = Arc::new(PlayerState::new());
+    state.downmix.store(app_config.downmix.unwrap_or(false), Ordering::Relaxed);
     state.total_tracks.store(playlist.len(), Ordering::Relaxed);
 
     // Load EQ presets (built-in + custom from ~/.config/keet/eq/)
@@ -1375,6 +1466,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     for note in config_notices(&problems, &classic_colour_problems) {
         ui.queue_notice(note, std::time::Duration::from_secs(8));
     }
+    if let Some(note) = dop_notice(opts.dop, exclusive) {
+        ui.queue_notice(note, std::time::Duration::from_secs(8));
+    }
     state.repeat_mode.store(repeat_mode as u8, Ordering::Relaxed);
 
     // Audio setup
@@ -1486,11 +1580,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Declared before the stream, so the stream always drops first (see
     // audio::DeviceRestore).
     let mut device_restore = audio::DeviceRestore::default();
-    let source_rate = probe_sample_rate(&playlist[ui.current]).unwrap_or(44100);
+    // DoP for this device: --dop, or config.json dop_devices names it.
+    let dop_devices = app_config.dop_devices.clone().unwrap_or_default();
+    state.dop_device.store(
+        opts.dop || dsd::dop_matches(&dop_devices, &device.description().map(|d| d.name().to_string()).unwrap_or_default()),
+        Ordering::Relaxed,
+    );
     let StartupOutput {
         device, note: mut startup_note, out_channels, stream_rate,
         buffer_size, prod, viz_cons, stream: first_stream,
-    } = open_startup_output(&host, device, exclusive, source_rate, current_output_rate, &state, &mut device_restore)?;
+    } = open_startup_output(&host, device, exclusive, &playlist[ui.current], current_output_rate, &state, &mut device_restore)?;
 
     // Persist resume state off the main thread: serializing + writing JSON on a
     // slow/network $HOME could otherwise stall the UI at every track transition.
@@ -1532,6 +1631,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         resume_position,
         shown_device_name,
         exclusive_away,
+        dop_devices,
+        dop_flag: opts.dop,
     });
     player.run();
 
@@ -1712,5 +1813,12 @@ mod main_tests {
         // Real crashes still get logged.
         assert!(should_log_crash("panicked at 'index out of bounds: len is 3'"));
         assert!(should_log_crash("called `Option::unwrap()` on a `None` value"));
+    }
+
+    #[test]
+    fn dop_without_exclusive_is_said() {
+        assert_eq!(dop_notice(true, false).as_deref(), Some("--dop needs --exclusive"));
+        assert_eq!(dop_notice(true, true), None);
+        assert_eq!(dop_notice(false, false), None);
     }
 }

@@ -11,7 +11,6 @@ use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::formats::probe::Hint;
-use symphonia::core::formats::TrackType;
 
 use rtrb::{Producer, Consumer};
 
@@ -145,21 +144,49 @@ fn pick_device_id<T: Copy>(devices: &[(T, String)], wanted: &str) -> Option<T> {
         .map(|&(id, _)| id)
 }
 
-pub fn probe_sample_rate(path: &Path) -> Option<u32> {
+/// The rate a track opens the output at, and how it plays: a PCM file at its
+/// own rate; a DSD file as `dsd::choose` decides for the device in use (the
+/// rate it is PLAYED at, never its 2.8 MHz).
+pub fn track_playback(state: &PlayerState, path: &Path) -> Option<(u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>)> {
     let file = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = path.extension() {
         hint.with_extension(ext.to_str().unwrap_or(""));
     }
-    let format = symphonia::default::get_probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .ok()?;
-    // codec_params is an Option (None = unplayable track) with a
-    // per-media-type payload: no audio() = nothing to play.
-    let track = format.default_track(TrackType::Audio)?;
-    track.codec_params.as_ref()?.audio()?.sample_rate
+    let meta = MetadataOptions::default().limit_visual_bytes(symphonia::core::common::Limit::Maximum(0));
+    let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta).ok()?;
+    let track = format.default_track(symphonia::core::formats::TrackType::Audio)?;
+    let p = track.codec_params.as_ref()?.audio()?;
+    let rate = p.sample_rate?;
+    let channels = p.channels.as_ref().map_or(2, |c| c.count());
+    // The ring's width: the file's own channels when the device takes them.
+    // The ring's layout: the file's own channels when the device takes them.
+    let layout = {
+        let positions = crate::channels::file_positions(p.channels.as_ref(), channels);
+        let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
+        let width = crate::channels::width_for(&positions, state.device_channels.load(Ordering::Relaxed), &order, state.downmix.load(Ordering::Relaxed));
+        if width > 2 { positions } else { crate::channels::STEREO.to_vec() }
+    };
+    if p.codec != crate::dsd::CODEC_DSD {
+        return Some((rate, crate::dsd::PlayMode::Pcm, layout));
+    }
+    let caps = state.exclusive_caps.lock().ok().and_then(|c| c.clone());
+    let native = state.native_dsd.lock().map(|n| n.clone()).unwrap_or_default();
+    let pcm = crate::dsd::convert::pcm_rate_for(rate, crate::dsd::decoder::pcm_settings().rate);
+    let (rate, mode) = crate::dsd::choose(
+        rate,
+        channels,
+        state.exclusive.load(Ordering::Relaxed),
+        state.dop_device.load(Ordering::Relaxed),
+        caps.as_ref(),
+        &native,
+        pcm,
+    );
+    // DoP and native DSD are stereo.
+    Some((rate, mode, if mode.is_payload() { crate::channels::STEREO.to_vec() } else { layout }))
 }
+
 
 /// Print numbered list of output devices to stdout
 /// One device as the compact listing sees it (no device is opened for it).
@@ -756,6 +783,57 @@ pub fn probe_rate_caps(device: &cpal::Device) -> Option<crate::state::RateCaps> 
     }
 }
 
+/// The native DSD formats an exclusive-mode device takes (Linux `hw:`
+/// only: ALSA's DSD_U8/U16/U32 formats; none elsewhere). Like
+/// `probe_rate_caps`, call it with NO stream of ours open on the device:
+/// opening a hw: PCM a second time fails with EBUSY.
+#[cfg(target_os = "linux")]
+pub fn probe_native_dsd(device: &cpal::Device) -> Vec<crate::dsd::NativeDsdCap> {
+    use crate::dsd::NativeDsdFormat::*;
+    use alsa::pcm::Format;
+    let Some(hw) = device.id().ok().and_then(|id| hw_pcm_id_for(id.id())) else { return Vec::new() };
+    let Ok(pcm) = alsa::PCM::new(&hw, alsa::Direction::Playback, true) else { return Vec::new() };
+    let caps = crate::dsd::native_caps_from(|f, rate| {
+        let format = match f {
+            U32Be => Format::DSDU32BE,
+            U32Le => Format::DSDU32LE,
+            U16Be => Format::DSDU16BE,
+            U16Le => Format::DSDU16LE,
+            U8 => Format::DSDU8,
+        };
+        alsa::pcm::HwParams::any(&pcm).is_ok_and(|p| {
+            p.set_format(format).is_ok() && p.set_channels(2).is_ok() && p.test_rate(rate).is_ok()
+        })
+    });
+    crate::trace::trace!("native DSD on {hw}: {caps:?}");
+    caps
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn probe_native_dsd(_device: &cpal::Device) -> Vec<crate::dsd::NativeDsdCap> {
+    Vec::new()
+}
+
+/// Note the output device's channel count and speaker order, before an
+/// open: they decide whether a multichannel file plays discrete
+/// (`track_playback`) and how the callback routes it.
+pub fn note_device_layout(state: &PlayerState, device: &cpal::Device, channels: u16) {
+    state.device_channels.store(usize::from(channels), Ordering::Relaxed);
+    #[cfg(target_os = "macos")]
+    let order = crate::channels::coreaudio_order(
+        &coreaudio_device_id(device).map(macos_format::preferred_labels).unwrap_or_default(),
+        usize::from(channels),
+    );
+    #[cfg(not(target_os = "macos"))]
+    let order = {
+        let _ = device;
+        crate::channels::DeviceOrder::platform()
+    };
+    if let Ok(mut o) = state.device_order.lock() {
+        *o = order;
+    }
+}
+
 /// Try to set the output device's sample rate to match the source.
 /// Returns the actual rate to use (may differ if switching failed).
 ///
@@ -885,6 +963,12 @@ pub(crate) fn hw_pcm_id_for(pcm_id: &str) -> Option<String> {
     Some(format!("hw:CARD={},DEV={}", card?, dev))
 }
 
+/// Whether the listed PCM `listed` is the raw device `hw`, by card number or
+/// name alike.
+pub(crate) fn is_same_hw(listed: &str, hw: &str, card_id: impl Fn(&str) -> Option<String>) -> bool {
+    listed.starts_with("hw:") && named_card(listed, &card_id) == named_card(hw, &card_id)
+}
+
 /// A `hw:` id with a card NUMBER (`hw:CARD=0,DEV=0`) as the same device by
 /// the card's name (`hw:CARD=KA17,DEV=0`), read through `card_id` (Linux:
 /// /proc/asound/cardN/id). Ids already by name, or a number with no card,
@@ -963,7 +1047,11 @@ pub fn prepare_exclusive_device(host: &cpal::Host, device: &cpal::Device) -> Res
         let found = host
             .output_devices()
             .map_err(|e| e.to_string())?
-            .find(|d| d.id().ok().is_some_and(|i| i.id() == hw))
+            .find(|d| {
+                d.id().ok().is_some_and(|i| {
+                    is_same_hw(i.id(), &hw, |n| std::fs::read_to_string(format!("/proc/asound/card{n}/id")).ok())
+                })
+            })
             .ok_or_else(|| format!("no raw hardware device {hw} to open exclusively"))?;
         // The sound server holds every card: ask it for this one first. A
         // failure is not fatal — the open still says "busy" in plain words.
@@ -1030,6 +1118,8 @@ pub enum Output {
     Cpal(Stream),
     #[cfg(target_os = "windows")]
     Wasapi(crate::wasapi_out::WasapiOutput),
+    #[cfg(target_os = "linux")]
+    AlsaDsd(crate::alsa_dsd_out::AlsaDsdOutput),
 }
 
 impl Output {
@@ -1039,6 +1129,8 @@ impl Output {
             // Plays from the moment it opens.
             #[cfg(target_os = "windows")]
             Output::Wasapi(_) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Output::AlsaDsd(_) => Ok(()),
         }
     }
 
@@ -1048,6 +1140,11 @@ impl Output {
             #[cfg(target_os = "windows")]
             Output::Wasapi(w) => {
                 w.stop();
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Output::AlsaDsd(a) => {
+                a.stop();
                 Ok(())
             }
         }
@@ -1321,6 +1418,18 @@ mod macos_format {
         v
     }
 
+    /// The labels of the device's preferred output channel layout, in
+    /// channel order (empty when it gives a tag, not descriptions).
+    /// AudioChannelLayout as u32 words: tag, bitmap, count, then per channel
+    /// label, flags and three coordinates.
+    pub fn preferred_labels(device: u32) -> Vec<u32> {
+        let w = get_array::<u32>(device, ca::kAudioDevicePropertyPreferredChannelLayout, ca::kAudioObjectPropertyScopeOutput);
+        if w.len() < 3 || w[0] != ca::kAudioChannelLayoutTag_UseChannelDescriptions {
+            return Vec::new();
+        }
+        (0..w[2] as usize).map_while(|i| w.get(3 + i * 5).copied()).collect()
+    }
+
     pub fn output_stream_ids(device: u32) -> Vec<u32> {
         get_array::<u32>(device, ca::kAudioDevicePropertyStreams, ca::kAudioObjectPropertyScopeOutput)
     }
@@ -1542,6 +1651,41 @@ pub(crate) struct OutputRenderer {
     state: Arc<PlayerState>,
     channels: usize,
     scratch: Vec<f32>,
+    /// DoP: the stream carries DSD payload frames (`dsd::decoder`); the
+    /// marker byte is added here, alternating per frame across calls.
+    dop: bool,
+    /// Native DSD (Linux ALSA): the payload frames go out as they are, and
+    /// the output packs them into the device's DSD words.
+    native: bool,
+    marker_odd: bool,
+    /// A discrete multichannel ring (`state.ring_layout`, wider than 2):
+    /// per device channel, the ring channel that feeds it (None = silent),
+    /// and each ring channel's share of the visualizations' stereo.
+    wide: Option<Wide>,
+}
+
+/// Most channels a wide ring frame can have (a frame is gathered on the stack).
+const MAX_RING_CHANNELS: usize = 32;
+
+struct Wide {
+    ring_ch: usize,
+    route: Vec<Option<usize>>,
+    weights: Vec<(f32, f32)>,
+}
+
+/// One DoP word: the marker byte (0x05, then 0xFA on alternate frames)
+/// above 16 DSD bits.
+pub(crate) fn dop_word(payload: u16, marker_odd: bool) -> u32 {
+    let marker: u32 = if marker_odd { 0xFA } else { 0x05 };
+    marker << 16 | u32::from(payload)
+}
+
+/// DSD silence, as DoP payload.
+const DOP_SILENCE: u16 = 0x6969;
+
+/// A 24-bit DoP word as the f32 the output path carries (exact).
+fn dop_sample(word: u32) -> f32 {
+    ((word << 8) as i32 >> 8) as f32 / 8_388_608.0
 }
 
 impl OutputRenderer {
@@ -1551,10 +1695,28 @@ impl OutputRenderer {
         state: Arc<PlayerState>,
         channels: usize,
     ) -> Self {
-        Self { consumer, viz_producer, state, channels, scratch: vec![0.0; RENDER_SCRATCH] }
+        // The mode the stream was opened for (set by main before every open).
+        let dop = state.stream_mode() == crate::dsd::PlayMode::Dop;
+        let native = matches!(state.stream_mode(), crate::dsd::PlayMode::NativeDsd(_));
+        let layout = state.ring_layout();
+        let wide = (!dop && layout.len() > 2 && layout.len() <= MAX_RING_CHANNELS).then(|| {
+            let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
+            // The ring was sized for this device; should it differ (a
+            // device swapped under it), the channels go out in file order.
+            let route = crate::channels::route(&layout, &order, channels)
+                .unwrap_or_else(|| (0..channels).map(|d| (d < layout.len()).then_some(d)).collect());
+            Wide { ring_ch: layout.len(), route, weights: layout.iter().map(|p| p.stereo_weights()).collect() }
+        });
+        Self { consumer, viz_producer, state, channels, scratch: vec![0.0; RENDER_SCRATCH], dop, native, marker_odd: false, wide }
     }
 
     pub(crate) fn render_f32(&mut self, data: &mut [f32]) {
+        if self.dop || self.native {
+            return self.render_dop(data);
+        }
+        if self.wide.is_some() {
+            return self.render_wide(data);
+        }
         let channels = self.channels;
         let paused = self.state.is_paused();
 
@@ -1683,6 +1845,127 @@ impl OutputRenderer {
             data[out_idx..].fill(0.0);
         } else {
             data.fill(0.0);
+        }
+    }
+
+    /// A discrete multichannel ring: each frame routed onto the device's
+    /// channels by position, volume and clamp as for stereo; the
+    /// visualizations get its stereo downmix.
+    fn render_wide(&mut self, data: &mut [f32]) {
+        let Some(w) = self.wide.as_ref() else { return };
+        let ch = self.channels.max(1);
+        let rc = w.ring_ch;
+        if self.state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+            let to_drain = self.consumer.slots();
+            if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
+                chunk.commit_all();
+            }
+            data.fill(0.0);
+            return;
+        }
+        let available = self.consumer.slots();
+        self.state.buffer_level.store(available, Ordering::Relaxed);
+        let frames = (data.len() / ch).min(available / rc);
+        if self.state.is_paused() || frames == 0 {
+            data.fill(0.0);
+            return;
+        }
+        let Ok(chunk) = self.consumer.read_chunk(frames * rc) else {
+            data.fill(0.0);
+            return;
+        };
+        let (first, second) = chunk.as_slices();
+        let gain = self.state.volume_gain();
+        let viz_gain = if self.state.is_pre_fader() { 1.0 } else { gain };
+        let viz = self.viz_producer.slots() >= frames * 2;
+        let mut src = first.iter().chain(second);
+        let mut frame = [0.0f32; MAX_RING_CHANNELS];
+        let mut clipped = false;
+        for f in 0..frames {
+            for s in &mut frame[..rc] {
+                *s = src.next().copied().unwrap_or(0.0);
+            }
+            for (d, slot) in w.route.iter().enumerate().take(ch) {
+                data[f * ch + d] = slot.map_or(0.0, |i| output_sample(frame[i], gain));
+            }
+            clipped |= gain > 1.0 && frame[..rc].iter().any(|s| s.abs() * gain > 1.0);
+            if viz {
+                let (l, r) = frame[..rc].iter().zip(&w.weights).fold((0.0, 0.0), |(l, r), (&s, &(wl, wr))| (l + wl * s, r + wr * s));
+                let _ = self.viz_producer.push(l * viz_gain);
+                let _ = self.viz_producer.push(r * viz_gain);
+            }
+        }
+        chunk.commit_all();
+        if clipped {
+            self.state.clipping.store(true, Ordering::Relaxed);
+        }
+        self.state.samples_played.fetch_add(frames as u64, Ordering::Relaxed);
+        data[frames * ch..].fill(0.0);
+    }
+
+    /// DoP: each payload frame becomes `dop_word` per channel — no gain, no
+    /// clamp; silence (pause, an empty ring, a drain) is DoP silence, never
+    /// zeros, so the DAC stays in DSD mode; the marker alternation runs on
+    /// across calls, pauses and drains. A device wider than stereo gets the
+    /// pair on its first two channels and DoP silence on the rest.
+    fn render_dop(&mut self, data: &mut [f32]) {
+        let ch = self.channels.max(1);
+        let frames = data.len() / ch;
+        let mut played = 0usize;
+        if self.state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+            let to_drain = self.consumer.slots();
+            if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
+                chunk.commit_all();
+            }
+        } else {
+            let available = self.consumer.slots();
+            self.state.buffer_level.store(available, Ordering::Relaxed);
+            if !self.state.is_paused() {
+                let take = (frames * 2).min(available) / 2 * 2;
+                if let Ok(chunk) = self.consumer.read_chunk(take) {
+                    let (first, second) = chunk.as_slices();
+                    let mut src = first.iter().chain(second);
+                    while let (Some(&l), Some(&r)) = (src.next(), src.next()) {
+                        let base = played * ch;
+                        for (c, v) in [l, r].into_iter().enumerate().take(ch) {
+                            let payload = (v * 8_388_608.0) as u32 as u16;
+                            data[base + c] = Self::payload_sample(self.native, payload, self.marker_odd);
+                        }
+                        for c in 2..ch {
+                            data[base + c] = Self::payload_sample(self.native, DOP_SILENCE, self.marker_odd);
+                        }
+                        self.marker_odd = !self.marker_odd;
+                        played += 1;
+                    }
+                    // The visualizations get the payload as it was queued
+                    // (the analyser converts it; best-effort, dropped if full).
+                    if self.viz_producer.slots() >= first.len() + second.len() {
+                        let _ = self.viz_producer.push_partial_slice(first);
+                        let _ = self.viz_producer.push_partial_slice(second);
+                    }
+                    chunk.commit_all();
+                    self.state.samples_played.fetch_add(played as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        for f in played..frames {
+            for c in 0..ch {
+                data[f * ch + c] = Self::payload_sample(self.native, DOP_SILENCE, self.marker_odd);
+            }
+            self.marker_odd = !self.marker_odd;
+        }
+        for s in &mut data[frames * ch..] {
+            *s = 0.0;
+        }
+    }
+
+    /// One payload frame's sample as the output takes it: a DoP word with
+    /// this frame's marker, or (native DSD) the payload itself.
+    fn payload_sample(native: bool, payload: u16, marker_odd: bool) -> f32 {
+        if native {
+            f32::from(payload) / 8_388_608.0
+        } else {
+            dop_sample(dop_word(payload, marker_odd))
         }
     }
 
@@ -2054,6 +2337,160 @@ mod tests {
         }
     }
 
+    /// A DoP renderer with `frames` payload frames (`p(i)` on both channels) queued.
+    fn dop_renderer(frames: usize, p: impl Fn(usize) -> u16) -> (Arc<PlayerState>, OutputRenderer) {
+        let st = Arc::new(PlayerState::new());
+        st.volume.store(100, Ordering::Relaxed);
+        st.set_stream_mode(crate::dsd::PlayMode::Dop);
+        let (mut prod, c) = rtrb::RingBuffer::<f32>::new(1024);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(1024);
+        for i in 0..frames {
+            let v = f32::from(p(i)) / 8_388_608.0;
+            prod.push_entire_slice(&[v, v]).unwrap();
+        }
+        (Arc::clone(&st), OutputRenderer::new(c, vp, st, 2))
+    }
+
+    /// The 24-bit words a DoP render wrote (one per frame, channel 0).
+    fn words(out: &[f32]) -> Vec<u32> {
+        out.chunks(2).map(|f| ((f[0] * 8_388_608.0) as i32 as u32) & 0xFF_FFFF).collect()
+    }
+
+    #[test]
+    fn dop_words_alternate_across_calls() {
+        let (_st, mut r) = dop_renderer(15, |i| 0x1000 + i as u16);
+        let mut all = Vec::new();
+        for _ in 0..3 {
+            let mut out = [0.0f32; 10];
+            r.render_f32(&mut out);
+            all.extend(words(&out));
+        }
+        for (i, w) in all.iter().enumerate() {
+            let marker = if i % 2 == 0 { 0x05 } else { 0xFA };
+            assert_eq!(*w, dop_word(0x1000 + i as u16, i % 2 == 1), "frame {i}");
+            assert_eq!(w >> 16, marker);
+        }
+    }
+
+    #[test]
+    fn dop_silence_keeps_the_alternation() {
+        let (st, mut r) = dop_renderer(6, |_| 0x1234);
+        let mut out = [0.0f32; 6];
+        r.render_f32(&mut out); // 3 frames
+        st.paused.store(true, Ordering::Relaxed);
+        let mut pause = [0.0f32; 8];
+        r.render_f32(&mut pause); // 4 silent frames
+        st.paused.store(false, Ordering::Relaxed);
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        let mut drain = [0.0f32; 4];
+        r.render_f32(&mut drain); // drained: 2 silent frames
+        let all: Vec<u32> = [words(&out), words(&pause), words(&drain)].concat();
+        for (i, w) in all.iter().enumerate() {
+            let odd = i % 2 == 1;
+            let payload = if i < 3 { 0x1234 } else { 0x6969 };
+            assert_eq!(*w, dop_word(payload, odd), "frame {i}");
+        }
+    }
+
+    #[test]
+    fn native_dsd_passes_payload_untouched() {
+        let st = Arc::new(PlayerState::new());
+        st.volume.store(37, Ordering::Relaxed);
+        let cap = crate::dsd::NativeDsdCap { format: crate::dsd::NativeDsdFormat::U32Le, word_rate: 88_200 };
+        st.set_stream_mode(crate::dsd::PlayMode::NativeDsd(cap));
+        let (mut prod, c) = rtrb::RingBuffer::<f32>::new(64);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
+        let v = f32::from(0xABCDu16) / 8_388_608.0;
+        prod.push_entire_slice(&[v, v]).unwrap();
+        let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), 2);
+        let mut out = [0.0f32; 4];
+        r.render_f32(&mut out);
+        let silence = f32::from(DOP_SILENCE) / 8_388_608.0;
+        assert_eq!(out, [v, v, silence, silence], "no gain; DSD silence after the ring runs dry");
+        st.paused.store(true, Ordering::Relaxed);
+        r.render_f32(&mut out);
+        assert_eq!(out, [silence; 4], "paused: DSD silence, never zeros");
+    }
+
+    #[test]
+    fn dop_ignores_volume() {
+        let (st, mut r) = dop_renderer(2, |_| 0xABCD);
+        st.volume.store(37, Ordering::Relaxed);
+        let mut out = [0.0f32; 4];
+        r.render_f32(&mut out);
+        assert_eq!(words(&out), vec![dop_word(0xABCD, false), dop_word(0xABCD, true)]);
+    }
+
+    #[test]
+    fn dop_integer_output_is_exact() {
+        let (_st, mut r) = dop_renderer(2, |_| 0xABCD);
+        let mut out = [0i32; 4];
+        r.render(&mut out);
+        assert_eq!(out[0], (dop_word(0xABCD, false) << 8) as i32);
+        assert_eq!(out[2], (dop_word(0xABCD, true) << 8) as i32);
+    }
+
+    /// A renderer on a ring as wide as `layout`, `frames` frames queued
+    /// (channel c of frame i = c/10 + i/100), onto `dev_ch` channels in `order`.
+    fn wide_renderer(
+        layout: &[crate::channels::Pos],
+        frames: usize,
+        order: crate::channels::DeviceOrder,
+        dev_ch: usize,
+    ) -> (OutputRenderer, rtrb::Consumer<f32>, Vec<f32>) {
+        let st = Arc::new(PlayerState::new());
+        st.volume.store(100, Ordering::Relaxed);
+        st.set_ring(layout);
+        *st.device_order.lock().unwrap() = order;
+        let (mut prod, c) = rtrb::RingBuffer::<f32>::new(1024);
+        let (vp, vc) = rtrb::RingBuffer::<f32>::new(1024);
+        let data: Vec<f32> = (0..frames)
+            .flat_map(|i| (0..layout.len()).map(move |c| c as f32 / 10.0 + i as f32 / 100.0))
+            .collect();
+        prod.push_entire_slice(&data).unwrap();
+        (OutputRenderer::new(c, vp, st, dev_ch), vc, data)
+    }
+
+    const FIVE_ONE: [crate::channels::Pos; 6] = {
+        use crate::channels::Pos::*;
+        [FL, FR, FC, Lfe, BL, BR]
+    };
+
+    #[test]
+    fn a_wide_ring_reaches_a_wider_wave_device_exactly() {
+        let (mut r, _vc, data) = wide_renderer(&FIVE_ONE, 3, crate::channels::DeviceOrder::Wave, 8);
+        let mut out = [9.0f32; 24];
+        r.render_f32(&mut out);
+        for f in 0..3 {
+            assert_eq!(&out[f * 8..f * 8 + 6], &data[f * 6..f * 6 + 6], "frame {f}: slots 0-5 exact");
+            assert_eq!(&out[f * 8 + 6..f * 8 + 8], &[0.0, 0.0], "frame {f}: slots 6/7 silent");
+        }
+    }
+
+    #[test]
+    fn a_wide_ring_is_reordered_for_alsa() {
+        let (mut r, _vc, data) = wide_renderer(&FIVE_ONE, 2, crate::channels::DeviceOrder::Alsa, 6);
+        let mut out = [9.0f32; 12];
+        r.render_f32(&mut out);
+        for f in 0..2 {
+            let src = &data[f * 6..f * 6 + 6];
+            // ALSA: FL FR BL BR FC Lfe.
+            assert_eq!(&out[f * 6..f * 6 + 6], &[src[0], src[1], src[4], src[5], src[2], src[3]]);
+        }
+    }
+
+    #[test]
+    fn the_viz_tap_gets_the_stereo_downmix_of_a_wide_ring() {
+        let (mut r, mut vc, data) = wide_renderer(&FIVE_ONE, 4, crate::channels::DeviceOrder::Wave, 6);
+        let mut out = [0.0f32; 24];
+        r.render_f32(&mut out);
+        let mut want = Vec::new();
+        crate::decode::interleaved_to_stereo(&data, 6, &mut want);
+        let got: Vec<f32> = std::iter::from_fn(|| vc.pop().ok()).collect();
+        assert_eq!(got.len(), want.len());
+        assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?} vs {want:?}");
+    }
+
     #[test]
     fn the_output_callback_keeps_its_contract() {
         let setup = |chans: usize| {
@@ -2107,6 +2544,13 @@ mod tests {
         assert_eq!(named_card("hw:CARD=1,DEV=3", ids), "hw:CARD=PCH,DEV=3");
         assert_eq!(named_card("hw:CARD=KA17,DEV=0", ids), "hw:CARD=KA17,DEV=0", "already a name");
         assert_eq!(named_card("hw:CARD=7,DEV=0", ids), "hw:CARD=7,DEV=0", "no such card: as it was");
+        // A name match lands on e.g. sysdefault:CARD=KA17 (-> hw:CARD=KA17),
+        // while ALSA may list the raw device only by number.
+        assert!(is_same_hw("hw:CARD=0,DEV=0", "hw:CARD=KA17,DEV=0", ids));
+        assert!(is_same_hw("hw:CARD=KA17,DEV=0", "hw:CARD=KA17,DEV=0", ids));
+        assert!(!is_same_hw("hw:CARD=1,DEV=0", "hw:CARD=KA17,DEV=0", ids), "another card");
+        assert!(!is_same_hw("hw:CARD=0,DEV=1", "hw:CARD=KA17,DEV=0", ids), "another device");
+        assert!(!is_same_hw("plughw:CARD=0,DEV=0", "hw:CARD=KA17,DEV=0", ids), "not the raw device");
         // Sound servers and the default route name no card: nothing to own.
         for id in ["default", "pipewire", "pulse", "sysdefault"] {
             assert_eq!(hw_pcm_id_for(id), None, "{id}");

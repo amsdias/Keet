@@ -114,9 +114,12 @@ fn draw_player(f: &mut Frame, cx: &mut Ctx) {
     let fader = if state.is_pre_fader() { "pre" } else { "post" };
     let signal_rows: Vec<(&'static str, String, bool /*good*/)> = vec![
         // Exclusive mode also shows the DAC's format ("96.0k · 24-bit").
-        ("output",  match state.output_bits.load(Ordering::Relaxed) {
-                        0 => format!("{:.1}k", out_rate as f32 / 1000.0),
-                        b => format!("{:.1}k · {b}-bit", out_rate as f32 / 1000.0),
+        ("output",  match (state.stream_mode(), state.output_bits.load(Ordering::Relaxed)) {
+                        // Native DSD: the DSD rate is what reaches the DAC.
+                        (crate::dsd::PlayMode::Dop, _) => format!("DoP · {}", crate::dsd::decoder::dsd_label(state.dsd_rate.load(Ordering::Relaxed))),
+                        (crate::dsd::PlayMode::NativeDsd(_), _) => format!("native · {}", crate::dsd::decoder::dsd_label(state.dsd_rate.load(Ordering::Relaxed))),
+                        (_, 0) => format!("{:.1}k", out_rate as f32 / 1000.0),
+                        (_, b) => format!("{:.1}k · {b}-bit", out_rate as f32 / 1000.0),
                     }, false),
         ("volume",  format!("{}%", vol), false),
         // Dropouts (cpal xruns) ride on the buffer row once there are any —
@@ -173,7 +176,7 @@ fn draw_player(f: &mut Frame, cx: &mut Ctx) {
     let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
     let bits = state.bits_per_sample.load(Ordering::Relaxed);
     let channels = state.channels.load(Ordering::Relaxed);
-    let ch_label = match channels { 1 => "mono", 2 => "stereo", _ => "multi" };
+    let ch_label = crate::signal::channel_label(channels, state.ring_channels.load(Ordering::Relaxed));
     let rate_label = if src_rate == out_rate {
         format!("{:.1}k", src_rate as f32 / 1000.0)
     } else {

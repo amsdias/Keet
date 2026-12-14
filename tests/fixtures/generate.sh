@@ -66,3 +66,15 @@ ffmpeg -y -v error -f lavfi -i "sine=frequency=997:duration=0.25:sample_rate=960
 
 echo "fixtures regenerated:"
 ls -la sine_lr.flac sine_lr.mp3 sine_lr_rg.flac sine_lr_id3v1v2.mp3 sine_aac_editlist.m4a sine_aac_itunsmpb.m4a chained.ogg hires_24_96.flac
+
+# 7.1 channel identification (manual test of multichannel routing): each
+# channel in turn, in file order FL FR FC LFE BL BR SL SR, a 0.8 s burst
+# then 0.2 s of silence, a different pitch per position (the LFE at 60 Hz).
+# Listen: each burst must come from its own speaker, in that order.
+CH_ID=""
+i=0
+for f in 440 550 660 60 330 392 494 587; do
+    CH_ID="${CH_ID}${CH_ID:+|}if(between(t,$i,$i+0.8),0.5*sin(2*PI*$f*t),0)"
+    i=$((i + 1))
+done
+ffmpeg -y -v error -f lavfi -i "aevalsrc='$CH_ID':s=48000:d=8:c=7.1" -sample_fmt s16 channel_id_7_1.flac
