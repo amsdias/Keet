@@ -1,6 +1,6 @@
 [package]
 name = "keet"
-version = "2.1.4"
+version = "2.2.0"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 description = "A low-CPU terminal audio player with real-time visualizations, a parametric EQ and synced lyrics"
@@ -91,6 +91,9 @@ coreaudio-sys = "0.2"
 # device reservation (src/reserve.rs). Already in the tree through souvlaki.
 [target.'cfg(target_os = "linux")'.dependencies]
 dbus = "0.9"
+# Native DSD (ALSA's DSD_U8/U16/U32 formats), which cpal does not expose.
+# Already in the tree through cpal.
+alsa = "0.11"
 
 # WASAPI exclusive mode (Windows). cpal only opens SHARED mode, which always goes
 # through the Windows audio engine (mixed and resampled), so bit-perfect output
