@@ -286,16 +286,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     // progress bar; the verdict (exclusive mode) in its bottom border.
     let x = clock.right() + 1;
     let window = Rect { x, width: inner.right().saturating_sub(x + 1), ..inner }.intersection(inner);
-    let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
-    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
-    let bits = state.bits_per_sample.load(Ordering::Relaxed);
-    // 0 = a lossy codec: no bit depth.
-    let depth = if bits > 0 { format!("{bits}-BIT ") } else { String::new() };
-    let format = if src_rate == out_rate {
-        format!("{depth}{:.1}K", src_rate as f32 / 1000.0)
-    } else {
-        format!("{depth}{:.1}→{:.1}K", src_rate as f32 / 1000.0, out_rate as f32 / 1000.0)
-    };
+    let format = format_text(state);
     let verdict = crate::signal::verdict(&crate::signal::PathInputs::from_state(state, cx.fx_name, cx.cf_name));
     let text_w = (window.width as usize).saturating_sub(4);
     let mut block = Block::bordered().border_style(p.fg);
@@ -987,6 +978,65 @@ pub(crate) fn dsp_line(cx: &Ctx, p: &Palette, w: usize, balance: bool) -> Line<'
     tui::fit_segments(&items, &sep.into_line(), w)
 }
 
+/// The display window's format: "24-BIT 96.0K", "24-BIT 96.0→48.0K" when
+/// resampled.
+fn format_text(state: &crate::state::PlayerState) -> String {
+    // A track not open yet: nothing, rather than the last one's format.
+    if !state.track_format_known() {
+        return String::new();
+    }
+    let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
+    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
+    let bits = state.bits_per_sample.load(Ordering::Relaxed);
+    let dsd = state.dsd_rate.load(Ordering::Relaxed);
+    if dsd > 0 {
+        // Its own rate: played as DSD the stream runs at DSD/16, no rate of the file.
+        let rate = format!("{} {}", crate::dsd::decoder::dsd_label(dsd), crate::signal::dsd_mhz(dsd));
+        return if state.stream_mode().is_payload() || out_rate == 0 { rate } else { format!("{rate}→{:.1}K", out_rate as f32 / 1000.0) };
+    }
+    // 0 = a lossy codec: no bit depth.
+    let depth = if bits > 0 { format!("{bits}-BIT ") } else { String::new() };
+    if src_rate == out_rate {
+        format!("{depth}{:.1}K", src_rate as f32 / 1000.0)
+    } else {
+        format!("{depth}{:.1}→{:.1}K", src_rate as f32 / 1000.0, out_rate as f32 / 1000.0)
+    }
+}
+
+/// The OUT row: the stream's rate lit among the usual ones (DSD64 … DSD512
+/// for a DSD stream), `width` columns at most.
+fn out_lamps(state: &crate::state::PlayerState, width: usize, p: &Palette) -> Line<'static> {
+    const RATES: [u32; 8] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
+    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
+    if state.stream_mode().is_payload() {
+        // DSD (native or DoP): the lamp names the DSD rate. Native carries
+        // its own (see `NativeDsdCap::bit_rate`); DoP's stream runs at DSD/16.
+        const MULTIPLES: [u32; 4] = [64, 128, 256, 512];
+        let dsd = match state.stream_mode() {
+            crate::dsd::PlayMode::NativeDsd(cap) => cap.bit_rate(),
+            _ => out_rate * 16,
+        };
+        return lamp_row(&MULTIPLES, crate::dsd::decoder::dsd_multiple(dsd), |m| format!("DSD{m}"), width, p);
+    }
+    let mut rates = lamp_row(&RATES, out_rate, khz, width.saturating_sub(4), p);
+    rates.spans.push(ratatui::text::Span::styled(" kHz", p.dim));
+    rates
+}
+
+/// The BIT row: the track's depth lit among 16/24/32, LOSSY for a lossy
+/// codec, none lit for a track not open yet, `width` columns at most.
+fn depth_lamps(state: &crate::state::PlayerState, width: usize, p: &Palette) -> Line<'static> {
+    let known = state.track_format_known();
+    let bits = if known { state.bits_per_sample.load(Ordering::Relaxed) } else { 0 };
+    if bits == 0 && known {
+        let mut l = LineBuf::new();
+        lamp(&mut l, "LOSSY", true, p);
+        l.into_line()
+    } else {
+        lamp_row(&[16, 24, 32], bits as u32, |b| b.to_string(), width, p)
+    }
+}
+
 fn signal_lines(cx: &Ctx, buf_pct: u32, w: usize, p: &Palette) -> Vec<Line<'static>> {
     let state = cx.state;
     let label = |l: &mut LineBuf, s: &str| {
@@ -1000,18 +1050,8 @@ fn signal_lines(cx: &Ctx, buf_pct: u32, w: usize, p: &Palette) -> Vec<Line<'stat
     };
     let lamps_w = w.saturating_sub(4);
 
-    const RATES: [u32; 8] = [44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000];
-    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
-    let mut rates = lamp_row(&RATES, out_rate, khz, lamps_w.saturating_sub(4), p);
-    rates.spans.push(ratatui::text::Span::styled(" kHz", p.dim));
-    let bits = state.bits_per_sample.load(Ordering::Relaxed);
-    let depths = if bits == 0 {
-        let mut l = LineBuf::new();
-        lamp(&mut l, "LOSSY", true, p);
-        l.into_line()
-    } else {
-        lamp_row(&[16, 24, 32], bits as u32, |b| b.to_string(), lamps_w, p)
-    };
+    let rates = out_lamps(state, lamps_w, p);
+    let depths = depth_lamps(state, lamps_w, p);
 
     let dsp = dsp_line(cx, p, w, false);
 
@@ -1376,6 +1416,72 @@ mod hifi_tests {
         let bar = render_solid_bar(0.53, 20, p);
         let rail: String = bar.spans.iter().filter(|s| s.style.fg == Some(RAIL)).map(|s| s.content.as_ref()).collect();
         assert_eq!(rail, "⣿".repeat(9));
+    }
+
+    /// A DSD64 track as the FiiO played it: `mode`, the stream at `out_rate`.
+    fn dsd_state(mode: crate::dsd::PlayMode, sample_rate: u64, out_rate: u64, out_bits: u32) -> crate::state::PlayerState {
+        let st = crate::state::PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        st.dsd_rate.store(2_822_400, Ordering::Relaxed);
+        st.sample_rate.store(sample_rate, Ordering::Relaxed);
+        st.output_rate.store(out_rate, Ordering::Relaxed);
+        st.bits_per_sample.store(1, Ordering::Relaxed);
+        st.output_bits.store(out_bits, Ordering::Relaxed);
+        st.channels.store(2, Ordering::Relaxed);
+        st.ring_channels.store(2, Ordering::Relaxed);
+        st.set_stream_mode(mode);
+        st
+    }
+
+    fn native_asio() -> crate::dsd::PlayMode {
+        use crate::dsd::{NativeDsdCap, NativeDsdFormat};
+        crate::dsd::PlayMode::NativeDsd(NativeDsdCap { format: NativeDsdFormat::Asio8Msb, word_rate: 2_822_400 / 8 })
+    }
+
+    #[test]
+    fn a_dsd_track_reads_in_dsd_terms() {
+        let p = palette(ThemeKind::HiFi);
+        let lit = |l: &Line| l.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.trim().to_string()).collect::<Vec<_>>();
+        // Native: the DSD lamp lit, not the stream's 176.4 kHz.
+        let st = dsd_state(native_asio(), 176_400, 176_400, 1);
+        assert_eq!(format_text(&st), "DSD64 2.8 MHz");
+        let out = out_lamps(&st, 60, p);
+        assert_eq!(lit(&out), ["DSD64"], "{}", tui::plain(&out));
+        assert!(!tui::plain(&out).contains("kHz"), "{}", tui::plain(&out));
+        // Converted: the PCM rate it plays at, among the PCM lamps.
+        let st = dsd_state(crate::dsd::PlayMode::Pcm, 88_200, 88_200, 32);
+        assert_eq!(format_text(&st), "DSD64 2.8 MHz→88.2K");
+        assert_eq!(lit(&out_lamps(&st, 60, p)), ["88.2"]);
+    }
+
+    #[test]
+    fn a_track_not_open_yet_lights_no_format() {
+        // A new track waiting for its output: no depth or rate of the last
+        // one, and no LOSSY lamp for a depth not known yet.
+        let p = palette(ThemeKind::HiFi);
+        let lit = |l: &Line| l.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.trim().to_string()).collect::<Vec<_>>();
+        let st = crate::state::PlayerState::new();
+        st.sample_rate.store(88_200, Ordering::Relaxed);
+        st.output_rate.store(88_200, Ordering::Relaxed);
+        st.bits_per_sample.store(24, Ordering::Relaxed);
+        st.forget_track_format();
+        assert_eq!(format_text(&st), "");
+        assert!(lit(&depth_lamps(&st, 40, p)).is_empty(), "{}", tui::plain(&depth_lamps(&st, 40, p)));
+        st.bits_per_sample.store(0, Ordering::Relaxed);
+        assert!(lit(&depth_lamps(&st, 40, p)).is_empty(), "{}", tui::plain(&depth_lamps(&st, 40, p)));
+    }
+
+    #[test]
+    fn the_switching_frame_lights_the_dsd_rate_being_opened() {
+        // A skip from a 44.1 kHz track into native DSD64: the mode is native
+        // before the stream reopens, the rate still the old stream's.
+        let p = palette(ThemeKind::HiFi);
+        let lit = |l: &Line| l.spans.iter().filter(|s| s.style.add_modifier.contains(Modifier::REVERSED)).map(|s| s.content.trim().to_string()).collect::<Vec<_>>();
+        let st = dsd_state(native_asio(), 44_100, 44_100, 32);
+        st.dsd_rate.store(0, Ordering::Relaxed);
+        let out = out_lamps(&st, 60, p);
+        assert_eq!(lit(&out), ["DSD64"], "{}", tui::plain(&out));
     }
 
     #[test]

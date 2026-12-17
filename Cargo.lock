@@ -933,6 +933,8 @@ dependencies = [
  "unicode-segmentation",
  "ureq",
  "wasapi",
+ "windows",
+ "windows-sys",
  "winresource",
 ]
 

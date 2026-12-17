@@ -65,6 +65,10 @@ pub struct Config {
     /// The devices that take DSD over DoP (matched like `--device`).
     #[serde(default)]
     pub dop_devices: Option<Vec<String>>,
+    /// The devices played through their ASIO driver in exclusive mode
+    /// (Windows; matched like `dop_devices`, against the driver too).
+    #[serde(default)]
+    pub asio_devices: Option<Vec<String>>,
     /// DSD → PCM filter: `precise` (default), `minimum` or `standard`.
     #[serde(default)]
     pub dsd_filter: Option<String>,
@@ -163,6 +167,7 @@ fn parse(contents: &str) -> Config {
     c.classic_use_truecolor = field(&obj, "classic_use_truecolor", "", &mut problems).unwrap_or(false);
     c.save_lyrics_lrc = field(&obj, "save_lyrics_lrc", "", &mut problems).unwrap_or(false);
     c.dop_devices = field(&obj, "dop_devices", "", &mut problems);
+    c.asio_devices = field(&obj, "asio_devices", "", &mut problems);
     c.downmix = field(&obj, "downmix", "", &mut problems);
     c.dsd_filter = field(&obj, "dsd_filter", "", &mut problems);
     if let Some(f) = &c.dsd_filter {
@@ -503,6 +508,13 @@ mod tests {
         // Defaults.
         let d = parse("{}");
         assert_eq!((d.dsd_filter(), d.dsd_pcm_rate(), d.dsd_gain_db()), (crate::dsd::convert::DsdFilter::Precise, 88_200, 0.0));
+    }
+
+    #[test]
+    fn asio_devices_are_read() {
+        let c = parse(r#"{"asio_devices":["FiiO","Focusrite"]}"#);
+        assert_eq!(c.asio_devices.as_deref(), Some(&["FiiO".to_string(), "Focusrite".to_string()][..]));
+        assert!(parse(r#"{"asio_devices":"FiiO"}"#).problems.iter().any(|p| p.contains("asio_devices")));
     }
 
     #[test]

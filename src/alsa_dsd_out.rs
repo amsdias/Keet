@@ -52,7 +52,7 @@ impl AlsaDsdOutput {
                         run(&pcm, period, cap.format, &mut renderer, &stop_thread)
                     }));
                     if !matches!(ran, Ok(Ok(()))) && !stop_thread.load(Ordering::Relaxed) {
-                        state.stream_error.store(true, Ordering::Relaxed);
+                        state.lose_stream(crate::state::StreamLoss::RenderThread);
                     }
                 }
             }
@@ -93,7 +93,8 @@ fn alsa_format(f: NativeDsdFormat) -> Format {
         NativeDsdFormat::U32Le => Format::DSDU32LE,
         NativeDsdFormat::U16Be => Format::DSDU16BE,
         NativeDsdFormat::U16Le => Format::DSDU16LE,
-        NativeDsdFormat::U8 => Format::DSDU8,
+        // ASIO's formats are never offered by ALSA's probe.
+        NativeDsdFormat::U8 | NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb => Format::DSDU8,
     }
 }
 
@@ -102,7 +103,7 @@ fn word_bytes(f: NativeDsdFormat) -> usize {
     match f {
         NativeDsdFormat::U32Be | NativeDsdFormat::U32Le => 4,
         NativeDsdFormat::U16Be | NativeDsdFormat::U16Le => 2,
-        NativeDsdFormat::U8 => 1,
+        NativeDsdFormat::U8 | NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb => 1,
     }
 }
 

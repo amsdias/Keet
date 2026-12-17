@@ -234,6 +234,11 @@ pub enum NativeDsdFormat {
     U16Be,
     U16Le,
     U8,
+    /// ASIO (Windows): one DSD byte per channel, planar, MSB first in time
+    /// (`ASIOSTDSDInt8MSB1`); packed by `asio_logic`, never by ALSA's path.
+    Asio8Msb,
+    /// The same, LSB first in time (`ASIOSTDSDInt8LSB1`).
+    Asio8Lsb,
 }
 
 /// One native DSD format a device offers, at its word rate.
@@ -241,6 +246,27 @@ pub enum NativeDsdFormat {
 pub struct NativeDsdCap {
     pub format: NativeDsdFormat,
     pub word_rate: u32,
+}
+
+impl NativeDsdFormat {
+    /// DSD bits per channel in one word of this format.
+    pub fn word_bits(self) -> u32 {
+        match self {
+            NativeDsdFormat::U32Be | NativeDsdFormat::U32Le => 32,
+            NativeDsdFormat::U16Be | NativeDsdFormat::U16Le => 16,
+            NativeDsdFormat::U8 | NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb => 8,
+        }
+    }
+}
+
+impl NativeDsdCap {
+    /// The DSD bit rate this format and word rate carry: what the screen
+    /// names a native stream by. Not the stream's rate × 16 — the mode is
+    /// set before its stream opens, and the frame painted meanwhile still
+    /// holds the old stream's rate (192 kHz read as "DSD64 · 3.0 MHz").
+    pub fn bit_rate(self) -> u32 {
+        self.word_rate * self.format.word_bits()
+    }
 }
 
 /// How a track plays on the stream it needs.
@@ -266,9 +292,9 @@ pub fn pick_native(caps: &[NativeDsdCap], dsd_rate: u32) -> Option<NativeDsdCap>
     let want = |f: NativeDsdFormat| match f {
         U32Be | U32Le => dsd_rate / 32,
         U16Be | U16Le => dsd_rate / 16,
-        U8 => dsd_rate / 8,
+        U8 | Asio8Msb | Asio8Lsb => dsd_rate / 8,
     };
-    [U32Be, U32Le, U16Be, U16Le, U8]
+    [U32Be, U32Le, U16Be, U16Le, U8, Asio8Msb, Asio8Lsb]
         .into_iter()
         .find_map(|f| caps.iter().copied().find(|c| c.format == f && c.word_rate == want(f)))
 }
@@ -276,11 +302,13 @@ pub fn pick_native(caps: &[NativeDsdCap], dsd_rate: u32) -> Option<NativeDsdCap>
 /// Why a DSD track plays converted in exclusive mode, for a notice: None
 /// when it does not convert, or in shared mode (where converting is all
 /// there is).
+#[allow(clippy::too_many_arguments)]
 pub fn pcm_reason(
     dsd_rate: u32,
     channels: usize,
     exclusive: bool,
     dop_device: bool,
+    asio_device: bool,
     caps: Option<&crate::state::RateCaps>,
     mode: PlayMode,
 ) -> Option<String> {
@@ -289,6 +317,9 @@ pub fn pcm_reason(
     }
     if channels != 2 {
         return Some("multichannel DSD is converted to PCM (DoP is stereo)".into());
+    }
+    if asio_device && !dop_device {
+        return Some(format!("DSD converted to PCM: the ASIO driver offers no {}", decoder::dsd_label(dsd_rate)));
     }
     if !dop_device {
         return Some("DSD converted to PCM: for native DSD, add this DAC to dop_devices in config.json (or use --dop)".into());
@@ -318,12 +349,7 @@ pub fn native_caps_from(offers: impl Fn(NativeDsdFormat, u32) -> bool) -> Vec<Na
     use NativeDsdFormat::*;
     let mut caps = Vec::new();
     for format in [U32Be, U32Le, U16Be, U16Le, U8] {
-        let bits = match format {
-            U32Be | U32Le => 32,
-            U16Be | U16Le => 16,
-            U8 => 8,
-        };
-        for word_rate in DSD_RATES.map(|r| r / bits) {
+        for word_rate in DSD_RATES.map(|r| r / format.word_bits()) {
             if offers(format, word_rate) {
                 caps.push(NativeDsdCap { format, word_rate });
             }
@@ -477,7 +503,7 @@ mod choose_tests {
     fn a_converted_track_says_why() {
         let c = caps(&[176_400, 352_800, 705_600]);
         let pcm = PlayMode::Pcm;
-        let why = |rate, ch, dop| pcm_reason(rate, ch, true, dop, Some(&c), pcm);
+        let why = |rate, ch, dop| pcm_reason(rate, ch, true, dop, false, Some(&c), pcm);
         assert_eq!(
             why(2_822_400, 2, false).as_deref(),
             Some("DSD converted to PCM: for native DSD, add this DAC to dop_devices in config.json (or use --dop)")
@@ -487,10 +513,10 @@ mod choose_tests {
             Some("DSD512 is above the DoP rates this DAC takes: converting")
         );
         assert_eq!(why(2_822_400, 6, true).as_deref(), Some("multichannel DSD is converted to PCM (DoP is stereo)"));
-        assert_eq!(pcm_reason(2_822_400, 2, true, true, Some(&c), PlayMode::Dop), None, "not converted");
-        assert_eq!(pcm_reason(2_822_400, 2, false, false, Some(&c), pcm), None, "shared mode converts by design");
+        assert_eq!(pcm_reason(2_822_400, 2, true, true, false, Some(&c), PlayMode::Dop), None, "not converted");
+        assert_eq!(pcm_reason(2_822_400, 2, false, false, false, Some(&c), pcm), None, "shared mode converts by design");
         assert_eq!(
-            pcm_reason(2_822_400, 2, true, true, None, pcm).as_deref(),
+            pcm_reason(2_822_400, 2, true, true, false, None, pcm).as_deref(),
             Some("DSD converted to PCM: this DAC's rates could not be read"),
         );
     }
@@ -526,4 +552,33 @@ mod choose_tests {
         assert!(dsd_open_ok(PlayMode::Pcm, None, 176_400, 0));
     }
 
+
+    #[test]
+    fn asio_dsd_is_picked_at_its_byte_rate() {
+        let c = NativeDsdCap { format: NativeDsdFormat::Asio8Msb, word_rate: 22_579_200 / 8 };
+        assert_eq!(pick_native(&[c], 22_579_200), Some(c)); // DSD512
+        assert_eq!(pick_native(&[c], 11_289_600), None);
+    }
+
+    #[test]
+    fn an_asio_device_without_dsd_at_the_rate_says_so() {
+        let c = caps(&[44_100, 48_000, 88_200, 96_000, 176_400, 192_000, 352_800, 384_000]);
+        assert_eq!(
+            pcm_reason(22_579_200, 2, true, false, true, Some(&c), PlayMode::Pcm).as_deref(),
+            Some("DSD converted to PCM: the ASIO driver offers no DSD512")
+        );
+        assert_eq!(pcm_reason(22_579_200, 2, false, false, true, Some(&c), PlayMode::Pcm), None, "shared mode");
+    }
+
+    #[test]
+    fn a_native_cap_knows_the_dsd_rate_it_carries() {
+        use NativeDsdFormat::*;
+        let dsd64 = 2_822_400;
+        for (format, word_rate) in [(Asio8Msb, dsd64 / 8), (Asio8Lsb, dsd64 / 8), (U8, dsd64 / 8), (U16Le, dsd64 / 16), (U16Be, dsd64 / 16), (U32Le, dsd64 / 32), (U32Be, dsd64 / 32)] {
+            assert_eq!(NativeDsdCap { format, word_rate }.bit_rate(), dsd64, "{format:?}");
+        }
+        // Every cap the probe lists names the DSD rate it was listed for.
+        let caps = native_caps_from(|_, _| true);
+        assert!(caps.iter().all(|c| DSD_RATES.contains(&c.bit_rate())), "{caps:?}");
+    }
 }

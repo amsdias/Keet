@@ -41,15 +41,30 @@ pub enum DsdPath {
     ToPcm,
 }
 
-/// The track info's DSD part: `DSD64 · 2.8224 MHz`, then how it plays.
+/// The track info's DSD part: `DSD64 · 2.8 MHz`, then how it plays.
 pub fn dsd_info(dsd_rate: u32, mode: crate::dsd::PlayMode, pcm_rate: u32) -> String {
-    use crate::dsd::PlayMode;
+    use crate::dsd::{NativeDsdFormat, PlayMode};
     let path = match mode {
         PlayMode::Dop => "native DSD (DoP)".to_string(),
+        PlayMode::NativeDsd(c) if matches!(c.format, NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb) => {
+            "native DSD (ASIO)".to_string()
+        }
         PlayMode::NativeDsd(_) => "native DSD (ALSA)".to_string(),
         PlayMode::Pcm => format!("→ PCM {} kHz", f64::from(pcm_rate) / 1000.0),
     };
-    format!("{} · {} MHz · {path}", crate::dsd::decoder::dsd_label(dsd_rate), f64::from(dsd_rate) / 1e6)
+    format!("{} · {} · {path}", crate::dsd::decoder::dsd_label(dsd_rate), dsd_mhz(dsd_rate))
+}
+
+/// A DSD bit rate as it is named. The 44.1k family doubles 2.8 MHz
+/// (2.8, 5.6, 11.2, 22.4: DSD512 is "22.4 MHz", not its 22.58 cut or
+/// rounded); the 48k family, one decimal cut (3.0, 6.1).
+pub fn dsd_mhz(dsd_rate: u32) -> String {
+    let tenths = if dsd_rate.is_multiple_of(44_100) {
+        28 * crate::dsd::decoder::dsd_multiple(dsd_rate) / 64
+    } else {
+        dsd_rate / 100_000
+    };
+    format!("{}.{} MHz", tenths / 10, tenths % 10)
 }
 
 impl PathInputs {
@@ -83,8 +98,8 @@ impl PathInputs {
 /// What the screen says about the path.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
-    /// Shared mode: the system mixer owns the output, so there is nothing to
-    /// claim either way.
+    /// Nothing to claim either way: shared mode (the system mixer owns the
+    /// output), or no track open yet (its format is not known).
     Shared,
     BitPerfect,
     /// Native DSD (DoP or ALSA): every stage is bypassed by construction.
@@ -99,7 +114,7 @@ fn khz(rate: u32) -> String {
 }
 
 pub fn verdict(i: &PathInputs) -> Verdict {
-    if !i.exclusive {
+    if !i.exclusive || i.src_rate == 0 {
         return Verdict::Shared;
     }
     if i.dsd == Some(DsdPath::Native) {
@@ -212,6 +227,14 @@ mod tests {
     }
 
     #[test]
+    fn a_track_not_open_yet_claims_nothing() {
+        // While a new track waits for its output (an ASIO clock change) its
+        // format is not known: no verdict, rather than one about rate 0.
+        let i = PathInputs { src_rate: 0, ..clean() };
+        assert_eq!(summary(&verdict(&i)), None);
+    }
+
+    #[test]
     fn channels_say_where_they_go() {
         assert_eq!(channel_label(1, 2), "mono");
         assert_eq!(channel_label(2, 2), "stereo");
@@ -251,10 +274,24 @@ mod tests {
     #[test]
     fn dsd_track_info() {
         use crate::dsd::{NativeDsdCap, NativeDsdFormat, PlayMode};
-        assert_eq!(dsd_info(2_822_400, PlayMode::Dop, 176_400), "DSD64 · 2.8224 MHz · native DSD (DoP)");
+        assert_eq!(dsd_info(2_822_400, PlayMode::Dop, 176_400), "DSD64 · 2.8 MHz · native DSD (DoP)");
         let n = NativeDsdCap { format: NativeDsdFormat::U32Be, word_rate: 88_200 };
-        assert_eq!(dsd_info(5_644_800, PlayMode::NativeDsd(n), 88_200), "DSD128 · 5.6448 MHz · native DSD (ALSA)");
-        assert_eq!(dsd_info(2_822_400, PlayMode::Pcm, 88_200), "DSD64 · 2.8224 MHz · → PCM 88.2 kHz");
+        assert_eq!(dsd_info(5_644_800, PlayMode::NativeDsd(n), 88_200), "DSD128 · 5.6 MHz · native DSD (ALSA)");
+        assert_eq!(dsd_info(2_822_400, PlayMode::Pcm, 88_200), "DSD64 · 2.8 MHz · → PCM 88.2 kHz");
+        let a = NativeDsdCap { format: NativeDsdFormat::Asio8Msb, word_rate: 22_579_200 / 8 };
+        assert_eq!(dsd_info(22_579_200, PlayMode::NativeDsd(a), 88_200), "DSD512 · 22.4 MHz · native DSD (ASIO)");
+    }
+
+    #[test]
+    fn a_dsd_rate_reads_as_it_is_named() {
+        // One decimal, cut: DSD256's 11.2896 MHz is "11.2 MHz" everywhere.
+        assert_eq!(dsd_mhz(2_822_400), "2.8 MHz");
+        assert_eq!(dsd_mhz(5_644_800), "5.6 MHz");
+        assert_eq!(dsd_mhz(11_289_600), "11.2 MHz");
+        assert_eq!(dsd_mhz(22_579_200), "22.4 MHz", "as DSD512 is named: double 11.2");
+        assert_eq!(dsd_mhz(45_158_400), "44.8 MHz");
+        assert_eq!(dsd_mhz(6_144_000), "6.1 MHz", "the 48k family: one decimal, cut");
+        assert_eq!(dsd_mhz(3_072_000), "3.0 MHz");
     }
 
     #[test]

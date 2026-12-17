@@ -96,8 +96,18 @@ pub fn device_key(device: &cpal::Device) -> Option<String> {
     Some(text.replace(id.id(), &named))
 }
 
+/// The last successor lookup (`find_by_key`), kept while the listed
+/// endpoints stay the same.
+#[cfg(target_os = "windows")]
+static SUCCESSORS: std::sync::Mutex<crate::wasapi_logic::SuccessorMemo> =
+    std::sync::Mutex::new(crate::wasapi_logic::SuccessorMemo::new());
+
 /// The listed output device whose `device_key` is `key` (an older saved
-/// session's plain id text is matched too).
+/// session's plain id text is matched too) — or, on Windows, when that
+/// endpoint is gone, the one that replaced it in the same device
+/// (`wasapi_out::successor_of`: Focusrite's driver makes another of the
+/// Scarlett's endpoints the live one on every clock change). That lookup is
+/// asked again only once the listed endpoints change (`SuccessorMemo`).
 pub fn find_by_key(host: &cpal::Host, key: &str) -> Option<cpal::Device> {
     crate::trace::trace!("find_by_key: listing devices for {key}");
     if crate::trace::on() {
@@ -113,6 +123,26 @@ pub fn find_by_key(host: &cpal::Host, key: &str) -> Option<cpal::Device> {
         device_key(d).as_deref() == Some(key) || d.id().ok().is_some_and(|i| i.to_string() == key)
     });
     crate::trace::trace!("find_by_key: {}", if found.is_some() { "found" } else { "not there" });
+    #[cfg(target_os = "windows")]
+    let found = found.or_else(|| {
+        let devices: Vec<cpal::Device> = host.output_devices().ok()?.collect();
+        let listed: Vec<String> = devices.iter().filter_map(|d| d.id().ok().map(|i| i.id().to_string())).collect();
+        let gone = crate::wasapi_logic::endpoint_id_of_key(key);
+        let next = {
+            let mut memo = SUCCESSORS.lock().unwrap_or_else(|e| e.into_inner());
+            match memo.get(gone, &listed) {
+                Some(answer) => answer,
+                None => {
+                    let answer = crate::wasapi_out::successor_of(gone);
+                    memo.put(gone, &listed, answer.clone());
+                    answer
+                }
+            }
+        }?;
+        let device = devices.into_iter().find(|d| d.id().ok().is_some_and(|i| i.id() == next.as_str()))?;
+        crate::trace::trace!("find_by_key: {key} replaced by {next} (same device)");
+        Some(device)
+    });
     found
 }
 
@@ -165,7 +195,9 @@ pub fn track_playback(state: &PlayerState, path: &Path) -> Option<(u32, crate::d
     let layout = {
         let positions = crate::channels::file_positions(p.channels.as_ref(), channels);
         let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
-        let width = crate::channels::width_for(&positions, state.device_channels.load(Ordering::Relaxed), &order, state.downmix.load(Ordering::Relaxed));
+        // ASIO plays stereo (its first two outputs).
+        let device_channels = if state.asio_device.load(Ordering::Relaxed) { 2 } else { state.device_channels.load(Ordering::Relaxed) };
+        let width = crate::channels::width_for(&positions, device_channels, &order, state.downmix.load(Ordering::Relaxed));
         if width > 2 { positions } else { crate::channels::STEREO.to_vec() }
     };
     if p.codec != crate::dsd::CODEC_DSD {
@@ -272,6 +304,10 @@ pub fn list_output_devices(host: &cpal::Host, verbose: bool) {
             }
             Err(e) => eprintln!("Cannot enumerate devices: {}", e),
         }
+        #[cfg(target_os = "windows")]
+        for line in crate::asio_out::report(false) {
+            println!("{line}");
+        }
         return;
     }
     match host.output_devices() {
@@ -342,6 +378,10 @@ pub fn list_output_devices(host: &cpal::Host, verbose: bool) {
             }
         }
         Err(e) => eprintln!("Cannot enumerate devices: {}", e),
+    }
+    #[cfg(target_os = "windows")]
+    for line in crate::asio_out::report(true) {
+        println!("{line}");
     }
 }
 
@@ -800,6 +840,7 @@ pub fn probe_native_dsd(device: &cpal::Device) -> Vec<crate::dsd::NativeDsdCap> 
             U16Be => Format::DSDU16BE,
             U16Le => Format::DSDU16LE,
             U8 => Format::DSDU8,
+            Asio8Msb | Asio8Lsb => return false,
         };
         alsa::pcm::HwParams::any(&pcm).is_ok_and(|p| {
             p.set_format(format).is_ok() && p.set_channels(2).is_ok() && p.test_rate(rate).is_ok()
@@ -812,6 +853,31 @@ pub fn probe_native_dsd(device: &cpal::Device) -> Vec<crate::dsd::NativeDsdCap> 
 #[cfg(not(target_os = "linux"))]
 pub fn probe_native_dsd(_device: &cpal::Device) -> Vec<crate::dsd::NativeDsdCap> {
     Vec::new()
+}
+
+/// Exclusive mode's rates and native DSD for `device`, read before any
+/// stream of ours opens it: from its ASIO driver when one is asked for
+/// (Windows), else from the device. A note when ASIO was asked for and is
+/// not used.
+pub fn probe_exclusive(device: &cpal::Device, state: &PlayerState) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    let note = {
+        let name = device.description().map(|d| d.name().to_string()).unwrap_or_default();
+        let note = crate::asio_out::take_device(&name, state);
+        if state.asio_device.load(Ordering::Relaxed) {
+            return note;
+        }
+        note
+    };
+    #[cfg(not(target_os = "windows"))]
+    let note = None;
+    if let Ok(mut caps) = state.exclusive_caps.lock() {
+        *caps = probe_rate_caps(device);
+    }
+    if let Ok(mut native) = state.native_dsd.lock() {
+        *native = probe_native_dsd(device);
+    }
+    note
 }
 
 /// Note the output device's channel count and speaker order, before an
@@ -845,8 +911,8 @@ pub fn note_device_layout(state: &PlayerState, device: &cpal::Device, channels: 
 /// (the rate-switch helpers); the UI thread shows it with `take_notice`.
 static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn notice(msg: String) {
+#[cfg_attr(not(any(target_os = "macos", target_os = "windows")), allow(dead_code))]
+pub(crate) fn notice(msg: String) {
     if let Ok(mut n) = NOTICE.lock() {
         *n = Some(msg);
     }
@@ -907,6 +973,11 @@ pub fn set_output_sample_rate(desired_rate: u32, current_rate: u32, device: &cpa
         // is whether the device accepts `desired_rate` exclusively. (Shared
         // mode never switches: virtual devices like SteelSeries Sonar report
         // capabilities they do not have.)
+        // Through ASIO: the driver switches when the stream opens, at a rate
+        // its probe found.
+        if let Some((_, probe)) = crate::asio_out::in_use() {
+            return if probe.rates.contains(&desired_rate) { desired_rate } else { current_rate };
+        }
         let id = device.id().map(|i| i.id().to_string()).unwrap_or_default();
         let ch = device.default_output_config().map(|c| c.channels()).unwrap_or(2);
         return if crate::wasapi_out::best_layout(&id, desired_rate, ch).is_some() {
@@ -1118,6 +1189,8 @@ pub enum Output {
     Cpal(Stream),
     #[cfg(target_os = "windows")]
     Wasapi(crate::wasapi_out::WasapiOutput),
+    #[cfg(target_os = "windows")]
+    Asio(crate::asio_out::AsioOutput),
     #[cfg(target_os = "linux")]
     AlsaDsd(crate::alsa_dsd_out::AlsaDsdOutput),
 }
@@ -1128,7 +1201,7 @@ impl Output {
             Output::Cpal(s) => Ok(s.play()?),
             // Plays from the moment it opens.
             #[cfg(target_os = "windows")]
-            Output::Wasapi(_) => Ok(()),
+            Output::Wasapi(_) | Output::Asio(_) => Ok(()),
             #[cfg(target_os = "linux")]
             Output::AlsaDsd(_) => Ok(()),
         }
@@ -1140,6 +1213,11 @@ impl Output {
             #[cfg(target_os = "windows")]
             Output::Wasapi(w) => {
                 w.stop();
+                Ok(())
+            }
+            #[cfg(target_os = "windows")]
+            Output::Asio(a) => {
+                a.stop();
                 Ok(())
             }
             #[cfg(target_os = "linux")]
@@ -1562,6 +1640,16 @@ pub(crate) fn classify_stream_error(kind: cpal::ErrorKind, exclusive: bool) -> S
     }
 }
 
+/// Which loss a cpal stream error is, for recovery's trace.
+pub(crate) fn stream_loss_for(kind: cpal::ErrorKind) -> crate::state::StreamLoss {
+    use crate::state::StreamLoss;
+    match kind {
+        cpal::ErrorKind::DeviceNotAvailable => StreamLoss::DeviceGone,
+        cpal::ErrorKind::StreamInvalidated => StreamLoss::StreamInvalidated,
+        _ => StreamLoss::Device,
+    }
+}
+
 /// Sample types the audio output can deliver. `from_f32` is EXACT for any
 /// source at most the target's depth: decode hands over `v / 2^(bits-1)`, and
 /// multiplying back by the target's full scale lands on `v` (shifted into the
@@ -1711,6 +1799,8 @@ impl OutputRenderer {
     }
 
     pub(crate) fn render_f32(&mut self, data: &mut [f32]) {
+        // Proof of life for a stream main kept after an invalidation.
+        self.state.callback_runs.fetch_add(1, Ordering::Relaxed);
         if self.dop || self.native {
             return self.render_dop(data);
         }
@@ -2010,7 +2100,8 @@ pub fn build_stream(
                 // I/O here — only atomics. The main loop acts on them.
                 use std::sync::atomic::Ordering;
                 let exclusive = err_state.exclusive.load(Ordering::Relaxed);
-                match classify_stream_error(e.kind(), exclusive) {
+                let kind = e.kind();
+                match classify_stream_error(kind, exclusive) {
                     StreamErrorAction::Glitch => {
                         err_state.xrun_count.fetch_add(1, Ordering::Relaxed);
                     }
@@ -2018,7 +2109,7 @@ pub fn build_stream(
                         err_state.device_rerouted.store(true, Ordering::Relaxed);
                     }
                     StreamErrorAction::Rebuild => {
-                        err_state.stream_error.store(true, Ordering::Relaxed);
+                        err_state.lose_stream(stream_loss_for(kind));
                     }
                 }
             };
@@ -2039,6 +2130,21 @@ pub fn build_stream(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn asio_dsd_caps_play_dsd512_natively() {
+        let p = std::env::temp_dir().join(format!("keet_asio_dsd512_{}.dsf", std::process::id()));
+        std::fs::write(&p, crate::dsd::dsf::tests::make_dsf(2, 22_579_200, 4096 * 8, 4096, |_, _| 0x69, None)).unwrap();
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        let cap = crate::dsd::NativeDsdCap { format: crate::dsd::NativeDsdFormat::Asio8Msb, word_rate: 22_579_200 / 8 };
+        *st.native_dsd.lock().unwrap() = vec![cap];
+        let (rate, mode, _) = track_playback(&st, &p).unwrap();
+        std::fs::remove_file(&p).ok();
+        assert_eq!(mode, crate::dsd::PlayMode::NativeDsd(cap));
+        assert_eq!(rate, 22_579_200 / 16, "the stream runs at the payload rate");
+    }
+
     use super::*;
 
     #[test]
@@ -2098,6 +2204,21 @@ mod tests {
         for k in [K::DeviceNotAvailable, K::StreamInvalidated, K::HostUnavailable, K::BackendError, K::Other] {
             assert_eq!(classify_stream_error(k, false), StreamErrorAction::Rebuild, "{k:?}");
         }
+    }
+
+    #[test]
+    fn a_lost_stream_names_what_cpal_reported() {
+        use cpal::ErrorKind as K;
+        let named = |k| {
+            let st = crate::state::PlayerState::new();
+            st.lose_stream(stream_loss_for(k));
+            st.take_stream_loss()
+        };
+        // cpal reports StreamInvalidated to a default-device stream on Windows
+        // whenever the default output changes, while the stream plays on.
+        assert_eq!(named(K::StreamInvalidated), "stream invalidated");
+        assert_eq!(named(K::DeviceNotAvailable), "device not available");
+        assert_eq!(named(K::BackendError), "device error");
     }
 
     #[cfg(target_os = "macos")]
@@ -2309,6 +2430,21 @@ mod tests {
         assert_eq!((out.as_slice(), tap.as_slice(), clipped), (&[0.8, -0.4][..], &[0.8, -0.4][..], false));
         let (_, _, clipped) = run(120, false, 2);
         assert!(!clipped, "0.8 at 120% is 0.96");
+    }
+
+    #[test]
+    fn every_callback_is_counted_paused_or_not() {
+        let st = Arc::new(PlayerState::new());
+        let (_p, c) = rtrb::RingBuffer::<f32>::new(16);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(16);
+        let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), 2);
+        let mut out = [0.0f32; 4];
+        r.render_f32(&mut out); // an empty ring: silence, still a callback
+        st.paused.store(true, Ordering::Relaxed);
+        r.render_f32(&mut out); // paused: the callback goes on running
+        let mut ints = [0i32; 4];
+        r.render(&mut ints);
+        assert_eq!(st.callback_runs.load(Ordering::Relaxed), 3);
     }
 
     #[test]

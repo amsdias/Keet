@@ -73,6 +73,22 @@ fn main() {
         // show the correct version instead of the stale Cargo.toml value.
         res.set("FileVersion", &version);
         res.set("ProductVersion", &version);
+        // The segment heap (Windows 10 2004 and later; older Windows ignores
+        // it) gives freed memory back; the default heap held on to it, and
+        // Keet's memory crept up track after track.
+        res.set_manifest(
+            r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
+    </windowsSettings>
+  </application>
+</assembly>"#,
+        );
         res.compile().expect("Failed to compile Windows resources");
     }
 }

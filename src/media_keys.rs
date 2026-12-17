@@ -68,10 +68,12 @@ pub fn update_metadata(
     duration_secs: f64,
     cover_url: Option<&str>,
 ) {
+    // Always set, empty when untagged: Windows keeps any field not given, and
+    // showed the last track's artist and album under an untagged one.
     let metadata = |cover_url| MediaMetadata {
         title: Some(title),
-        artist,
-        album,
+        artist: Some(artist.unwrap_or("")),
+        album: Some(album.unwrap_or("")),
         cover_url,
         duration: if duration_secs > 0.0 {
             Some(Duration::from_secs_f64(duration_secs))

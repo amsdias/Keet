@@ -327,4 +327,34 @@ mod tests {
         assert!(t.ends_with("OFFSET +0.5 s"), "the unit as the footer writes it: {t}");
         assert!(title(ThemeKind::Classic, &ui).ends_with("offset +0.5 s"));
     }
+
+    #[test]
+    fn a_track_not_open_yet_shows_none_of_the_last_ones_lyrics() {
+        // A jump or the repeat-all wrap waiting for an ASIO clock change: the
+        // new track's lyrics are looked for once it is open (the lookup needs
+        // its length), and the last track's stayed up meanwhile.
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(2));
+        ui.set_lyrics(Some(crate::lyrics::parse_lyrics("[00:01.00]the last track's line")));
+        ui.lyrics_source = Some(crate::lyrics::LyricsSource::Embedded);
+        // Its lookup (a .lrc looked for beside it) still to answer.
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.lyrics_receiver = Some(rx);
+        let gen = ui.lyrics_gen.load(std::sync::atomic::Ordering::Relaxed);
+        // As a frame draws the panel: settled for its space, then the lines.
+        let st = PlayerState::new();
+        let shown = |ui: &mut UiState| {
+            let current = settle(&st, ui, ThemeKind::Classic, 60, 10, 10);
+            let (l, _) = lines(ui, ThemeKind::Classic, crate::theme::palette(ThemeKind::Classic), current, 10);
+            l.iter().map(tui::plain).collect::<Vec<_>>().join("\n")
+        };
+        assert!(shown(&mut ui).contains("the last track's line"), "the panel shows them until then");
+        ui.await_lyrics();
+        let text = shown(&mut ui);
+        assert!(text.contains("looking for lyrics…") && !text.contains("last track"), "{text}");
+        assert!(ui.lyrics_source.is_none());
+        assert_ne!(ui.lyrics_gen.load(std::sync::atomic::Ordering::Relaxed), gen, "the last track's lookup is out of date");
+        let late = crate::lyrics::LyricsAnswer::Found(crate::lyrics::parse_lyrics("[00:01.00]late"), crate::lyrics::LyricsSource::File);
+        let _ = tx.send(late);
+        assert!(ui.lyrics_receiver.as_ref().is_some_and(|rx| rx.try_recv().is_err()), "its answer does not arrive");
+    }
 }

@@ -14,6 +14,10 @@ const SILENCE: u8 = 0x69;
 /// last frame is not packed (it goes in the next call, with the frame after
 /// it) — `bytes / (2 * channels)` is the frames consumed in every format.
 pub fn pack_native(payload: &[f32], channels: usize, format: NativeDsdFormat, out: &mut [u8]) -> usize {
+    if matches!(format, NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb) {
+        // ASIO's buffers are planar: `asio_logic::pack_dsd_planar` packs them.
+        return 0;
+    }
     let ch = channels.max(1);
     let bits = |v: f32| (v * 8_388_608.0) as u32 as u16;
     let frames = payload.len() / ch;
@@ -39,7 +43,7 @@ pub fn pack_native(payload: &[f32], channels: usize, format: NativeDsdFormat, ou
                     o += 2;
                 }
             }
-            NativeDsdFormat::U8 => {
+            NativeDsdFormat::U8 | NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb => {
                 // Two samples in time: every channel's first byte, then its second.
                 for half in 0..2 {
                     for c in 0..ch {

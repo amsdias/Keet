@@ -6,7 +6,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 
 - **Switchable themes**: Three UI themes — **Classic** (the terminal's own colours, or truecolor ones of your choice), **Minimal** (warm-cyan editorial), **Hi-Fi** (an amber hi-fi stack: transport, peak meters, graphic EQ and tape-deck library, one unit above the other) — cycled at runtime with `T`, with a launch default via `--theme` or `~/.config/keet/config.json`. Every screen (Player, Library, Lyrics, EQ) is themed
 - **Multi-format support**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF — decoded by symphonia 0.6 with SIMD enabled — and DSD (DSF, DFF)
-- **DSD**: native in exclusive mode, bit-perfect — on Linux in ALSA's own DSD formats when the DAC's driver offers them (no setup), else over DoP for a DAC you name in `config.json` `dop_devices` (or `--dop` for one run); everywhere else converted to PCM (`dsd_filter`, `dsd_pcm_rate`, `dsd_gain_db`), gapless across tracks
+- **DSD**: native in exclusive mode, bit-perfect — on Linux in ALSA's own DSD formats when the DAC's driver offers them (no setup), on Windows through the DAC's ASIO driver (`asio_devices`), else over DoP for a DAC you name in `config.json` `dop_devices` (or `--dop` for one run); everywhere else converted to PCM (`dsd_filter`, `dsd_pcm_rate`, `dsd_gain_db`), gapless across tracks
 - **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
 - **Low CPU usage**: <0.5% total system CPU (release mode)
 - **64-bit filter math**: EQ and crossfeed biquads run in f64 internally. f32 coefficients disintegrate at low centre frequencies — a 20 Hz Q=10 +12 dB band at 192 kHz lands at +2.4 dB in f32 and +12.0 dB in f64
@@ -23,7 +23,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Metadata display**: Reads artist/title/album/track number from ID3, Vorbis, and MP4 tags
 - **Format-colored icons**: File type indicated by icon color (green=MP3, cyan=FLAC, yellow=WAV, etc.)
 - **Output device selection**: `--device` selects by name, `--list-devices` enumerates
-- **Exclusive mode**: Per-track sample rate matching, macOS hog mode for bit-perfect playback (`--exclusive`)
+- **Exclusive mode**: Per-track sample rate matching and bit-perfect playback on macOS (hog mode), Linux (ALSA `hw:`) and Windows (WASAPI exclusive or ASIO) (`--exclusive`; see [Exclusive Mode, DoP and ASIO](#exclusive-mode-dop-and-asio))
 - **Headphone crossfeed**: Meier-style frequency-dependent crossfeed — three built-in presets plus custom JSON presets controlling level, corner frequency and interaural delay
 - **Balance control**: Stereo balance with `[`/`]` keys (5% steps, -100 to +100)
 - **Clipping indicator**: Persistent dot that turns red when signal exceeds 0dBFS, with peak safety limiter
@@ -130,6 +130,10 @@ keet ~/Music/DSD --device "FIIO KA17" --exclusive --dop
 # plays DSD natively in exclusive mode, no --dop needed
 keet ~/Music/DSD --device "FIIO KA17" --exclusive
 
+# On Windows, exclusive mode through the DAC's ASIO driver: rate switching where
+# WASAPI exclusive cannot, and native DSD (keet --list-devices names the drivers)
+keet ~/Music/DSD --device "FIIO KA17" --exclusive --asio
+
 # Resume last session (no files or folders; options given win over the saved ones).
 # With no session yet, a welcome screen asks for a folder: pick it in the system
 # dialog, or type, paste or drop its path
@@ -141,6 +145,48 @@ keet ~/Music/favorites.m3u
 ```
 
 **Note**: Release mode (`--release`) is required for acceptable performance.
+
+## Exclusive Mode, DoP and ASIO
+
+All three flags matter only in exclusive mode. Without `--exclusive`, Keet plays shared through the system mixer, every DSD file is converted to PCM, and `--dop` and `--asio` do nothing. For a DSD track, Keet takes the first of these that works: native DSD, then DoP, then conversion to PCM.
+
+### Which to use
+
+- **Bit-perfect PCM:** `--exclusive` on any system.
+- **DSD on Linux:** `--exclusive` alone first; add `--dop` only if the track info does not say `native DSD (ALSA)`.
+- **DSD on Windows:** `--exclusive --asio` if the DAC has an ASIO driver (`keet --list-devices` lists them), else `--exclusive --dop`.
+- **A Focusrite or other rate-locked interface on Windows:** `--exclusive --asio`.
+
+In detail, per system:
+
+### macOS
+
+| You run | What you get |
+|---|---|
+| `--exclusive` | Hog mode on the chosen device, the rate switched per track, and the DAC set to its highest bit depth: bit-perfect PCM. DSD is converted to PCM (CoreAudio has no native DSD) |
+| `--exclusive --dop` | The same, plus DSD over DoP to a DAC that takes it: stereo, at a DoP rate the DAC offers (DSD256 needs 705.6 kHz), with at least 24 bits |
+| `--asio` | No effect (Windows only) |
+
+### Linux
+
+| You run | What you get |
+|---|---|
+| `--exclusive` | The card's raw `hw:` device, reserved from PipeWire/PulseAudio, the rate switched per track, and the integer format with the most bits. **Native DSD needs no flag**: it is used whenever the DAC's ALSA driver lists DSD formats. Needs a `--device` that names a card; `default` or `pipewire` falls back to shared mode with a notice |
+| `--exclusive --dop` | For a DAC whose ALSA driver lists no native DSD formats but takes DoP. Where the driver does list them, native wins |
+| `--asio` | No effect |
+
+### Windows
+
+| You run | What you get |
+|---|---|
+| `--exclusive` | WASAPI exclusive. The rate switches per track where the driver allows it (a FiiO KA17 does); drivers that lock the rate (Focusrite, NVIDIA HDMI) stay at their control-panel rate, with a notice. DSD is converted to PCM (WASAPI has no native DSD) |
+| `--exclusive --dop` | DoP over WASAPI exclusive, up to the highest rate the DAC takes: on a DAC that takes 768 kHz, up to DSD256; DSD512 is converted |
+| `--exclusive --asio` | Playback through the DAC's ASIO driver: rate switching even on drivers that lock WASAPI exclusive, and native DSD at every rate the driver offers (DSD512 on a FiiO KA17). A missing or refusing driver falls back to WASAPI exclusive, with a notice |
+| `--exclusive --asio --dop` | Only for a driver that does PCM over ASIO but not native DSD: DoP then goes through ASIO |
+
+Some ASIO drivers mix Windows sounds in with the ASIO stream (Focusrite's does), so "exclusive" does not silence other apps on those interfaces; Keet's stream is still untouched. Focusrite's driver also re-creates the interface's Windows device when the rate changes, and Windows may then move apps that follow the default output (a browser) onto or off it: give such an app its own output in Windows' volume mixer.
+
+`--exclusive` is saved with the session, so a bare `keet` keeps it. `--dop` and `--asio` apply to one run only; to set them for good per device, name the device in `config.json` `dop_devices` and `asio_devices` — better than the flags when you switch DACs, since they apply only to the devices they name. Sending DoP to a DAC that does not take it plays a steady hiss, so try `--dop` at a low volume the first time.
 
 ## Keyboard Controls
 
@@ -314,6 +360,7 @@ For a *persistent* default that applies on every launch (including with explicit
 | `classic_colors` | `{"highlight": "#7DD3B8", "warning": "#E9B65C", "error": "#F07A78"}` — any left out keep these defaults |
 | `save_lyrics_lrc` | `false` (default) \| `true`: save synced lyrics found on LRCLIB as a `.lrc` beside the track (`song.flac` → `song.lrc`), for other players too; never over a file already there |
 | `dop_devices` | the devices that take DSD over DoP, e.g. `["FIIO KA17"]` (matched like `--device`). In exclusive mode a DSD track on one of them plays natively, bit-perfect; anywhere else it is converted. No system reports DoP support, so Keet only sends it where you say |
+| `asio_devices` | Windows: the devices exclusive mode plays through their ASIO driver, e.g. `["FIIO KA17"]` (matched like `--device`; the installed driver is then found by name), or `--asio` for one run. ASIO switches rates on drivers that lock WASAPI exclusive to one, and plays DSD natively where the driver offers it. A driver that is missing or refuses falls back to WASAPI exclusive, with a notice |
 | `dsd_filter` | `precise` (default: flat to 20 kHz within ±0.01 dB, ≥ 140 dB rejection) \| `minimum` (the same, minimum phase: no pre-ringing) \| `standard` (one Kaiser halfband at every stage: about 120 dB, and three times the work) — for converted DSD |
 | `dsd_pcm_rate` | `88.2` (default) \| `176.4` \| `352.8` (kHz; 96/192/384 for 48 kHz-family DSD) — the rate converted DSD plays at |
 | `dsd_gain_db` | `0` (default) to `6`, in 0.5 dB steps — converted DSD's reference level is about −6 dBFS; overs go to the limiter |
@@ -635,7 +682,9 @@ Options:
   --rg-mode <mode>  ReplayGain mode: track (default), album, or off
   --device <name>   Select output device by name (substring match)
   --list-devices    List available output devices and exit
-  --exclusive       Exclusive mode: per-track rate matching, device lock (macOS)
+  --exclusive       Exclusive mode: per-track rate matching, bit-perfect output
+  --dop             With --exclusive: this DAC takes DSD over DoP (this run only)
+  --asio            With --exclusive: play through the device's ASIO driver (Windows, this run only)
   --no-cover        Disable album cover display
   --theme <name>    UI theme: classic (default), minimal, hifi
   --help, -h        Show the help (options and keys)
@@ -665,7 +714,7 @@ Multiple files, folders, and M3U playlists can be passed as arguments. Duplicate
 
 - **macOS**: Automatic sample rate switching via CoreAudio; exclusive (hog) mode for bit-perfect playback with per-track rate matching; Bluetooth devices (AirPods etc.) detected and locked to native 48kHz; seamless device switching when audio output changes mid-playback; media keys via MPRemoteCommandCenter
 - **Linux**: Works with PipeWire/PulseAudio/ALSA; falls back to device default rate if unsupported; media keys via MPRIS/D-Bus
-- **Windows**: WASAPI shared mode with larger buffer (2048 samples) for lower CPU overhead; media keys via SMTC
+- **Windows**: WASAPI shared mode with larger buffer (2048 samples) for lower CPU overhead; exclusive mode through WASAPI exclusive, or the DAC's ASIO driver (`asio_devices`, `--asio`); media keys via SMTC
 - **WSL**: Auto-detected via `/proc/version`; uses larger buffer (2048 samples) to reduce crackling from PulseAudio virtualization
 
 ## Building
@@ -728,5 +777,7 @@ Keet is free software: you can redistribute it and/or modify it under the terms 
 Keet is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the [LICENSE](LICENSE) file for the full terms.
 
 `SPDX-License-Identifier: AGPL-3.0-or-later`
+
+Keet's ASIO interface is written from Steinberg's ASIO SDK, used under the GNU GPL v3. ASIO is a registered trademark of Steinberg Media Technologies GmbH.
 
 Keet is built on open-source Rust crates under their own licences (MIT, Apache-2.0, MPL-2.0 and others); their licence texts are in [THIRD_PARTY_LICENSES](THIRD_PARTY_LICENSES), which every release archive includes.

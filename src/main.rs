@@ -8,6 +8,7 @@
 // Controls: Space=Pause, ↑↓=Tracks, ←→=Seek ±10s, V=Viz, +/-=Vol, Q=Quit
 
 mod ansi;
+mod asio_logic;
 #[cfg(target_os = "linux")]
 mod alsa_dsd_out;
 mod channels;
@@ -60,6 +61,10 @@ mod tab_panel;
 mod welcome;
 #[cfg(target_os = "windows")]
 mod wasapi_out;
+#[cfg(target_os = "windows")]
+mod asio_sys;
+#[cfg(target_os = "windows")]
+mod asio_out;
 mod wasapi_logic;
 
 use std::env;
@@ -138,6 +143,9 @@ struct StartupOutput {
     prod: rtrb::Producer<f32>,
     viz_cons: rtrb::Consumer<f32>,
     stream: audio::Output,
+    /// Exclusive mode was asked for and could not open: playing shared, the
+    /// session still exclusive for the next launch.
+    exclusive_refused: bool,
 }
 
 /// Open the output for the first track: resolve the exclusive-mode device,
@@ -153,6 +161,7 @@ fn open_startup_output(
     current_output_rate: u32,
     state: &Arc<PlayerState>,
     restore: &mut audio::DeviceRestore,
+    probe: bool,
 ) -> Result<StartupOutput, Box<dyn std::error::Error>> {
     // Exclusive mode binds to ONE device: the stream, hog mode and every rate
     // switch must all be the same hardware. macOS pins the device (hogging the
@@ -189,15 +198,13 @@ fn open_startup_output(
     // client, and listing its rates opens it — probed while our own stream had
     // it, the query failed with EBUSY and read as "only 48 kHz", so no track
     // ever switched rate.
-    if exclusive {
-        if let Ok(mut caps) = state.exclusive_caps.lock() {
-            *caps = audio::probe_rate_caps(&device);
-        }
-        if let Ok(mut native) = state.native_dsd.lock() {
-            *native = audio::probe_native_dsd(&device);
-        }
+    // `probe` is false on the retry after a refused DoP/native open: probing
+    // again would bring back the DSD caps just cleared, and the open would be
+    // refused again, for ever (an ASIO driver reloaded each time).
+    if exclusive && probe {
+        let asio_note = audio::probe_exclusive(&device, state);
         if startup_note.is_none() {
-            startup_note = locked_rate_note(state, &device);
+            startup_note = asio_note.or_else(|| locked_rate_note(state, &device));
         }
     }
     // The first track's rate and mode, now that the device's rates are
@@ -278,11 +285,33 @@ fn open_startup_output(
             native.clear();
         }
         state.set_stream_mode(dsd::PlayMode::Pcm);
-        let mut out = open_startup_output(host, device, exclusive, first_track, current_output_rate, state, restore)?;
+        let mut out = open_startup_output(host, device, exclusive, first_track, current_output_rate, state, restore, false)?;
         out.note = Some(DOP_REFUSED.to_string());
         return Ok(out);
     }
-    let (prod, viz_cons, stream, built_rate) = built?;
+    let (prod, viz_cons, stream, built_rate) = match built {
+        Ok(b) => b,
+        // Exclusive mode refused at startup (a device busy, or one whose
+        // driver is re-creating it: a Focusrite does when its clock
+        // changes): play shared rather than end Keet.
+        Err(e) if exclusive => {
+            state.exclusive.store(false, Ordering::Relaxed);
+            if let Ok(mut caps) = state.exclusive_caps.lock() {
+                *caps = None;
+            }
+            if let Ok(mut native) = state.native_dsd.lock() {
+                native.clear();
+            }
+            #[cfg(target_os = "windows")]
+            crate::asio_out::release(state);
+            state.set_stream_mode(dsd::PlayMode::Pcm);
+            let mut out = open_startup_output(host, device, false, first_track, current_output_rate, state, restore, false)?;
+            out.note = Some(format!("exclusive mode failed ({e}): shared mode"));
+            out.exclusive_refused = true;
+            return Ok(out);
+        }
+        Err(e) => return Err(e),
+    };
     stream.play()?;
 
     // Set exclusive mode if requested (macOS only: hog mode + per-track rate switching)
@@ -322,6 +351,7 @@ fn open_startup_output(
         prod,
         viz_cons,
         stream,
+        exclusive_refused: false,
     })
 }
 
@@ -583,9 +613,15 @@ fn output_failed(ui: &mut state::UiState, state: &PlayerState, e: &dyn std::erro
 fn schedule_retry(ui: &mut state::UiState, state: &PlayerState) -> Duration {
     let wait = recovery_backoff(ui.recovery_failures);
     ui.recovery_failures = ui.recovery_failures.saturating_add(1);
-    state.stream_error.store(true, Ordering::Relaxed);
-    ui.recovery_retry_at = Some(Instant::now() + wait);
+    retry_at(ui, state, Instant::now() + wait);
     wait
+}
+
+/// Run recovery again at `at` (it picks it up from `stream_error`), counting
+/// no failed attempt: looking for a missing device keeps its own pace.
+fn retry_at(ui: &mut state::UiState, state: &PlayerState, at: Instant) {
+    state.lose_stream(state::StreamLoss::Retry);
+    ui.recovery_retry_at = Some(at);
 }
 
 /// An output that dies within this long of opening counted as working: the
@@ -610,9 +646,10 @@ fn rate_label(src_rate: u32, stream_rate: u32, state: &PlayerState) -> String {
     } else {
         format!("{}Hz", src_rate)
     };
+    let asio = if state.asio_device.load(Ordering::Relaxed) { "ASIO · " } else { "" };
     match state.output_bits.load(Ordering::Relaxed) {
         0 => rate,
-        bits => format!("{rate} • out {bits}-bit"),
+        bits => format!("{rate} • {asio}out {bits}-bit"),
     }
 }
 
@@ -1018,10 +1055,54 @@ fn rebuild_stream(
     // to stay the old ring's. The producer reads the size from its own ring.
     // A discrete multichannel ring holds the same ~4 s as a stereo one.
     let ring_cap = state::ring_capacity(stream_rate, state.ring_channels.load(Ordering::Relaxed).max(2));
-    let (prod, cons) = RingBuffer::<f32>::new(ring_cap);
     // A new ring holds nothing to drain: a request left by the old stream
     // would throw away the first audio pushed here.
     state.reset_consumer_counter.store(false, Ordering::Release);
+
+    // Windows exclusive mode through the device's ASIO driver. A PCM open
+    // is tried twice; still refused, the driver goes and WASAPI exclusive
+    // takes over (said in a notice). A driver that did not answer is not
+    // asked again: the second open would queue behind the first, on the
+    // same driver thread. A refused native DSD open is an error:
+    // the caller converts the track instead (`dsd_open_ok`), through the
+    // same driver unless it did not answer (`asio_logic::after_failed_open`).
+    #[cfg(target_os = "windows")]
+    if let Some((driver, _)) = crate::asio_out::in_use().filter(|_| state.exclusive.load(Ordering::Relaxed)) {
+        let native = matches!(state.stream_mode(), dsd::PlayMode::NativeDsd(_));
+        let mut tries = 0;
+        let e = loop {
+            tries += 1;
+            let (prod, cons) = RingBuffer::<f32>::new(ring_cap);
+            let (viz_prod, viz_cons) = RingBuffer::<f32>::new(state::viz_capacity_for(stream_rate));
+            match crate::asio_out::AsioOutput::start(&driver, stream_rate, cons, viz_prod, Arc::clone(state)) {
+                Ok(out) => {
+                    state.output_bits.store(u32::from(out.bits()), Ordering::Relaxed);
+                    state.ring_capacity.store(ring_cap, Ordering::Relaxed);
+                    if let Some(note) = state.driver_kept_rate(stream_rate, out.rate()) {
+                        audio::notice(note);
+                    }
+                    let rate = out.rate();
+                    return Ok((prod, viz_cons, audio::Output::Asio(out), rate));
+                }
+                Err(e) if !crate::asio_logic::open_again(native, tries, crate::asio_out::is_no_answer(e.as_ref())) => break e,
+                Err(_) => {}
+            }
+        };
+        let next = crate::asio_logic::after_failed_open(native, crate::asio_out::is_no_answer(e.as_ref()));
+        if next.release {
+            drop(driver);
+            audio::notice(format!("ASIO: {e} — WASAPI exclusive"));
+            crate::asio_out::release(state);
+            if let Ok(mut caps) = state.exclusive_caps.lock() {
+                *caps = audio::probe_rate_caps(device);
+            }
+        }
+        if !next.wasapi_now {
+            return Err(e);
+        }
+    }
+
+    let (prod, cons) = RingBuffer::<f32>::new(ring_cap);
     let (viz_prod, viz_cons) = RingBuffer::<f32>::new(state::viz_capacity_for(stream_rate));
 
     // Windows exclusive mode: Keet's own WASAPI exclusive stream (cpal only
@@ -1421,10 +1502,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let eq_presets = Arc::new(eq_presets);
     let fx_presets = Arc::new(fx_presets);
 
-    // Name of the output device, shown in the header and kept honest by the
-    // default-device poll — the OS can move playback without telling us.
-    let shown_device_name: String;
-
     // Create UI state first so shuffle/repeat have a single home (ui.*). The
     // parsed `shuffle`/`repeat_mode` locals feed it once here and are not read
     // again — every later reader uses ui.shuffle / ui.repeat_mode.
@@ -1482,17 +1559,20 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // exclusive for the next launch (`exclusive_away`).
     let mut exclusive_away = None;
     if exclusive {
-        let saved_missing = || {
-            let id = resume_state_loaded.as_ref()?.exclusive_device.clone()?;
-            let present = audio::find_by_key(&host, &id).is_some();
-            (!present).then_some(id)
-        };
-        let away = if device_warning.is_some() {
-            Some(resume_state_loaded.as_ref().and_then(|rs| rs.exclusive_device.clone()).unwrap_or_default())
-        } else if opts.resume && opts.device.is_none() {
-            saved_missing()
-        } else {
-            None
+        let saved = resume_state_loaded.as_ref().and_then(|rs| rs.exclusive_device.clone());
+        let untyped = opts.resume && opts.device.is_none();
+        // The saved exclusive device, found by its key (or, on Windows, the
+        // endpoint that replaced it), is THE device to open: not the name
+        // match, nor the default — a session saved without --device resumed
+        // exclusively on whatever the default had become, a virtual
+        // SteelSeries Sonar that plays nothing exclusively.
+        let away = match exclusive_start(device_warning.is_some(), untyped, saved, |id| audio::find_by_key(&host, id)) {
+            ExclusiveStart::AsSelected => None,
+            ExclusiveStart::Saved(found) => {
+                device = found;
+                None
+            }
+            ExclusiveStart::Away(id) => Some(id),
         };
         if let Some(id) = away {
             exclusive = false;
@@ -1522,7 +1602,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         let device_name = device.description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| "Unknown device".to_string());
-        shown_device_name = device_name.clone();
         // Device names come from drivers: cleaned like any other outside text.
         ui.device_name = ansi::sanitize_display(&device_name);
 
@@ -1586,10 +1665,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         opts.dop || dsd::dop_matches(&dop_devices, &device.description().map(|d| d.name().to_string()).unwrap_or_default()),
         Ordering::Relaxed,
     );
+    #[cfg(target_os = "windows")]
+    crate::asio_out::configure(app_config.asio_devices.clone().unwrap_or_default(), opts.asio);
     let StartupOutput {
         device, note: mut startup_note, out_channels, stream_rate,
-        buffer_size, prod, viz_cons, stream: first_stream,
-    } = open_startup_output(&host, device, exclusive, &playlist[ui.current], current_output_rate, &state, &mut device_restore)?;
+        buffer_size, prod, viz_cons, stream: first_stream, exclusive_refused,
+    } = open_startup_output(&host, device, exclusive, &playlist[ui.current], current_output_rate, &state, &mut device_restore, true)?;
 
     // Persist resume state off the main thread: serializing + writing JSON on a
     // slow/network $HOME could otherwise stall the UI at every track transition.
@@ -1605,6 +1686,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     if let Some(note) = startup_note.take() {
         ui.queue_notice(note, Duration::from_secs(10));
+    }
+    if exclusive_refused {
+        exclusive_away = Some(audio::device_key(&device).unwrap_or_default());
     }
 
     let mut player = player::Player::new(player::PlayerSetup {
@@ -1629,7 +1713,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         save_tx,
         media_controls,
         resume_position,
-        shown_device_name,
         exclusive_away,
         dop_devices,
         dop_flag: opts.dop,
@@ -1675,9 +1758,75 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     std::process::exit(exit_code);
 }
 
+/// How startup treats a resumed exclusive session's device.
+#[derive(Debug, PartialEq)]
+enum ExclusiveStart<D> {
+    /// Open the device selected by name, or the default, as it is.
+    AsSelected,
+    /// Open this one: the saved exclusive device, found by its key (on
+    /// Windows, or the endpoint that replaced it).
+    Saved(D),
+    /// Not here: shared mode on the default, the session still exclusive
+    /// for the next launch, with this id (`exclusive_away`).
+    Away(String),
+}
+
+/// `device_warning`: a device named by `--device` or the session was not
+/// found. `untyped`: a resumed session, no `--device` typed. `saved`: its
+/// exclusive device's key; `find` looks a key up among the listed devices.
+fn exclusive_start<D>(
+    device_warning: bool,
+    untyped: bool,
+    saved: Option<String>,
+    find: impl FnOnce(&str) -> Option<D>,
+) -> ExclusiveStart<D> {
+    if device_warning {
+        return ExclusiveStart::Away(saved.unwrap_or_default());
+    }
+    match saved {
+        Some(id) if untyped => match find(&id) {
+            Some(d) => ExclusiveStart::Saved(d),
+            None => ExclusiveStart::Away(id),
+        },
+        _ => ExclusiveStart::AsSelected,
+    }
+}
+
 #[cfg(test)]
 mod main_tests {
     use super::*;
+
+    #[test]
+    fn a_resumed_exclusive_session_opens_its_saved_device_not_the_default() {
+        // Saved without --device: startup selects the default (Sonar), but
+        // the saved key (or the endpoint that replaced it) names the DAC.
+        let found = exclusive_start(false, true, Some("wasapi:dac".into()), |k| (k == "wasapi:dac").then_some("Scarlett"));
+        assert_eq!(found, ExclusiveStart::Saved("Scarlett"));
+        let gone = exclusive_start(false, true, Some("wasapi:gone".into()), |_| None::<&str>);
+        assert_eq!(gone, ExclusiveStart::Away("wasapi:gone".into()));
+    }
+
+    #[test]
+    fn a_typed_or_missing_device_is_not_overruled_by_the_saved_one() {
+        let never = |_: &str| -> Option<&str> { panic!("not looked up") };
+        assert_eq!(exclusive_start(false, false, Some("wasapi:dac".into()), never), ExclusiveStart::AsSelected, "--device typed");
+        assert_eq!(exclusive_start(false, true, None, never), ExclusiveStart::AsSelected, "nothing saved");
+        assert_eq!(
+            exclusive_start(true, true, Some("wasapi:dac".into()), never),
+            ExclusiveStart::Away("wasapi:dac".into()),
+            "the named device is not here"
+        );
+        assert_eq!(exclusive_start(true, false, None, never), ExclusiveStart::Away(String::new()));
+    }
+
+    #[test]
+    fn the_rate_label_names_asio() {
+        let st = PlayerState::new();
+        st.output_bits.store(32, Ordering::Relaxed);
+        assert_eq!(rate_label(96_000, 96_000, &st), "96000Hz • out 32-bit");
+        st.asio_device.store(true, Ordering::Relaxed);
+        assert_eq!(rate_label(96_000, 96_000, &st), "96000Hz • ASIO · out 32-bit");
+    }
 
     #[test]
     fn a_bad_classic_colour_is_reported_beside_other_config_problems() {

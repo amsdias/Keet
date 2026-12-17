@@ -100,6 +100,11 @@ alsa = "0.11"
 # needs its own exclusive-mode path. By rubato's author; MIT.
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "0.28"
+# The endpoint property store (ContainerId), which wasapi does not wrap. The
+# version wasapi uses, so the crate is shared, not built twice.
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Devices_FunctionDiscovery", "Win32_Media_Audio", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant", "Win32_UI_Shell_PropertiesSystem"] }
+# ASIO (asio_sys.rs): COM, the registry, the driver thread's message wait.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
 
 # Windows icon embedding
 [target.'cfg(target_os = "windows")'.build-dependencies]

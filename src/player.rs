@@ -27,7 +27,7 @@ use crate::theme;
 use crate::ui::{self, arm_auto_sort, format_time, poll_auto_sort, poll_input, poll_library_tree};
 use crate::viz::{StatsMonitor, VizAnalyser};
 use crate::{
-    build_resume_state, locked_rate_note, open_output, output_failed, rate_label, schedule_retry,
+    build_resume_state, locked_rate_note, open_output, output_failed, rate_label, retry_at, schedule_retry,
     OUTPUT_PROVEN_AFTER,
     repaint_if_needed, spawn_cover_worker, spawn_lyrics_worker, PRODUCER_THREAD,
 };
@@ -101,9 +101,6 @@ pub struct Player {
     /// be deleted, by id, when the user switches away from that mode).
     pub prev_viz_image_shown: bool,
     pub last_transition_count: usize,
-    /// The output device's name as shown, and the poll that keeps it honest —
-    /// the OS can move playback without telling us.
-    pub shown_device_name: String,
     pub last_device_poll: Instant,
     /// Started in shared mode because last session's exclusive device was
     /// missing: its id, saved so the next launch is exclusive again.
@@ -119,8 +116,22 @@ pub struct Player {
     /// (`watch_exclusive_home`), and the last look.
     exclusive_home: Option<(String, String)>,
     last_home_poll: Instant,
+    /// When recovery first missed the exclusive device (see `HOME_GRACE`).
+    home_missing_since: Option<Instant>,
+    /// The ASIO driver of the exclusive device would not reload (`home_look`).
+    asio_lost: bool,
+    /// The endpoint the output was last opened on (`audio::device_key`, read
+    /// as it opened): a default-device handle names whatever the default is
+    /// NOW (cpal resolves it on every call), so only this says where the
+    /// stream plays.
+    stream_endpoint: Option<String>,
+    /// A stream kept after an invalidation, watched (`on_invalidated`).
+    liveness: Liveness,
     /// The device came back: the next recovery opens it exclusively.
     returning_home: Option<cpal::Device>,
+    /// When to look whether an ASIO open re-created the device's endpoint
+    /// (`follow_recreated_device`).
+    device_check_at: Option<Instant>,
     /// Media-key now-playing throttle (see `render_frame`).
     pub last_mk_push: Instant,
     pub last_mk_paused: bool,
@@ -130,6 +141,9 @@ pub struct Player {
     filename: String,
     track_ext: String,
     track_info: String,
+    /// The track whose format the screen shows (`track_info` and the
+    /// producer's atomics): another one starting forgets it first.
+    format_for: Option<PathBuf>,
     viz_analyser: VizAnalyser,
     viz_scratch: Vec<f32>,
     last_ui: Instant,
@@ -160,7 +174,6 @@ pub struct PlayerSetup {
     pub save_tx: Sender<ResumeState>,
     pub media_controls: Option<souvlaki::MediaControls>,
     pub resume_position: i64,
-    pub shown_device_name: String,
     /// `config.json` `dop_devices` and `--dop`: whether a device takes DoP.
     pub dop_devices: Vec<String>,
     pub dop_flag: bool,
@@ -173,6 +186,10 @@ impl Player {
     pub fn new(s: PlayerSetup) -> Self {
         let stream_rate = s.stream_rate;
         let exclusive_id = if s.state.exclusive.load(Ordering::Relaxed) { audio::device_key(&s.device) } else { None };
+        let stream_endpoint = audio::device_key(&s.device);
+        // Startup's open may have changed an ASIO driver's clock too.
+        let device_check_at = (s.state.exclusive.load(Ordering::Relaxed) && s.state.asio_device.load(Ordering::Relaxed))
+            .then(|| Instant::now() + DEVICE_SETTLE);
         Self {
             stream: Some(s.stream),
             device_restore: s.device_restore,
@@ -208,7 +225,6 @@ impl Player {
             overlay_shown: false,
             prev_viz_image_shown: false,
             last_transition_count: 0,
-            shown_device_name: s.shown_device_name,
             last_device_poll: Instant::now(),
             exclusive_id,
             exclusive_away: s.exclusive_away,
@@ -216,13 +232,19 @@ impl Player {
             dop_flag: s.dop_flag,
             exclusive_home: None,
             last_home_poll: Instant::now(),
+            home_missing_since: None,
+            asio_lost: false,
+            stream_endpoint,
+            liveness: Liveness::default(),
             returning_home: None,
+            device_check_at,
             last_mk_push: Instant::now() - Duration::from_secs(2),
             last_mk_paused: false,
             producer: None,
             filename: String::new(),
             track_ext: String::new(),
             track_info: String::new(),
+            format_for: None,
             viz_analyser: VizAnalyser::new(stream_rate),
             viz_scratch: Vec::with_capacity(VIZ_BUFFER_SIZE),
             last_ui: Instant::now(),
@@ -301,6 +323,8 @@ impl Player {
     /// format exclusive mode changed and release hog mode — in that order.
     pub fn release_output(&mut self) {
         self.stream = None;
+        #[cfg(target_os = "windows")]
+        crate::asio_out::release(&self.state);
         self.device_restore.restore();
     }
 
@@ -476,6 +500,7 @@ impl Player {
             state.channels.load(Ordering::Relaxed),
             state.exclusive.load(Ordering::Relaxed),
             state.dop_device.load(Ordering::Relaxed),
+            state.asio_device.load(Ordering::Relaxed),
             caps.as_ref(),
             state.stream_mode(),
         ) else {
@@ -548,15 +573,36 @@ impl Player {
         state.buffer_level.store(0, Ordering::Relaxed);
         if let Ok(mut err) = state.decode_error.lock() { *err = None; }
 
-        self.match_rate_to_track();
-
-        let track_path = &self.playlist[self.ui.current];
-        self.filename = self.ui.metadata_cache.display_name(self.ui.current, track_path);
+        // Another track than the one whose format is shown (a jump, the
+        // repeat-all wrap): nothing of the last one stays with its title. The
+        // output may switch first — an ASIO clock change, seconds on a
+        // Scarlett — and that frame showed the new title over the last
+        // track's format, verdict, clock, cover and lyrics. Its cover is
+        // looked for now, its lyrics once it is open (the lookup needs its
+        // length); the same track (a recovery) keeps all of it.
+        let track_path = self.playlist[self.ui.current].clone();
+        let new_track = self.format_for.as_ref() != Some(&track_path);
+        if new_track {
+            state.forget_track_format();
+            self.track_info.clear();
+            self.ui.await_lyrics();
+            self.ui.art_url = None;
+            spawn_cover_worker(&mut self.ui, track_path.clone(), cover::CoverSize::for_theme(state.theme_kind()));
+        }
+        self.filename = self.ui.metadata_cache.display_name(self.ui.current, &track_path);
         self.track_ext = track_path.extension()
             .map(|e| e.to_string_lossy().to_lowercase())
             .unwrap_or_default();
 
-        self.spawn_producer();
+        self.match_rate_to_track();
+
+        // Resume (the saved session, every recovery): the producer opens the
+        // track there. Sent as a seek once it was open, it came after the
+        // producer had pushed the track's start (a playing stream played a few
+        // ms of it) and the clock read 00:00 until the seek's drain was done.
+        let start_at = (self.resume_position > 0).then_some(self.resume_position as f64);
+        self.resume_position = 0;
+        self.spawn_producer(start_at);
 
         // Stage 1: wait for the producer to open the file and publish track info
         // (fast, usually < 50ms). Once this is set, sample rate / bits / duration
@@ -596,21 +642,17 @@ impl Player {
             return Flow::NextTrack;
         }
 
-        // Resume: seek to saved position (only on first track after resume)
-        if self.resume_position > 0 {
-            state.seek(self.resume_position);
-            self.resume_position = 0;
-        }
-
         self.track_info = self.build_track_info();
+        self.format_for = Some(track_path.clone());
         self.note_dsd_conversion();
 
         // Load lyrics off the main thread so skip stays responsive.
         let dur = { let t = state.total_secs(); if t > 0.0 { Some(t as u32) } else { None } };
-        let lyrics_path = self.playlist[self.ui.current].clone();
-        spawn_lyrics_worker(&mut self.ui, lyrics_path.clone(), dur);
-        self.ui.art_url = None;
-        spawn_cover_worker(&mut self.ui, lyrics_path, cover::CoverSize::for_theme(state.theme_kind()));
+        spawn_lyrics_worker(&mut self.ui, track_path.clone(), dur);
+        if !new_track {
+            self.ui.art_url = None;
+            spawn_cover_worker(&mut self.ui, track_path, cover::CoverSize::for_theme(state.theme_kind()));
+        }
 
         // Visualization analyzer (created before the startup wait so the frame
         // can draw the waveform/lissajous/spectrogram viz modes during buffering).
@@ -784,6 +826,28 @@ impl Player {
     /// was working: an unplug right after it is an ordinary loss, recovered
     /// at once, not a failed open retried after a backoff.
     fn reopen_output(&mut self, current_rate: u32, target: u32, by_recovery: bool) {
+        // The open blocks this thread while an ASIO driver changes its clock
+        // (seconds on a Scarlett): say why the screen stands still. Brief,
+        // so a slow switch has outlived it when it ends, and routine, so a
+        // notice still up ("… is back: exclusive mode") is not wiped. Judged
+        // by the driver's own clock: `current_rate` is the shared mix rate
+        // in a recovery, and a native DSD stream counts payload frames.
+        #[cfg(target_os = "windows")]
+        let note = if self.state.exclusive.load(Ordering::Relaxed) {
+            crate::asio_out::switch_note(self.state.stream_mode(), target)
+        } else {
+            None
+        };
+        #[cfg(not(target_os = "windows"))]
+        let note: Option<String> = None;
+        let shown = Shown::of(&self.state);
+        if announce_open(&self.state, target, by_recovery, note.is_some()) {
+            if let Some(note) = note {
+                self.ui.set_status_brief(note, Duration::from_secs(1));
+            }
+            self.paint_wait_frame();
+        }
+        self.stream_endpoint = audio::device_key(&self.device);
         let opened = open_output(&self.device, current_rate, target, self.out_channels, self.buffer_size, &self.state);
         // DoP the device refused, or that does not run at the DoP rate
         // exactly: DoP is off for this device, and the track converts.
@@ -799,6 +863,7 @@ impl Player {
             let pcm = self.playlist.get(self.ui.current)
                 .and_then(|p| audio::track_playback(&self.state, p))
                 .map_or(target, |(r, m, _)| self.state.target_rate(r, m, current_rate));
+            shown.restore(&self.state); // the PCM open announces itself
             return self.reopen_output(current_rate, pcm, by_recovery);
         }
         match opened {
@@ -807,19 +872,27 @@ impl Player {
                 self.viz_cons = v;
                 self.stream = Some(s);
                 self.stream_rate = rate;
+                self.liveness = Liveness::default();
                 if self.state.exclusive.load(Ordering::Relaxed) {
                     self.exclusive_id = audio::device_key(&self.device);
+                    if self.state.asio_device.load(Ordering::Relaxed) {
+                        self.device_check_at = Some(Instant::now() + DEVICE_SETTLE);
+                    }
                 }
                 if by_recovery {
                     self.ui.output_opened_at = Some(Instant::now());
                 }
             }
-            Err(e) => output_failed(&mut self.ui, &self.state, e.as_ref()),
+            Err(e) => {
+                shown.restore(&self.state);
+                output_failed(&mut self.ui, &self.state, e.as_ref());
+            }
         }
     }
 
     /// Spawn the producer thread (continuous — decodes multiple tracks).
-    fn spawn_producer(&mut self) {
+    /// `start_at`: where the first track starts, in seconds (a resume).
+    fn spawn_producer(&mut self, start_at: Option<f64>) {
         // The producer asks main for each track after this one (see
         // decode::Lineup); a question or answer left by the last producer is
         // not this one's.
@@ -866,7 +939,7 @@ impl Player {
             // the next track (main's jump handler respawns the producer there).
             let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 decode_playlist(
-                    start, &mut decode::MainLineup,
+                    start, start_at, &mut decode::MainLineup,
                     &mut prod_for_thread, &state_clone, sr, hq,
                     &mut eq_chain, &eq_presets_clone,
                     &mut fx_chain, &fx_presets_clone,
@@ -1089,6 +1162,7 @@ impl Player {
         spawn_cover_worker(ui, new_path, cover::CoverSize::for_theme(state.theme_kind()));
 
         self.track_info = self.build_track_info();
+        self.format_for = Some(self.playlist[self.ui.current].clone());
         self.note_dsd_conversion();
         self.publish_now_playing(0.0);
         self.save();
@@ -1198,11 +1272,22 @@ impl Player {
         Flow::NextTrack
     }
 
+    /// Look for the missing exclusive-mode device again at `at`, saying so.
+    fn wait_for_home(&mut self, at: Instant) {
+        retry_at(&mut self.ui, &self.state, at);
+        self.ui.set_status(format!("waiting for {}", self.ui.device_name));
+    }
+
     /// Stream error recovery (device disconnected, AirPods removed, etc.). A
     /// failed attempt to open the output schedules the next one a second out
     /// (output_failed) rather than hammering the device.
     fn handle_recovery(&mut self) -> Flow {
         let state = Arc::clone(&self.state);
+        // A stream kept after an invalidation must still be calling back.
+        if self.liveness.stalled(state.callback_runs.load(Ordering::Relaxed), Instant::now()) {
+            crate::trace::trace!("recovery: the stream kept after an invalidation stopped");
+            state.lose_stream(state::StreamLoss::Stalled);
+        }
         let retry_due = self.ui.recovery_retry_at.is_none_or(|t| Instant::now() >= t);
         let just_opened = self.ui.output_opened_at.is_some_and(|t| t.elapsed() < OUTPUT_PROVEN_AFTER);
         if !(retry_due && state.stream_error.swap(false, Ordering::Relaxed)) {
@@ -1212,16 +1297,44 @@ impl Player {
             }
             return Flow::Continue;
         }
+        // Invalidated on Windows: the default output changed, or was said to
+        // (`on_invalidated`). Still the default, the stream plays on; else
+        // playback follows the default at once — not a failed open, so not
+        // "stopped right after opening" (seen 10 ms after Sonar opened).
+        let mut follow = false;
+        if cfg!(target_os = "windows")
+            && !state.exclusive.load(Ordering::Relaxed)
+            && state.stream_loss_is(state::StreamLoss::StreamInvalidated)
+        {
+            let default_now = self.host.default_output_device().and_then(|d| audio::device_key(&d));
+            match on_invalidated(self.stream_endpoint.as_deref(), default_now.as_deref()) {
+                Invalidated::PlayOn => {
+                    let _ = state.take_stream_loss();
+                    crate::trace::trace!("recovery: stream invalidated, its device is still the default: playing on");
+                    self.liveness.arm(state.callback_runs.load(Ordering::Relaxed), Instant::now());
+                    return Flow::Continue;
+                }
+                Invalidated::Follow => follow = true,
+            }
+        }
         // Died right after it opened: a failed attempt, retried after its
         // backoff — not on the next frame, over and over.
-        if just_opened && self.ui.recovery_retry_at.is_none() {
-            self.ui.output_opened_at = None;
+        if just_opened && !follow && self.ui.recovery_retry_at.is_none() {
+            let after = self.ui.output_opened_at.take().map_or(0, |t| t.elapsed().as_millis());
+            crate::trace::trace!("recovery: the output stopped {after} ms after opening ({})", state.take_stream_loss());
             let wait = schedule_retry(&mut self.ui, &state);
             self.ui.set_status_for(format!("the output stopped right after opening — retrying in {} s", wait.as_secs()), Duration::from_secs(3));
             return Flow::Continue;
         }
         self.ui.recovery_retry_at = None;
-        crate::trace::trace!("recovery: start (exclusive {}, returning {})", state.exclusive.load(Ordering::Relaxed), self.returning_home.is_some());
+        self.liveness = Liveness::default();
+        crate::trace::trace!(
+            "recovery: start ({}; exclusive {}, ASIO {}, returning {})",
+            state.take_stream_loss(),
+            state.exclusive.load(Ordering::Relaxed),
+            state.asio_device.load(Ordering::Relaxed),
+            self.returning_home.is_some()
+        );
         // Normal mode follows the current default output device. Exclusive
         // mode stays on ITS device while that device exists (chasing the
         // default is what split the stream from the hogged device); only if
@@ -1234,6 +1347,8 @@ impl Player {
         // returns to the device, exclusively, when it is back
         // (`watch_exclusive_home`).
         let mut left_home = None;
+        // Its ASIO driver was in use (reloaded below; see `driver_lost`).
+        let mut asio_was_in_use = false;
         let returned = self.returning_home.is_some();
         let replacement = if let Some(home) = self.returning_home.take() {
             state.exclusive.store(true, Ordering::Relaxed);
@@ -1241,34 +1356,60 @@ impl Player {
         } else if state.exclusive.load(Ordering::Relaxed) {
             // Still there? By its lasting key: by cpal's id, a card number the
             // device lost could already belong to another one.
-            let still = match &self.exclusive_id {
+            let found = match &self.exclusive_id {
                 Some(key) => audio::find_by_key(&self.host, key),
                 None => audio::pin_device(&self.host, &self.device),
             };
-            still.or_else(|| {
-                let name = self.ui.device_name.clone();
-                if let Some(id) = self.exclusive_id.clone() {
-                    self.exclusive_home = Some((id, name.clone()));
-                    self.last_home_poll = Instant::now();
+            // Playing through ASIO, the driver is the device: a Focusrite's
+            // driver re-creates the Windows device when its clock changes, so
+            // the device can be missing for a moment while the interface is
+            // there. The driver is reloaded below (once the old stream lets
+            // it go); one that will not load means the device is unplugged
+            // (`driver_lost`), and it is looked for like any other.
+            let asio = state.asio_device.load(Ordering::Relaxed);
+            // Not there: look again for a moment before leaving it (a device
+            // being re-created, or a USB hub re-enumerating).
+            match home_look(&mut self.home_missing_since, found.is_some(), asio, self.asio_lost, Instant::now()) {
+                Home::Open => {
+                    asio_was_in_use = asio || self.asio_lost;
+                    Some(found.unwrap_or_else(|| self.device.clone()))
                 }
-                left_home = Some(name);
-                state.exclusive.store(false, Ordering::Relaxed);
-                if let Ok(mut caps) = state.exclusive_caps.lock() {
-                    *caps = None;
+                Home::LookAt(at) => {
+                    crate::trace::trace!("recovery: exclusive device missing, looking again");
+                    self.wait_for_home(at);
+                    return Flow::Continue;
                 }
-                if let Ok(mut native) = state.native_dsd.lock() {
-                    native.clear();
+                Home::Leave => {
+                    self.home_missing_since = None;
+                    self.asio_lost = false;
+                    let name = self.ui.device_name.clone();
+                    if let Some(id) = self.exclusive_id.clone() {
+                        self.exclusive_home = Some((id, name.clone()));
+                        self.last_home_poll = Instant::now();
+                    }
+                    left_home = Some(name);
+                    state.exclusive.store(false, Ordering::Relaxed);
+                    if let Ok(mut caps) = state.exclusive_caps.lock() {
+                        *caps = None;
+                    }
+                    if let Ok(mut native) = state.native_dsd.lock() {
+                        native.clear();
+                    }
+                    // Its ASIO driver goes with it (the stream is dropped below,
+                    // the driver with its last stream).
+                    #[cfg(target_os = "windows")]
+                    crate::asio_out::release(&state);
+                    if let Some(old_id) = self.device_restore.hog.take() {
+                        audio::release_exclusive_mode(old_id);
+                    }
+                    // The card's reservation goes too: the sound server may take
+                    // it back (shared mode can play on it once it is replugged).
+                    #[cfg(target_os = "linux")]
+                    crate::reserve::release();
+                    crate::trace::trace!("recovery: asking for the default device");
+                    self.host.default_output_device()
                 }
-                if let Some(old_id) = self.device_restore.hog.take() {
-                    audio::release_exclusive_mode(old_id);
-                }
-                // The card's reservation goes too: the sound server may take
-                // it back (shared mode can play on it once it is replugged).
-                #[cfg(target_os = "linux")]
-                crate::reserve::release();
-                crate::trace::trace!("recovery: asking for the default device");
-                self.host.default_output_device()
-            })
+            }
         } else {
             self.host.default_output_device()
         };
@@ -1308,7 +1449,10 @@ impl Player {
         self.stream = None;
         crate::trace::trace!("recovery: old stream dropped");
 
-        let moved = self.device.id().ok() != new_device.id().ok();
+        // By the endpoint the last stream opened on: a default-device handle
+        // names the default as it is now, so the old one compared equal to
+        // the new one and "output moved to …" was never said on Windows.
+        let moved = self.stream_endpoint != audio::device_key(&new_device);
         self.device = new_device;
         // DoP is the user's statement about a device: asked again for this one.
         let name = self.device.description().map(|d| d.name().to_string()).unwrap_or_default();
@@ -1324,11 +1468,13 @@ impl Player {
         // endpoint, and it still names the one that was unplugged.
         if let Ok(desc) = self.device.description() {
             let new_name = desc.name().to_string();
-            self.ui.device_name = crate::ansi::sanitize_display(&new_name);
+            let shown = crate::ansi::sanitize_display(&new_name);
+            let say_moved = says_output_moved(moved, returned, &self.ui.device_name, &shown);
+            self.ui.device_name = shown;
             if let Some(gone) = &left_home {
                 let back = if self.exclusive_home.is_some() { "; exclusive again when it is back" } else { "" };
                 self.ui.set_status_for(format!("{gone} is gone: shared mode on {new_name}{back}"), Duration::from_secs(8));
-            } else if moved && !returned {
+            } else if say_moved {
                 self.ui.set_status(format!("output moved to {new_name}"));
             }
         }
@@ -1361,13 +1507,30 @@ impl Player {
             }
             // A new device means new reachable rates. The same device (a retry
             // after a failed open) keeps the ones already probed: probing is
-            // slow, on this thread, and ran again on every retry.
-            if let Ok(mut caps) = state.exclusive_caps.lock() {
-                if moved || caps.is_none() {
-                    *caps = audio::probe_rate_caps(&self.device);
-                    if let Ok(mut native) = state.native_dsd.lock() {
-                        *native = audio::probe_native_dsd(&self.device);
-                    }
+            // slow, on this thread, and ran again on every retry. An ASIO
+            // driver is loaded afresh each time: a reset request or a silent
+            // driver is what brought recovery here, and the SDK's answer to a
+            // reset is a new driver (exit, then init).
+            let unprobed = state.exclusive_caps.lock().map_or(true, |c| c.is_none());
+            if moved || unprobed || asio_was_in_use || state.asio_device.load(Ordering::Relaxed) {
+                let note = audio::probe_exclusive(&self.device, &state);
+                // Its ASIO driver was in use and will not load again: the
+                // device is unplugged, not being re-created — even while its
+                // endpoint is still listed. WASAPI exclusive on it can only
+                // fail (0x88890004, on screen): look for it again.
+                if driver_lost(asio_was_in_use, state.asio_device.load(Ordering::Relaxed)) {
+                    crate::trace::trace!("recovery: the ASIO driver did not load: looking for the device again");
+                    self.asio_lost = true;
+                    let at = match home_check(&mut self.home_missing_since, false, false, Instant::now()) {
+                        Home::LookAt(at) => at,
+                        _ => Instant::now(), // the next pass leaves it
+                    };
+                    self.wait_for_home(at);
+                    self.resume_position = resume_at;
+                    return Flow::NextTrack;
+                }
+                if let Some(note) = note {
+                    self.ui.set_status_for(note, Duration::from_secs(8));
                 }
             }
             if let Some(note) = locked_rate_note(&state, &self.device) {
@@ -1398,6 +1561,12 @@ impl Player {
         crate::trace::trace!("recovery: opening {} Hz (device {} Hz)", target_rate, device_rate);
         self.reopen_output(device_rate, target_rate, true);
         crate::trace::trace!("recovery: open done (stream: {})", self.stream.is_some());
+        if self.stream.is_some() {
+            // Whatever was missing is found (an ASIO driver opened while its
+            // endpoint was being re-created): the next loss has its own grace.
+            self.home_missing_since = None;
+            self.asio_lost = false;
+        }
         // Resume the current track where it left off. After a failed attempt
         // nothing plays, so the clock stays here and the next attempt resumes
         // at the same point.
@@ -1429,6 +1598,7 @@ impl Player {
     /// frame.
     fn collect_background(&mut self) {
         self.watch_exclusive_home();
+        self.follow_recreated_device();
         self.follow_default_device();
 
         // A damaged stretch the producer skipped, or a device note.
@@ -1593,7 +1763,32 @@ impl Player {
         self.ui.recovery_failures = 0;
         self.ui.output_opened_at = None;
         self.ui.set_status_for(format!("{name} is back: exclusive mode"), Duration::from_secs(4));
-        self.state.stream_error.store(true, Ordering::Relaxed);
+        self.state.lose_stream(crate::state::StreamLoss::HomeBack);
+    }
+
+    /// Focusrite's driver re-creates the device's Windows endpoint under
+    /// another id when ASIO changes its clock. A moment after such an open,
+    /// the device handle and the id the session saves follow it: a WASAPI
+    /// fallback then opens the live endpoint, and the next launch finds the
+    /// device by its own id instead of by `wasapi_logic::successor`.
+    fn follow_recreated_device(&mut self) {
+        let Some(at) = self.device_check_at else { return };
+        if Instant::now() < at {
+            return;
+        }
+        self.device_check_at = None;
+        if !self.state.exclusive.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some(key) = self.exclusive_id.clone() else { return };
+        let Some(found) = audio::find_by_key(&self.host, &key) else { return };
+        if found.id().ok() != self.device.id().ok() {
+            self.exclusive_id = audio::device_key(&found);
+            crate::trace::trace!("device: {key} is now {:?}", self.exclusive_id);
+            // The same hardware, playing on: its new endpoint is the stream's.
+            self.stream_endpoint = self.exclusive_id.clone();
+            self.device = found;
+        }
     }
 
     fn follow_default_device(&mut self) {
@@ -1607,6 +1802,8 @@ impl Player {
         let rerouted = self.state.device_rerouted.swap(false, Ordering::Relaxed);
         if rerouted {
             if let Some(d) = self.host.default_output_device() {
+                // The stream moved with the default (CoreAudio reroutes it).
+                self.stream_endpoint = audio::device_key(&d);
                 self.device = d;
             }
         }
@@ -1623,8 +1820,7 @@ impl Player {
                 .default_output_device()
                 .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
             if let Some(name) = current {
-                if name != self.shown_device_name {
-                    self.shown_device_name = name.clone();
+                if default_renamed(&self.ui.device_name, &name) {
                     self.ui.device_name = crate::ansi::sanitize_display(&name);
                     self.ui.set_status(format!("output now on {name}"));
                 }
@@ -1633,8 +1829,220 @@ impl Player {
     }
 }
 
+/// The output as the screen described it before `announce_open`: a failed
+/// open puts it back, since the player keeps the old stream's rate and the
+/// next producer runs at it (left at the target, the clock and the resume
+/// position read through the wrong rate, further off with every retry).
+#[derive(Clone, Copy)]
+struct Shown {
+    rate: u32,
+    bits: u32,
+}
+
+impl Shown {
+    fn of(state: &PlayerState) -> Self {
+        Shown {
+            rate: state.output_rate.load(Ordering::Relaxed) as u32,
+            bits: state.output_bits.load(Ordering::Relaxed),
+        }
+    }
+
+    fn restore(self, state: &PlayerState) {
+        if self.rate > 0 {
+            describe_reopen(state, self.rate);
+        }
+        state.output_bits.store(self.bits, Ordering::Relaxed);
+    }
+}
+
+/// Before an open: whether a frame is painted first (true), and what it says
+/// of the output it is about to open. `switching`: an ASIO clock change,
+/// whose note says why the screen stands still.
+///
+/// A recovery's open always paints one, at the rate it opens: the Scarlett
+/// coming back at the clock it kept has no note, and the gone shared stream's
+/// header ("Sonar · shared", "resampled") stayed up through its 0.35 s open.
+/// A switch for a track not open yet (a jump, the repeat-all wrap: the header
+/// shows that track) paints at the rate it opens; a switch at a natural track
+/// change keeps the stream the last track played through, which the header
+/// still shows. A quick open paints nothing: the frame after shows it.
+fn announce_open(state: &PlayerState, target: u32, by_recovery: bool, switching: bool) -> bool {
+    if by_recovery || (switching && !state.track_format_known()) {
+        describe_reopen(state, target);
+    }
+    by_recovery || switching
+}
+
+/// Before recovery's open, the header describes the stream being opened:
+/// the stream it replaces is gone (a device's return: the shared one at
+/// 96 kHz), and the frame painted while an ASIO driver changes its clock
+/// showed "ASIO · 96 kHz" and "resampled 192k→96k" for a second. Recovery
+/// keeps the track, so `target` is its rate; the open stores what it got.
+/// For a track not open yet too (see `announce_open`), not for a switch
+/// at a natural track change: the header still shows the track that ended.
+///
+/// The clock is samples over the output rate (`PlayerState::time_secs`), so
+/// the count and its preroll are rescaled to the new rate with it: left as
+/// the shared stream's, the same frame read 00:13 for 00:26. Nothing else
+/// writes them now — recovery has joined the producer and dropped the old
+/// stream — and the new producer starts its own count.
+fn describe_reopen(state: &PlayerState, target: u32) {
+    let new = u64::from(target);
+    let old = state.output_rate.swap(new, Ordering::Relaxed);
+    if old > 0 && old != new {
+        let rescale = |n: u64| (u128::from(n) * u128::from(new) / u128::from(old)) as u64;
+        for count in [&state.samples_played, &state.clock_preroll] {
+            count.store(rescale(count.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+    }
+    state.output_bits.store(0, Ordering::Relaxed);
+}
+
+/// Whether recovery says "output moved to …": the stream is on another
+/// endpoint, not exclusive mode's device coming back (said on its own), and
+/// the user can see the difference.
+fn says_output_moved(moved: bool, returned: bool, shown_before: &str, shown_now: &str) -> bool {
+    // A re-created endpoint (the same device under a new id: Focusrite's
+    // driver on every clock change) keeps its name: nothing moved.
+    moved && !returned && shown_before != shown_now
+}
+
+/// Whether the default output (`default_now`, as the OS names it) is another
+/// device than the header names (`shown`, cleaned for display): a shared
+/// stream on the default plays there now ("output now on …"). Compared with
+/// what the header shows, which recovery relabels as it moves: a copy of the
+/// name that recovery never updated said every move a second time.
+fn default_renamed(shown: &str, default_now: &str) -> bool {
+    crate::ansi::sanitize_display(default_now) != shown
+}
+
+/// How long after an ASIO open its device's endpoint is looked for again:
+/// a re-created one is in place well within it (seen: about 1 s).
+const DEVICE_SETTLE: Duration = Duration::from_secs(3);
+
 /// How often an unplugged exclusive-mode device is looked for.
 const HOME_POLL: Duration = Duration::from_secs(2);
+/// What recovery does about its exclusive-mode device (`home_check`).
+#[derive(Debug, PartialEq, Eq)]
+enum Home {
+    /// Open it: its endpoint is there, or its ASIO driver is in use — the
+    /// driver is the device (a Focusrite re-creates its endpoint on every
+    /// clock change), and one that will not load sends recovery back here.
+    Open,
+    /// Not there: look again then ("waiting for …").
+    LookAt(Instant),
+    /// Gone for `HOME_GRACE`: play on in shared mode on the default (the
+    /// caller clears `missing_since` as it leaves).
+    Leave,
+}
+
+/// Whether recovery opens its exclusive-mode device, looks for it again or
+/// leaves it. `missing_since` is when its endpoint was first missed: set by
+/// that miss even while the ASIO driver keeps the device, so a driver that
+/// will not load (the device really is unplugged) has spent that time from
+/// the grace; cleared when the endpoint is found (and by the caller once a
+/// stream opens, or as it leaves).
+fn home_check(missing_since: &mut Option<Instant>, endpoint: bool, driver: bool, now: Instant) -> Home {
+    if endpoint {
+        *missing_since = None;
+        return Home::Open;
+    }
+    let since = *missing_since.get_or_insert(now);
+    if driver {
+        return Home::Open;
+    }
+    let deadline = since + HOME_GRACE;
+    if now < deadline {
+        Home::LookAt((now + HOME_LOOK).min(deadline))
+    } else {
+        Home::Leave
+    }
+}
+
+/// `home_check` for recovery: `found`, whether Windows lists the device's
+/// endpoint; `asio_lost`, whether its driver would not reload last time.
+/// Then a listed endpoint is no proof the device is there (the Scarlett's
+/// stays listed up to 0.9 s after its driver goes): the driver is tried
+/// again while the grace lasts, which the listing does not restart.
+fn home_look(missing_since: &mut Option<Instant>, found: bool, asio_in_use: bool, asio_lost: bool, now: Instant) -> Home {
+    if !asio_lost {
+        return home_check(missing_since, found, asio_in_use, now);
+    }
+    match home_check(missing_since, false, false, now) {
+        Home::LookAt(_) if found => Home::Open,
+        h => h,
+    }
+}
+
+/// Whether recovery's reload of an ASIO driver that was in use failed: the
+/// device is gone even while Windows still lists its endpoint (the
+/// Scarlett's driver asked for a reset 0.3–0.9 s before its endpoint went),
+/// and WASAPI exclusive on it can only fail.
+fn driver_lost(was_in_use: bool, loaded: bool) -> bool {
+    was_in_use && !loaded
+}
+
+/// What a shared-mode stream does when cpal says it was invalidated.
+#[derive(Debug, PartialEq, Eq)]
+enum Invalidated {
+    /// Its device is still the default: play on (`Liveness` watches it).
+    PlayOn,
+    /// The default is another device now, or nobody knows: rebuild on it.
+    Follow,
+}
+
+/// On Windows cpal tells a default-device stream of every change of the
+/// default output as StreamInvalidated — also of one that changes nothing
+/// (SteelSeries GG setting its own default again after an unplug) — and the
+/// stream plays on its own device: WASAPI never rebinds it. `stream_device`
+/// is the endpoint the stream opened on, `default_now` the default's.
+fn on_invalidated(stream_device: Option<&str>, default_now: Option<&str>) -> Invalidated {
+    match (stream_device, default_now) {
+        (Some(ours), Some(now)) if ours == now => Invalidated::PlayOn,
+        _ => Invalidated::Follow,
+    }
+}
+
+/// A stream kept after an invalidation must still be calling back: armed
+/// with the callback count, it is alive once the count moves and stalled
+/// after `STALL_AFTER` without a move (said once; a stalled stream is
+/// rebuilt). A paused stream calls back too (it plays silence).
+#[derive(Default)]
+struct Liveness {
+    armed: Option<(u64, Instant)>,
+}
+
+impl Liveness {
+    fn arm(&mut self, runs: u64, now: Instant) {
+        self.armed = Some((runs, now));
+    }
+
+    fn stalled(&mut self, runs: u64, now: Instant) -> bool {
+        let Some((at, since)) = self.armed else { return false };
+        if runs != at {
+            self.armed = None;
+            return false;
+        }
+        if now.saturating_duration_since(since) < STALL_AFTER {
+            return false;
+        }
+        self.armed = None;
+        true
+    }
+}
+
+/// How long a kept stream may go without a callback (WASAPI's shared-mode
+/// period is 10 ms).
+const STALL_AFTER: Duration = Duration::from_millis(500);
+
+/// How often recovery looks for a missing exclusive-mode device during the
+/// grace: its own pace, not the retry backoff's, which doubles (1, 2, 4 s)
+/// and made the first look past the grace come 6.1 s after an unplug.
+const HOME_LOOK: Duration = Duration::from_millis(500);
+
+/// How long recovery keeps looking for a missing exclusive-mode device
+/// before playing on in shared mode.
+const HOME_GRACE: Duration = Duration::from_millis(2_500);
 
 /// The loop's longest wait: the producer's questions, track changes and
 /// media keys are answered at least this often.
@@ -1766,6 +2174,137 @@ fn take_jump_and_drain(state: &PlayerState, current: usize, ring_used: bool) -> 
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_default_the_header_already_names_is_not_announced_again() {
+        // Recovery followed the new default and relabelled the header
+        // ("output moved to …"); the once-a-second look at the default said
+        // it again ("output now on …"), comparing with a copy of the name
+        // recovery never updated.
+        let scarlett = "Speakers (2- Focusrite USB Audio)";
+        assert!(!super::default_renamed(scarlett, scarlett));
+        assert!(super::default_renamed(scarlett, "Headphones (2- Arctis Nova 7)"));
+        // The header holds the name cleaned for display.
+        let raw = "Odd\u{1b}Name";
+        assert!(!super::default_renamed(&crate::ansi::sanitize_display(raw), raw));
+    }
+
+    #[test]
+    fn a_recreated_endpoint_is_not_announced_as_a_move() {
+        // Focusrite's driver re-creates the endpoint on every clock change: same name, new id.
+        let scarlett = "Speakers (2- Focusrite USB Audio)";
+        assert!(!super::says_output_moved(true, false, scarlett, scarlett));
+        assert!(super::says_output_moved(true, false, scarlett, "SteelSeries Sonar - Media"));
+        assert!(!super::says_output_moved(true, true, scarlett, "SteelSeries Sonar - Media"), "coming back is said on its own");
+        assert!(!super::says_output_moved(false, false, scarlett, "SteelSeries Sonar - Media"));
+    }
+
+    #[test]
+    fn the_frame_painted_during_a_recovery_open_describes_the_stream_being_opened() {
+        use crate::signal::{verdict, PathInputs, Verdict};
+        // Back on the Scarlett: exclusive again, a 192 kHz track, the shared
+        // stream it played through meanwhile at 96 kHz.
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.sample_rate.store(192_000, Ordering::Relaxed);
+        st.bits_per_sample.store(24, Ordering::Relaxed);
+        st.channels.store(2, Ordering::Relaxed);
+        st.output_rate.store(96_000, Ordering::Relaxed);
+        st.output_bits.store(16, Ordering::Relaxed);
+        describe_reopen(&st, 192_000);
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 192_000);
+        assert_eq!(st.output_bits.load(Ordering::Relaxed), 0, "not known until it opens");
+        assert_eq!(verdict(&PathInputs::from_state(&st, "None", "Off")), Verdict::BitPerfect);
+    }
+
+    #[test]
+    fn a_recovery_open_is_shown_at_the_rate_it_opens_before_it_opens() {
+        // The Scarlett coming back at the clock it kept (192 kHz): no switch
+        // note, and the shared stream's header ("Sonar · shared · 96 kHz",
+        // "resampled") stayed up through its 0.35 s open.
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.sample_rate.store(192_000, Ordering::Relaxed);
+        st.output_rate.store(96_000, Ordering::Relaxed);
+        st.output_bits.store(16, Ordering::Relaxed);
+        assert!(announce_open(&st, 192_000, true, false), "a frame before the open");
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 192_000);
+        assert_eq!(st.output_bits.load(Ordering::Relaxed), 0, "not known until it opens");
+    }
+
+    #[test]
+    fn a_new_track_waiting_for_its_output_is_shown_at_the_rate_it_opens() {
+        // The repeat-all wrap: track 01 (44.1 kHz) after 06 (88.2 kHz), the
+        // ASIO clock changing. The header shows 01, so the stream it waits for.
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.output_rate.store(88_200, Ordering::Relaxed);
+        st.output_bits.store(32, Ordering::Relaxed);
+        st.forget_track_format();
+        assert!(announce_open(&st, 44_100, false, true));
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 44_100);
+    }
+
+    #[test]
+    fn a_natural_rate_change_shows_the_track_that_played_until_it_opens() {
+        // The ring has played out and the header still shows that track: the
+        // stream it played through stays with it while the switch note shows.
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.sample_rate.store(88_200, Ordering::Relaxed);
+        st.output_rate.store(88_200, Ordering::Relaxed);
+        st.output_bits.store(32, Ordering::Relaxed);
+        assert!(announce_open(&st, 44_100, false, true), "the switch note is painted");
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200);
+        assert_eq!(st.output_bits.load(Ordering::Relaxed), 32);
+        // A quick open (no clock change) paints nothing: the next frame shows it.
+        assert!(!announce_open(&st, 44_100, false, false));
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200);
+    }
+
+    #[test]
+    fn the_clock_keeps_its_time_through_a_recovery_open() {
+        // 26 s into the track on the shared stream at 96 kHz, 0.5 s of it
+        // still preroll; back on the DAC, recovery opens 192 kHz. The clock
+        // is samples over the output rate: the count must follow the rate,
+        // or the switching frame read 00:13.
+        let st = PlayerState::new();
+        st.output_rate.store(96_000, Ordering::Relaxed);
+        st.samples_played.store(26_500 * 96, Ordering::Relaxed);
+        st.clock_preroll.store(500 * 96, Ordering::Relaxed);
+        let before = st.time_secs();
+        describe_reopen(&st, 192_000);
+        assert!((st.time_secs() - before).abs() < 1e-3, "{} s, was {before} s", st.time_secs());
+        assert_eq!(st.clock_preroll.load(Ordering::Relaxed), 500 * 192, "the preroll is samples too");
+        // The same rate changes nothing, and no known rate is no ratio.
+        describe_reopen(&st, 192_000);
+        assert!((st.time_secs() - before).abs() < 1e-3);
+        let unknown = PlayerState::new();
+        unknown.output_rate.store(0, Ordering::Relaxed);
+        unknown.samples_played.store(1_000, Ordering::Relaxed);
+        describe_reopen(&unknown, 48_000);
+        assert_eq!(unknown.samples_played.load(Ordering::Relaxed), 1_000);
+        assert_eq!(unknown.output_rate.load(Ordering::Relaxed), 48_000);
+    }
+
+    #[test]
+    fn a_failed_recovery_open_leaves_the_clock_at_the_rate_still_in_use() {
+        // A shared stream at 48k is lost; recovery shows the new default's
+        // 44.1k before opening it, and the open fails. The next producer runs
+        // at 48k (the rate the player still holds) and resumes from the clock:
+        // read at 44.1k it said 28.3 s for 26 s, and every failed retry moved
+        // the track further on.
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.output_bits.store(24, Ordering::Relaxed);
+        st.samples_played.store(26 * 48_000, Ordering::Relaxed);
+        let shown = Shown::of(&st);
+        assert!(announce_open(&st, 44_100, true, false));
+        shown.restore(&st);
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 48_000);
+        assert_eq!(st.output_bits.load(Ordering::Relaxed), 24);
+        assert!((st.time_secs() - 26.0).abs() < 1e-3, "{} s", st.time_secs());
+    }
+
+    #[test]
     fn a_jump_waits_for_the_drain() {
         let state = Arc::new(PlayerState::new());
         state.skip_prev.store(true, Ordering::Relaxed);
@@ -1791,6 +2330,99 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_missing_exclusive_device_is_looked_for_on_a_steady_pace() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut since = None;
+        assert_eq!(home_check(&mut since, false, false, t0), Home::LookAt(t0 + HOME_LOOK), "first miss: look again soon");
+        // The same pace each time: the retry backoff (1, 2, 4 s) made the
+        // first look past the grace come 6.1 s after the device went.
+        assert_eq!(home_check(&mut since, false, false, t0 + ms(500)), Home::LookAt(t0 + ms(1000)));
+        assert_eq!(
+            home_check(&mut since, false, false, t0 + ms(2200)),
+            Home::LookAt(t0 + HOME_GRACE),
+            "the last look is when the grace ends"
+        );
+        assert_eq!(home_check(&mut since, false, false, t0 + HOME_GRACE), Home::Leave, "still gone: leave it");
+        assert_eq!(home_check(&mut since, false, false, t0 + HOME_GRACE + ms(100)), Home::Leave, "until it is left");
+    }
+
+    #[test]
+    fn a_device_kept_for_its_asio_driver_is_on_the_grace_clock() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut since = None;
+        // Its endpoint is missing but its ASIO driver is in use: the driver
+        // is tried (a Focusrite re-creates its endpoint on a clock change)…
+        assert_eq!(home_check(&mut since, false, true, t0), Home::Open);
+        // …and when it will not load (the device is unplugged), the time
+        // that took counts against the grace.
+        assert_eq!(home_check(&mut since, false, false, t0 + ms(1200)), Home::LookAt(t0 + ms(1700)));
+        assert_eq!(home_check(&mut since, false, false, t0 + HOME_GRACE), Home::Leave);
+    }
+
+    #[test]
+    fn a_device_found_again_starts_the_next_loss_afresh() {
+        let t0 = Instant::now();
+        let mut since = None;
+        assert_eq!(home_check(&mut since, false, false, t0), Home::LookAt(t0 + HOME_LOOK));
+        assert_eq!(home_check(&mut since, true, false, t0 + Duration::from_secs(1)), Home::Open, "back: open it");
+        let t1 = t0 + Duration::from_secs(10);
+        assert_eq!(home_check(&mut since, false, false, t1), Home::LookAt(t1 + HOME_LOOK), "a new loss, a new grace");
+    }
+
+    #[test]
+    fn a_lost_driver_is_tried_again_only_within_the_grace_whatever_windows_lists() {
+        // The Scarlett unplugged: its driver would not reload at t0 while its
+        // endpoint stayed listed for up to 0.9 s more. Seen as "device here",
+        // the next look restarted the grace and tried WASAPI exclusive on it
+        // (a raw 0x88890004 on screen).
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut since = Some(t0);
+        assert_eq!(home_look(&mut since, true, false, true, t0 + ms(500)), Home::Open, "listed: try the driver again");
+        assert_eq!(since, Some(t0), "the grace is not restarted");
+        assert_eq!(home_look(&mut since, false, false, true, t0 + ms(1000)), Home::LookAt(t0 + ms(1500)), "gone from the list too");
+        assert_eq!(home_look(&mut since, true, false, true, t0 + HOME_GRACE), Home::Leave, "still listed after the grace: leave it");
+        // Without a lost driver, a listed endpoint is the device, found.
+        let mut since = Some(t0);
+        assert_eq!(home_look(&mut since, true, false, false, t0 + ms(500)), Home::Open);
+        assert_eq!(since, None);
+    }
+
+    #[test]
+    fn a_driver_that_will_not_load_again_has_lost_its_device() {
+        // The Scarlett's driver asked for a reset 0.3–0.9 s before Windows
+        // removed its endpoint: still listed, the device was already gone.
+        assert!(driver_lost(true, false));
+        assert!(!driver_lost(true, true), "reloaded: the device is there");
+        assert!(!driver_lost(false, false), "no ASIO: nothing to lose");
+    }
+
+    #[test]
+    fn an_invalidated_stream_plays_on_while_its_device_is_the_default() {
+        let sonar = Some("wasapi:{sonar}");
+        assert_eq!(on_invalidated(sonar, sonar), Invalidated::PlayOn);
+        assert_eq!(on_invalidated(sonar, Some("wasapi:{arctis}")), Invalidated::Follow, "the default moved: follow it");
+        assert_eq!(on_invalidated(sonar, None), Invalidated::Follow, "no default: recovery waits for one");
+        assert_eq!(on_invalidated(None, sonar), Invalidated::Follow, "unknown: rebuild, as before");
+    }
+
+    #[test]
+    fn a_stream_kept_after_an_invalidation_is_rebuilt_only_if_it_stops() {
+        let t0 = Instant::now();
+        let mut watch = Liveness::default();
+        assert!(!watch.stalled(5, t0 + STALL_AFTER * 2), "not armed: says nothing");
+        watch.arm(5, t0);
+        assert!(!watch.stalled(5, t0 + STALL_AFTER / 2), "too soon to tell");
+        assert!(!watch.stalled(6, t0 + STALL_AFTER), "the callback ran: alive");
+        assert!(!watch.stalled(6, t0 + STALL_AFTER * 3), "and no longer watched");
+        watch.arm(6, t0);
+        assert!(watch.stalled(6, t0 + STALL_AFTER), "no callback for STALL_AFTER: stopped");
+        assert!(!watch.stalled(6, t0 + STALL_AFTER * 2), "said once");
+    }
 
     #[test]
     fn the_kitty_spectrogram_goes_in_the_frame_that_stops_drawing_it() {
@@ -1841,6 +2473,7 @@ mod tests {
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
         ui.docked = vec![ViewMode::Lyrics, ViewMode::Playlist, ViewMode::Tab];
         let values = default_values(&st, &ui, None, "Medium");
+        assert!(!values.iter().any(|(k, _)| k.contains("asio") || k.contains("dop")), "device lists are never saved");
         let text = serde_json::Value::Object(values.into_iter().map(|(k, v)| (k.to_string(), v)).collect());
         let c = crate::config::parse_for_tests(&text.to_string());
         assert!(c.problems.is_empty(), "{:?}", c.problems);

@@ -78,6 +78,45 @@ pub const DEFAULT_VIZ_FPS: u32 = 30;
 pub const VIZ_FPS_RANGE: (u32, u32) = (10, 60);
 
 
+/// Why a stream was lost: recovery's trace says which.
+#[derive(Clone, Copy)]
+// The render threads and ASIO raising most of them are Windows (and Linux) code.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub enum StreamLoss {
+    /// cpal's error callback (a device unplugged, invalidated…).
+    Device = 1,
+    /// A render thread (WASAPI exclusive, ALSA DSD) failed or panicked.
+    RenderThread,
+    /// The ASIO driver asked for a reset (or a new buffer size).
+    AsioReset,
+    /// The ASIO driver's rate was changed under the stream.
+    AsioRateChanged,
+    /// The ASIO driver stopped calling.
+    AsioSilent,
+    /// A failed open or a missing device, retried.
+    Retry,
+    /// The exclusive-mode device is back.
+    HomeBack,
+    /// cpal: the device is not available (unplugged, or no default left).
+    DeviceGone,
+    /// cpal: the stream was invalidated — on Windows also every change of
+    /// the default output under a default-device stream, which plays on.
+    StreamInvalidated,
+    /// A stream kept after an invalidation stopped calling back.
+    Stalled,
+}
+
+impl StreamLoss {
+    fn name(v: u8) -> &'static str {
+        const NAMES: [&str; 11] = [
+            "unknown", "device error", "render thread failed", "ASIO reset request",
+            "ASIO rate changed", "ASIO driver silent", "retry", "exclusive device back",
+            "device not available", "stream invalidated", "stream stalled",
+        ];
+        NAMES.get(usize::from(v)).copied().unwrap_or("unknown")
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum RepeatMode {
@@ -607,6 +646,9 @@ pub struct PlayerState {
     /// The device in use takes DSD over DoP (`--dop`, or `dop_devices`
     /// names it): set by main for every device it opens.
     pub dop_device: AtomicBool,
+    /// Exclusive mode plays through the device's ASIO driver (Windows:
+    /// `asio_out`), whose probe set the exclusive caps and native DSD.
+    pub asio_device: AtomicBool,
     /// The playing track's DSD rate (0 = a PCM track), set by the producer
     /// with the rest of the track info.
     pub dsd_rate: AtomicU32,
@@ -651,6 +693,11 @@ pub struct PlayerState {
 
     // Stream error (device disconnected etc.)
     pub(crate) stream_error: AtomicBool,
+    /// Why `stream_error` was last raised (`StreamLoss`), for the trace.
+    stream_error_why: AtomicU8,
+    /// Render passes so far (`OutputRenderer::render_f32`, one or more per
+    /// callback): whether a stream still runs (`player::Liveness`).
+    pub callback_runs: AtomicU64,
 
     // Repeat mode (Off/All/One) — readable by producer for repeat-one
     pub(crate) repeat_mode: AtomicU8,
@@ -735,6 +782,7 @@ impl PlayerState {
             exclusive: AtomicBool::new(false),
             exclusive_caps: Mutex::new(None),
             dop_device: AtomicBool::new(false),
+            asio_device: AtomicBool::new(false),
             dsd_rate: AtomicU32::new(0),
             ring_channels: AtomicUsize::new(2),
             ring_layout: Mutex::new(crate::channels::STEREO.to_vec()),
@@ -752,6 +800,8 @@ impl PlayerState {
             rate_change_needed: AtomicBool::new(false),
             next_track_rate: AtomicU32::new(0),
             stream_error: AtomicBool::new(false),
+            stream_error_why: AtomicU8::new(0),
+            callback_runs: AtomicU64::new(0),
             repeat_mode: AtomicU8::new(RepeatMode::Off as u8),
             theme: AtomicU8::new(crate::theme::ThemeKind::Classic as u8),
         }
@@ -803,6 +853,23 @@ impl PlayerState {
         let val = self.jump_to_track.swap(-1, Ordering::Relaxed);
         if val >= 0 { Some(val as usize) } else { None }
     }
+    /// Raise `stream_error`, saying why (lock- and allocation-free: audio
+    /// threads and callbacks call it).
+    pub fn lose_stream(&self, why: StreamLoss) {
+        self.stream_error_why.store(why as u8, Ordering::Relaxed);
+        self.stream_error.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the stream was last lost for `why` (not taken).
+    pub fn stream_loss_is(&self, why: StreamLoss) -> bool {
+        self.stream_error_why.load(Ordering::Relaxed) == why as u8
+    }
+
+    /// Why the stream was last lost, once (recovery traces it).
+    pub fn take_stream_loss(&self) -> &'static str {
+        StreamLoss::name(self.stream_error_why.swap(0, Ordering::Relaxed))
+    }
+
     pub fn take_skip_next(&self) -> bool { self.skip_next.swap(false, Ordering::Relaxed) }
     pub fn take_skip_prev(&self) -> bool { self.skip_prev.swap(false, Ordering::Relaxed) }
     // fetch_add, not store: rapid presses inside one producer-loop iteration
@@ -864,6 +931,27 @@ impl PlayerState {
         if matches!(mode, crate::dsd::PlayMode::NativeDsd(_)) { desired } else { self.exclusive_target_rate(desired, current) }
     }
 
+    /// A stream opened at `got` when `asked` was asked for (an ASIO driver
+    /// keeping the clock another program set). Everything goes by the real
+    /// rate: the clock, the verdict, and the exclusive caps, narrowed to it
+    /// so the next tracks predict no switch (each predicted one drained and
+    /// rebuilt the stream at the same rate, gaplessness lost). The notice
+    /// to show, the first time only. Lasts until the driver is probed again
+    /// (recovery, the next launch).
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn driver_kept_rate(&self, asked: u32, got: u32) -> Option<String> {
+        if asked == got {
+            return None;
+        }
+        self.output_rate.store(u64::from(got), Ordering::Relaxed);
+        let mut caps = self.exclusive_caps.lock().ok()?;
+        if caps.as_ref().and_then(RateCaps::locked_rate) == Some(got) {
+            return None;
+        }
+        *caps = Some(RateCaps { ranges: vec![(got, got)], max: got, ..Default::default() });
+        Some(format!("the ASIO driver kept {got} Hz (another program may be playing through it): resampling"))
+    }
+
     pub fn exclusive_target_rate(&self, desired: u32, current: u32) -> u32 {
         self.exclusive_caps
             .lock()
@@ -885,6 +973,27 @@ impl PlayerState {
         let s = self.total_samples.load(Ordering::Relaxed) as f64;
         let r = self.sample_rate.load(Ordering::Relaxed) as f64;
         if r > 0.0 { s / r } else { 0.0 }
+    }
+
+    /// Whether the track on screen has been opened: its format (rate,
+    /// depth, length) is the producer's, published at the open. A file
+    /// never has rate 0, so 0 means none yet (`forget_track_format`).
+    pub fn track_format_known(&self) -> bool {
+        self.sample_rate.load(Ordering::Relaxed) > 0
+    }
+
+    /// A track other than the one on screen is about to open (a jump, the
+    /// repeat-all wrap): what the screen shows of the last one goes now —
+    /// its format, length and clock. The output may change first (an ASIO
+    /// clock change: seconds on a Scarlett), and the frame painted then
+    /// showed the new title over the last track's format, verdict and time.
+    /// Only with no producer running: the producer writes these.
+    pub fn forget_track_format(&self) {
+        self.sample_rate.store(0, Ordering::Relaxed);
+        self.dsd_rate.store(0, Ordering::Relaxed);
+        self.total_samples.store(0, Ordering::Relaxed);
+        self.samples_played.store(0, Ordering::Relaxed);
+        self.clock_preroll.store(0, Ordering::Relaxed);
     }
 
     pub fn viz_mode(&self) -> VizMode {
@@ -1750,6 +1859,22 @@ impl UiState {
         self.reset_lyrics_view();
     }
 
+    /// A track other than the one on screen is about to open (see
+    /// `PlayerState::forget_track_format`); its lyrics are looked for once
+    /// it is open, since the lookup needs its length. The last track's go now
+    /// — during an ASIO clock change they stayed up under the new title — and
+    /// the panel says the new ones are being looked for. A lookup still
+    /// answering for the last track is out of date (the generation) and no
+    /// longer heard (its receiver is dropped).
+    pub fn await_lyrics(&mut self) {
+        self.lyrics_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.set_lyrics(None);
+        self.lyrics_source = None;
+        // Nobody sends on it: "looking for lyrics…" until the lookup's own
+        // receiver replaces it (`spawn_lyrics_worker`).
+        self.lyrics_receiver = Some(std::sync::mpsc::channel().1);
+    }
+
     pub fn lyrics(&self) -> Option<&crate::lyrics::Lyrics> {
         self.lyrics.as_ref()
     }
@@ -1920,10 +2045,17 @@ impl UiState {
     /// a notice meant to be read (exclusive mode falling back, a bad config
     /// colour) before the first frame is even drawn.
     pub fn set_status(&mut self, msg: String) {
+        self.set_status_brief(msg, std::time::Duration::from_secs(2));
+    }
+
+    /// A routine message up for `hold` (`set_status`'s rule: a notice
+    /// still up stays). For a note about something happening right now,
+    /// such as an ASIO clock change, that must not outlive it.
+    pub fn set_status_brief(&mut self, msg: String, hold: std::time::Duration) {
         // A message is a change on screen: a frame now, also from a worker.
         self.dirty = true;
         if !self.notice_up() {
-            self.set_status_for(msg, std::time::Duration::from_secs(2));
+            self.set_status_for(msg, hold);
             self.status_routine = true;
         }
     }
@@ -2001,6 +2133,22 @@ impl UiState {
 #[cfg(test)]
 mod state_tests {
     #[test]
+    fn a_lost_stream_says_why_once() {
+        let st = PlayerState::new();
+        st.lose_stream(StreamLoss::AsioReset);
+        assert!(st.stream_error.load(Ordering::Relaxed));
+        assert_eq!(st.take_stream_loss(), "ASIO reset request");
+        assert_eq!(st.take_stream_loss(), "unknown", "taken once");
+        st.lose_stream(StreamLoss::HomeBack);
+        assert_eq!(st.take_stream_loss(), "exclusive device back");
+        st.lose_stream(StreamLoss::StreamInvalidated);
+        assert!(st.stream_loss_is(StreamLoss::StreamInvalidated), "looked at…");
+        assert_eq!(st.take_stream_loss(), "stream invalidated", "…and still there to take");
+        st.lose_stream(StreamLoss::Stalled);
+        assert_eq!(st.take_stream_loss(), "stream stalled", "the last variant has its name");
+    }
+
+    #[test]
     fn the_ring_holds_four_seconds_up_to_a_cap() {
         assert_eq!(ring_capacity(48_000, 2), 384_000);
         assert_eq!(ring_capacity(44_100, 6), 1_058_400);
@@ -2043,6 +2191,19 @@ mod state_tests {
         ui.set_status("Shuffle ON".into());
         ui.set_status("Shuffle OFF".into());
         assert_eq!(ui.active_status().as_deref(), Some("Shuffle OFF"));
+    }
+
+    #[test]
+    fn a_brief_message_does_not_wipe_a_notice_and_goes_in_its_own_time() {
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        ui.set_status_for("Speakers is back: exclusive mode".into(), std::time::Duration::from_secs(4));
+        ui.set_status_brief("ASIO: switching to 44100 Hz".into(), std::time::Duration::from_secs(1));
+        assert_eq!(ui.active_status().as_deref(), Some("Speakers is back: exclusive mode"));
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        ui.set_status_brief("ASIO: switching to 44100 Hz".into(), std::time::Duration::from_secs(1));
+        assert_eq!(ui.active_status().as_deref(), Some("ASIO: switching to 44100 Hz"));
+        ui.status_message = Some(("ASIO: switching to 44100 Hz".into(), Instant::now() - std::time::Duration::from_millis(1_100)));
+        assert_eq!(ui.active_status(), None, "gone after its own hold, not set_status's 2 s");
     }
 
     #[test]
@@ -2104,6 +2265,27 @@ mod state_tests {
     }
 
     #[test]
+    fn a_driver_that_keeps_its_clock_is_believed_once() {
+        // Another program holds the Scarlett at 88.2k; a 44.1k track asked
+        // for 44.1k and the stream runs at 88.2k.
+        let st = PlayerState::new();
+        *st.exclusive_caps.lock().unwrap() =
+            Some(RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() });
+        st.output_rate.store(44_100, Ordering::Relaxed);
+        assert!(st.driver_kept_rate(44_100, 88_200).is_some(), "said the first time");
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200, "the clock and verdict go by the real rate");
+        // The next track at 96k, or another at 44.1k: no switch predicted,
+        // so no drain and rebuild at every track boundary.
+        assert_eq!(st.exclusive_target_rate(96_000, 88_200), 88_200);
+        assert_eq!(st.exclusive_target_rate(44_100, 88_200), 88_200);
+        assert!(st.driver_kept_rate(96_000, 88_200).is_none(), "said once");
+        // A rate the driver did reach changes nothing.
+        let st = PlayerState::new();
+        assert!(st.driver_kept_rate(96_000, 96_000).is_none());
+        assert!(st.exclusive_caps.lock().unwrap().is_none());
+    }
+
+    #[test]
     fn unknown_rate_caps_do_not_block_a_switch() {
         // A failed capability probe must not read as "only the current rate":
         // with no caps, the requested rate goes through (the switch itself
@@ -2158,6 +2340,25 @@ mod state_tests {
         assert_eq!(st.time_secs(), 0.0);
         st.samples_played.store(72_000, Ordering::Relaxed);
         assert_eq!(st.time_secs(), 1.0);
+    }
+
+    #[test]
+    fn a_track_not_open_yet_has_no_format_and_no_time() {
+        // A track other than the one on screen is about to open (a jump, the
+        // repeat-all wrap): nothing of the last one may be shown with it.
+        let st = PlayerState::new();
+        st.sample_rate.store(88_200, Ordering::Relaxed);
+        st.output_rate.store(88_200, Ordering::Relaxed);
+        st.total_samples.store(88_200 * 3, Ordering::Relaxed);
+        st.samples_played.store(88_200 * 3, Ordering::Relaxed);
+        st.clock_preroll.store(4_410, Ordering::Relaxed);
+        st.dsd_rate.store(2_822_400, Ordering::Relaxed);
+        assert!(st.track_format_known());
+        st.forget_track_format();
+        assert!(!st.track_format_known());
+        assert_eq!((st.time_secs(), st.total_secs()), (0.0, 0.0));
+        assert_eq!(st.dsd_rate.load(Ordering::Relaxed), 0);
+        assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200, "the output is the device's, not the track's");
     }
 
     #[test]

@@ -55,11 +55,10 @@ pub struct Ctx<'a> {
 /// window, which is otherwise unguessable with the rest of the UI gone.
 pub(crate) fn fullscreen_items(track_info: &str, time_secs: f64, total_secs: f64) -> Vec<String> {
     let format = track_info.split_once(" • ").map_or(track_info, |(_, rest)| rest);
-    vec![
-        format.to_string(),
-        format!("{}/{}", format_time(time_secs), format_time(total_secs)),
-        "{⇧F} exit".to_string(),
-    ]
+    // A track not open yet has no info: no empty item (a separator alone).
+    (!format.is_empty()).then(|| format.to_string()).into_iter()
+        .chain([format!("{}/{}", format_time(time_secs), format_time(total_secs)), "{⇧F} exit".to_string()])
+        .collect()
 }
 
 /// The list's scroll offset after the cursor moved, Vim-style: keep a margin
@@ -4282,6 +4281,8 @@ mod ui_tests {
         assert_eq!(items, ["16bit stereo • 44100Hz", "01:02/03:42", "{⇧F} exit"]);
         // Info without a duration part is kept whole.
         assert_eq!(fullscreen_items("44100Hz", 0.0, 0.0)[0], "44100Hz");
+        // A track not open yet has no info: no empty item (a separator alone).
+        assert_eq!(fullscreen_items("", 0.0, 0.0), ["00:00/00:00", "{⇧F} exit"]);
     }
 
     #[test]

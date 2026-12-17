@@ -76,6 +76,86 @@ pub fn report_row(rate: u32, checks: &[Check], opened: Result<(u16, u16), &str>)
     format!("  {rate}: {}  {opened}", checks.join(" "))
 }
 
+/// A render endpoint as Windows describes it, in any state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    /// The WASAPI endpoint id, `{0.0.0.00000000}.{guid}`.
+    pub id: String,
+    /// `PKEY_Device_ContainerId`: the physical device it belongs to.
+    pub container: Option<String>,
+    /// `PKEY_Device_DeviceDesc`, e.g. `Speakers`.
+    pub description: String,
+}
+
+/// Windows' "this computer" container. Every built-in output and every
+/// virtual device (Realtek, S/PDIF, SteelSeries Sonar) sits in it, so it
+/// says nothing about which device an endpoint belongs to.
+pub const SYSTEM_CONTAINER: &str = "00000000-0000-0000-ffff-ffffffffffff";
+
+/// The endpoint that replaced `gone`: the one active endpoint of the same
+/// physical device (container) with the same description. Focusrite's ASIO
+/// driver re-creates the Scarlett's endpoint under a new id on every clock
+/// change, and exclusive mode looked for the old id in vain. The
+/// description must match too: another output of the same interface (a
+/// "Line 3-4" beside "Speakers") is not it. Several that could be it, or
+/// the system container: none.
+pub fn successor<'a>(gone: &Endpoint, active: &'a [Endpoint]) -> Option<&'a Endpoint> {
+    // A description that could not be read comes back empty: two such
+    // endpoints are not known to be the same output.
+    if gone.description.trim().is_empty() {
+        return None;
+    }
+    let container = gone.container.as_deref().map(bare).filter(|c| !c.eq_ignore_ascii_case(SYSTEM_CONTAINER))?;
+    let mut found = active.iter().filter(|e| {
+        e.id != gone.id
+            && e.description == gone.description
+            && e.container.as_deref().is_some_and(|c| bare(c).eq_ignore_ascii_case(container))
+    });
+    let first = found.next()?;
+    found.next().is_none().then_some(first)
+}
+
+/// A GUID as text, without its braces.
+fn bare(guid: &str) -> &str {
+    guid.trim().trim_start_matches('{').trim_end_matches('}')
+}
+
+/// The WASAPI endpoint id inside a `device_key` (cpal's id: `wasapi:` + it).
+pub fn endpoint_id_of_key(key: &str) -> &str {
+    key.strip_prefix("wasapi:").unwrap_or(key)
+}
+
+/// The last successor lookup, kept while the listed endpoints stay the
+/// same: the answer depends only on them (and on the gone endpoint, whose
+/// properties Windows keeps). `watch_exclusive_home` asks every 2 s while
+/// a device is away, and each lookup costs a COM thread.
+#[derive(Debug, Default)]
+pub struct SuccessorMemo {
+    last: Option<(String, Vec<String>, Option<String>)>,
+}
+
+impl SuccessorMemo {
+    pub const fn new() -> Self {
+        SuccessorMemo { last: None }
+    }
+
+    /// The answer kept for `gone` among exactly these `listed` ids (any order).
+    pub fn get(&self, gone: &str, listed: &[String]) -> Option<Option<String>> {
+        let (g, ids, answer) = self.last.as_ref()?;
+        (g == gone && *ids == sorted(listed)).then(|| answer.clone())
+    }
+
+    pub fn put(&mut self, gone: &str, listed: &[String], answer: Option<String>) {
+        self.last = Some((gone.to_string(), sorted(listed), answer));
+    }
+}
+
+fn sorted(ids: &[String]) -> Vec<String> {
+    let mut v = ids.to_vec();
+    v.sort();
+    v
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,5 +200,73 @@ mod tests {
             report_row(96_000, &[refused(), refused(), Check::Ok, Check::OkWithQuirks], Ok((24, 24))),
             "  96000: 0x88890008 0x88890008 ok ok*  ok (24/24)"
         );
+    }
+
+    fn ep(id: &str, container: Option<&str>, description: &str) -> Endpoint {
+        Endpoint { id: id.into(), container: container.map(Into::into), description: description.into() }
+    }
+
+    /// The Scarlett 2i2 Gen 4's container, as the registry showed it on 2026-12-15.
+    const SCARLETT: &str = "98cd7746-9af5-11f1-b50b-e8bfb8e4e1b0";
+
+    #[test]
+    fn a_recreated_endpoint_is_found_by_its_device() {
+        let gone = ep("{0.0.0.00000000}.{dd373a48-487b-49c8-81df-dcdccead7d95}", Some(SCARLETT), "Speakers");
+        let active = [
+            ep("{0.0.0.00000000}.{5f832f0b-0ff8-48d5-8c6b-3b0504ea660f}", Some(SYSTEM_CONTAINER), "SteelSeries Sonar - Media"),
+            // Windows' own spelling: braces, capitals.
+            ep("{0.0.0.00000000}.{9cb0a890-5c9b-4417-ab13-b187dd494c14}", Some("{98CD7746-9AF5-11F1-B50B-E8BFB8E4E1B0}"), "Speakers"),
+        ];
+        assert_eq!(
+            successor(&gone, &active).map(|e| e.id.as_str()),
+            Some("{0.0.0.00000000}.{9cb0a890-5c9b-4417-ab13-b187dd494c14}")
+        );
+    }
+
+    #[test]
+    fn virtual_and_built_in_devices_have_no_successor() {
+        // Sonar, Realtek and S/PDIF all sit in Windows' "this computer" container.
+        let gone = ep("a", Some(SYSTEM_CONTAINER), "SteelSeries Sonar - Media");
+        assert_eq!(successor(&gone, &[ep("b", Some(SYSTEM_CONTAINER), "SteelSeries Sonar - Media")]), None);
+        assert_eq!(successor(&ep("a", None, "Speakers"), &[ep("b", None, "Speakers")]), None);
+    }
+
+    #[test]
+    fn another_output_of_the_same_device_is_not_taken() {
+        let gone = ep("a", Some(SCARLETT), "Speakers");
+        assert_eq!(successor(&gone, &[ep("b", Some(SCARLETT), "Line 3-4")]), None);
+        assert_eq!(
+            successor(&gone, &[ep("b", Some(SCARLETT), "Speakers"), ep("c", Some(SCARLETT), "Speakers")]),
+            None,
+            "two could be it"
+        );
+        assert_eq!(successor(&gone, &[ep("a", Some(SCARLETT), "Speakers")]), None, "not its own successor");
+    }
+
+    #[test]
+    fn an_endpoint_id_is_read_from_a_device_key() {
+        let id = "{0.0.0.00000000}.{dd373a48-487b-49c8-81df-dcdccead7d95}";
+        assert_eq!(endpoint_id_of_key(&format!("wasapi:{id}")), id);
+        assert_eq!(endpoint_id_of_key(id), id);
+    }
+
+    #[test]
+    fn an_endpoint_with_no_name_has_no_successor() {
+        // An unreadable description reads as "": two of those are not the same output.
+        assert_eq!(successor(&ep("a", Some(SCARLETT), ""), &[ep("b", Some(SCARLETT), "")]), None);
+        assert_eq!(successor(&ep("a", Some(SCARLETT), " "), &[ep("b", Some(SCARLETT), " ")]), None);
+    }
+
+    #[test]
+    fn a_successor_is_looked_up_again_only_when_the_endpoints_change() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut memo = SuccessorMemo::new();
+        assert_eq!(memo.get("gone", &ids(&["a", "b"])), None, "nothing looked up yet");
+        memo.put("gone", &ids(&["a", "b"]), None);
+        assert_eq!(memo.get("gone", &ids(&["b", "a"])), Some(None), "the same endpoints, in any order");
+        assert_eq!(memo.get("gone", &ids(&["a", "b", "c"])), None, "one appeared");
+        assert_eq!(memo.get("other", &ids(&["a", "b"])), None, "another device");
+        memo.put("gone", &ids(&["a", "c"]), Some("c".into()));
+        assert_eq!(memo.get("gone", &ids(&["c", "a"])), Some(Some("c".into())));
     }
 }

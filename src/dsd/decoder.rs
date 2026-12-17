@@ -49,10 +49,14 @@ pub fn pcm_settings() -> PcmSettings {
     *SETTINGS.get_or_init(|| PcmSettings { rate: 88_200, filter: DsdFilter::Precise, gain_db: 0.0 })
 }
 
+/// 64, 128, … for a DSD rate: its multiple of 44.1 or 48 kHz.
+pub fn dsd_multiple(rate: u32) -> u32 {
+    if rate.is_multiple_of(44_100) { rate / 44_100 } else { rate / 48_000 }
+}
+
 /// `"DSD64"`, `"DSD128"`, … for a DSD rate (either family).
 pub fn dsd_label(rate: u32) -> String {
-    let m = if rate.is_multiple_of(44_100) { rate / 44_100 } else { rate / 48_000 };
-    format!("DSD{m}")
+    format!("DSD{}", dsd_multiple(rate))
 }
 
 pub struct DsdDecoder {

@@ -36,6 +36,9 @@ pub struct Options {
     /// `--dop`: the device played on takes DoP, for this run only (never
     /// saved: a DAC swapped later must not inherit it).
     pub dop: bool,
+    /// `--asio` (Windows): play the device through its ASIO driver in
+    /// exclusive mode, for this run only (never saved, like `--dop`).
+    pub asio: bool,
     pub cover: bool,
     pub theme: Option<ThemeKind>,
     /// A `--theme` value that names no theme (warned about, then ignored).
@@ -61,6 +64,7 @@ impl Default for Options {
             device: None,
             exclusive: false,
             dop: false,
+            asio: false,
             cover: true,
             theme: None,
             unknown_theme: None,
@@ -94,6 +98,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--quality" | "-q" => o.hq_resampler = true,
             "--exclusive" => o.exclusive = true,
             "--dop" => o.dop = true,
+            "--asio" => o.asio = true,
             "--no-cover" => o.cover = false,
             "--verbose" => {}
             "--eq" | "-e" => o.eq = value(),
@@ -212,6 +217,10 @@ pub const DOP_HELP: &str = "      --dop              With --exclusive: this DAC 
                          config.json dop_devices for good). Try it at a low volume:
                          a DAC that takes DoP shows DSD and plays music; one that does not plays a steady hiss";
 
+/// `--asio` in the help (Windows only).
+pub const ASIO_HELP: &str = "      --asio             With --exclusive: play this device through its ASIO driver (this run only;
+                         config.json asio_devices names devices for good)";
+
 pub fn print_help() {
     println!("\x1B[1mKeet\x1B[0m {VERSION} — Terminal audio player with real-time visualization and parametric EQ");
     println!();
@@ -232,6 +241,9 @@ pub fn print_help() {
     println!("      --exclusive        Exclusive mode: bit-perfect, per-track sample rate, device lock");
     println!("                         (macOS: any device; Linux: a card's hw: device, see --list-devices)");
     println!("{DOP_HELP}");
+    if cfg!(target_os = "windows") {
+        println!("{ASIO_HELP}");
+    }
     println!("      --no-cover         Disable album cover display");
     println!("      --theme <name>     UI theme: classic (default), minimal, hifi");
     println!("      --list-devices     List available output devices and exit");
@@ -355,6 +367,16 @@ mod tests {
         let rs: crate::resume::ResumeState = serde_json::from_str("{}").unwrap();
         let saved = serde_json::to_string(&rs).unwrap();
         assert!(!saved.contains("dop"), "{saved}");
+    }
+
+    #[test]
+    fn asio_is_a_flag_for_this_run_only() {
+        assert!(opts("--exclusive --asio a.flac").unwrap().asio);
+        assert!(!opts("--exclusive a.flac").unwrap().asio);
+        let rs: crate::resume::ResumeState = serde_json::from_str("{}").unwrap();
+        let saved = serde_json::to_string(&rs).unwrap();
+        assert!(!saved.contains("asio"), "{saved}");
+        assert!(ASIO_HELP.contains("--asio"));
     }
 
     #[test]

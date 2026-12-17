@@ -891,6 +891,7 @@ fn request_rate_change(
 #[allow(clippy::too_many_arguments)] // producer thread entry point; args are the full decode context
 pub fn decode_playlist(
     start: Pick,
+    start_at: Option<f64>,
     lineup: &mut dyn Lineup,
     producer: &mut Producer<f32>,
     state: &PlayerState,
@@ -928,7 +929,9 @@ pub fn decode_playlist(
     // The track the current pick was asked for after: a pick that went
     // stale while it waited for the ring is asked for again (see below).
     let mut asked_after: Option<Pick> = None;
-    let mut initial_seek: Option<f64> = None;
+    // Where the first track starts (a resume): applied before anything of it
+    // is pushed, as a reopen's target is (see the seek handling below).
+    let mut initial_seek: Option<f64> = start_at;
     // The size of the ring this producer actually writes to, read from the
     // ring itself: `state.ring_capacity` can describe a different ring (after
     // a failed reopen at another rate), and `ring_capacity - producer.slots()`
@@ -940,6 +943,9 @@ pub fn decode_playlist(
     macro_rules! skip_track {
         () => {
             state.mark_unplayable(&pick.path, first_iteration);
+            // A start position (a resume, a reopen for a seek) was this
+            // track's: the next one starts at its own beginning.
+            initial_seek = None;
             // Asked after the last track that played, not the broken one: a
             // track queued after the playing one meanwhile sits before the
             // broken file, and "what follows the broken file" passed it by
@@ -1264,11 +1270,19 @@ pub fn decode_playlist(
         state.sample_rate.store(sample_rate as u64, Ordering::Relaxed);
         state.dsd_rate.store(if is_dsd { dsd_key.0 } else { 0 }, Ordering::Relaxed);
         state.total_samples.store(total, Ordering::Relaxed);
-        state.samples_played.store(0, Ordering::Relaxed);
+        // A track opened at a target (a resume, a reopen for a seek) reads
+        // the target from the start: the seek below drains the ring and then
+        // clocks the position it reached, and until then 0 showed 00:00 —
+        // for up to the drain's 250 ms with no stream open.
+        state.samples_played.store(
+            initial_seek.map_or(0, |t| (t.max(0.0) * output_rate as f64) as u64),
+            Ordering::Relaxed,
+        );
         // Whatever is still queued belongs to the previous track; the clock
         // starts counting this one only once that has played (see state.rs).
+        // A seek drains it all, so a track opened at a target has none.
         state.clock_preroll.store(
-            ((ring_capacity - producer.slots()) / 2) as u64,
+            if initial_seek.is_some() { 0 } else { ((ring_capacity - producer.slots()) / 2) as u64 },
             Ordering::Relaxed,
         );
         last_track = Some(pick.clone());
@@ -2129,6 +2143,150 @@ mod chain_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A producer started at `start_at` on a 6 s stereo WAV that holds +0.25
+    /// before 3 s and -0.25 from 3 s: anything positive that reaches the
+    /// ring was audio from before the start.
+    fn start_marked_producer(start_at: Option<f64>) -> (Arc<PlayerState>, rtrb::Consumer<f32>, thread::JoinHandle<()>, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("keet_start_at_{}_{}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("marked.wav");
+        let rate = 48_000u32;
+        let s: Vec<f32> = (0..rate as usize * 6).flat_map(|i| { let v = if i < rate as usize * 3 { 0.25 } else { -0.25 }; [v, v] }).collect();
+        write_wav(&path, rate, 2, WavFmt::F32, &s);
+        let state = Arc::new(PlayerState::new());
+        let cap = crate::state::ring_capacity(rate, 2);
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        state.output_rate.store(rate as u64, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        let st = Arc::clone(&state);
+        let list = vec![path];
+        let handle = thread::spawn(move || {
+            let mut eq_chain = crate::eq::EqChain::new();
+            let eq_presets = crate::eq::builtin_presets();
+            let mut fx_chain = crate::effects::EffectsChain::new(rate as f32);
+            let fx_presets = crate::effects::builtin_presets();
+            let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
+            let cf_presets = crate::crossfeed::builtin_presets();
+            decode_playlist(
+                FixedLineup::start(&list), start_at, &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
+                0, &mut cf_filter, &cf_presets,
+            );
+        });
+        (state, consumer, handle, dir)
+    }
+
+    static NEXT_DIR: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// The lowest the clock reads over `span` from the moment track info is ready.
+    fn lowest_clock_from_ready(state: &PlayerState, span: Duration) -> f64 {
+        let t0 = Instant::now();
+        while !state.track_info_ready.load(Ordering::Acquire) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "no track info");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let ready = Instant::now();
+        let mut lowest = f64::MAX;
+        while ready.elapsed() < span {
+            lowest = lowest.min(state.time_secs());
+            thread::sleep(Duration::from_millis(1));
+        }
+        lowest
+    }
+
+    /// A resume (session start, every recovery) starts the producer at the
+    /// saved position. Sent as a seek once the track was open, it came after
+    /// the producer had pushed the track's start — a running stream played
+    /// 2.5–5 ms of it — and the clock read 00:00 until the seek's drain was
+    /// done: up to its 250 ms bound with no stream open, as while recovery
+    /// waits for a device.
+    #[test]
+    fn a_producer_started_at_a_position_plays_and_shows_nothing_before_it() {
+        // A running stream: 120 frames every 2.5 ms, counting what it plays.
+        let (state, mut consumer, handle, dir) = start_marked_producer(Some(3.0));
+        let cons_state = Arc::clone(&state);
+        let callback = thread::spawn(move || {
+            let (mut before, mut after) = (0usize, 0usize);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(600) {
+                if cons_state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+                    while consumer.pop().is_ok() {}
+                }
+                for _ in 0..120 {
+                    let (Ok(l), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
+                    if l > 0.0 { before += 1 } else { after += 1 }
+                    cons_state.samples_played.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_micros(2500));
+            }
+            (before, after)
+        });
+        let lowest = lowest_clock_from_ready(&state, Duration::from_millis(400));
+        let (before, after) = callback.join().unwrap();
+        state.quit();
+        let _ = handle.join();
+        assert_eq!(before, 0, "{before} frames from before the start were played ({after} after)");
+        assert!(after > 0, "nothing played");
+        assert!(lowest >= 2.9, "the clock read {lowest:.3} s");
+
+        // No stream open (recovery waiting for its device): nothing drains.
+        let (state, _consumer, handle, dir2) = start_marked_producer(Some(3.0));
+        let lowest = lowest_clock_from_ready(&state, Duration::from_millis(400));
+        state.quit();
+        let _ = handle.join();
+        assert!(lowest >= 2.9, "with no stream the clock read {lowest:.3} s");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
+    }
+
+    /// A resume whose track will not open: the saved position was that
+    /// track's, and the next one starts at its own beginning (it started at
+    /// the broken track's position, or was skipped whole when shorter).
+    #[test]
+    fn a_resume_position_does_not_pass_to_the_track_after_a_broken_one() {
+        let dir = std::env::temp_dir().join(format!("keet_start_at_{}_{}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let broken = dir.join("broken.wav");
+        std::fs::write(&broken, b"RIFF not a wave at all").unwrap();
+        let path = dir.join("marked.wav");
+        let rate = 48_000u32;
+        let s: Vec<f32> = (0..rate as usize * 6).flat_map(|i| { let v = if i < rate as usize * 3 { 0.25 } else { -0.25 }; [v, v] }).collect();
+        write_wav(&path, rate, 2, WavFmt::F32, &s);
+        let state = Arc::new(PlayerState::new());
+        let cap = crate::state::ring_capacity(rate, 2);
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        state.output_rate.store(rate as u64, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        let st = Arc::clone(&state);
+        let list = vec![broken, path];
+        let handle = thread::spawn(move || {
+            let mut eq_chain = crate::eq::EqChain::new();
+            let mut fx_chain = crate::effects::EffectsChain::new(rate as f32);
+            let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
+            decode_playlist(
+                FixedLineup::start(&list), Some(3.0), &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                &mut eq_chain, &crate::eq::builtin_presets(), &mut fx_chain, &crate::effects::builtin_presets(),
+                0, &mut cf_filter, &crate::crossfeed::builtin_presets(),
+            );
+        });
+        let t0 = Instant::now();
+        let first = loop {
+            if state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+                while consumer.pop().is_ok() {}
+            }
+            if let Ok(v) = consumer.pop() { break v }
+            assert!(t0.elapsed() < Duration::from_secs(10), "nothing reached the ring");
+            thread::sleep(Duration::from_millis(1));
+        };
+        state.quit();
+        while consumer.pop().is_ok() {}
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first > 0.0, "the track after the broken one started at the broken one's 3 s ({first})");
+    }
+
     // ---- WAV synthesis -----------------------------------------------------
 
     #[derive(Clone, Copy)]
@@ -2263,7 +2421,7 @@ mod chain_tests {
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             let cf_presets = crate::crossfeed::builtin_presets();
             decode_playlist(
-                FixedLineup::start(&list), &mut FixedLineup(list.clone()), &mut producer, &st, output_rate, hq,
+                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, output_rate, hq,
                 &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
                 crossfade_secs, &mut cf_filter, &cf_presets,
             );
@@ -2677,7 +2835,7 @@ mod chain_tests {
                 crate::crossfeed::CrossfeedFilter::new(),
             );
             decode_playlist(
-                FixedLineup::start(&list), &mut FixedLineup(list.clone()), &mut producer, &st, 44100, false,
+                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, 44100, false,
                 &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
                 0, &mut cf, &crate::crossfeed::builtin_presets(),
             );
@@ -2874,7 +3032,7 @@ mod chain_tests {
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             let cf_presets = crate::crossfeed::builtin_presets();
             decode_playlist(
-                FixedLineup::start(&list), &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
                 &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
                 0, &mut cf_filter, &cf_presets,
             );
@@ -3383,7 +3541,7 @@ mod chain_tests {
                 crate::crossfeed::CrossfeedFilter::new(),
             );
             decode_playlist(
-                first, &mut MainLineup, &mut producer, &st, rate, false,
+                first, None, &mut MainLineup, &mut producer, &st, rate, false,
                 &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
                 crossfade_secs, &mut cf, &crate::crossfeed::builtin_presets(),
             );

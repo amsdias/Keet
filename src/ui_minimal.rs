@@ -108,19 +108,12 @@ fn draw_player(f: &mut Frame, cx: &mut Ctx) {
     let (ident_w, show_signal, show_cover, gap) = minimal_layout(term_w, cx.ui.cover_enabled);
 
     // Build the SIGNAL pairs up front.
-    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
     let vol = state.volume.load(Ordering::Relaxed);
     let bal_str = crate::ui::balance_label(state.balance_value());
     let fader = if state.is_pre_fader() { "pre" } else { "post" };
     let signal_rows: Vec<(&'static str, String, bool /*good*/)> = vec![
         // Exclusive mode also shows the DAC's format ("96.0k · 24-bit").
-        ("output",  match (state.stream_mode(), state.output_bits.load(Ordering::Relaxed)) {
-                        // Native DSD: the DSD rate is what reaches the DAC.
-                        (crate::dsd::PlayMode::Dop, _) => format!("DoP · {}", crate::dsd::decoder::dsd_label(state.dsd_rate.load(Ordering::Relaxed))),
-                        (crate::dsd::PlayMode::NativeDsd(_), _) => format!("native · {}", crate::dsd::decoder::dsd_label(state.dsd_rate.load(Ordering::Relaxed))),
-                        (_, 0) => format!("{:.1}k", out_rate as f32 / 1000.0),
-                        (_, b) => format!("{:.1}k · {b}-bit", out_rate as f32 / 1000.0),
-                    }, false),
+        ("output",  output_value(state), false),
         ("volume",  format!("{}%", vol), false),
         // Dropouts (cpal xruns) ride on the buffer row once there are any —
         // they are buffer events, and a new row would break the 8-row
@@ -171,30 +164,7 @@ fn draw_player(f: &mut Frame, cx: &mut Ctx) {
     row.reset().push_str("   ").styled(&tot, p.dim);
     ident.push(row.into_line());
 
-    let track_n = state.current_track.load(Ordering::Relaxed) + 1;
-    let track_total = state.total_tracks.load(Ordering::Relaxed);
-    let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
-    let bits = state.bits_per_sample.load(Ordering::Relaxed);
-    let channels = state.channels.load(Ordering::Relaxed);
-    let ch_label = crate::signal::channel_label(channels, state.ring_channels.load(Ordering::Relaxed));
-    let rate_label = if src_rate == out_rate {
-        format!("{:.1}k", src_rate as f32 / 1000.0)
-    } else {
-        format!("{:.1}k → {:.1}k", src_rate as f32 / 1000.0, out_rate as f32 / 1000.0)
-    };
-    let mut segments = vec![
-        format!("track {track_n} of {track_total}"),
-        // 0 = a lossy codec: no bit depth.
-        if bits > 0 { format!("{bits}-bit {ch_label}") } else { ch_label.to_string() },
-        rate_label,
-    ];
-    // Exclusive mode: the DAC's format, as on Classic's track info line. It
-    // lives here, on the always-visible meta line, because the SIGNAL column
-    // (whose `output` row also shows it) is only drawn from 100 columns up.
-    // Right after the rate, ahead of eq/fx/cf, so it is the last item dropped.
-    if let b @ 1.. = state.output_bits.load(Ordering::Relaxed) {
-        segments.push(format!("out {b}-bit"));
-    }
+    let mut segments = format_segments(state);
     if cx.eq_preset.name != "Flat" { segments.push(format!("eq {}", cx.eq_preset.name)); }
     if cx.fx_name != "None" { segments.push(format!("fx {}", cx.fx_name)); }
     if cx.cf_name != "Off"  { segments.push(format!("cf {}", cx.cf_name)); }
@@ -446,6 +416,68 @@ fn minimal_layout(term_w: usize, cover_enabled: bool) -> (usize, bool, bool, usi
 
 /// One SIGNAL row: "key" (dim, left) + value (fg or accent, right) padded
 /// to `width` columns.
+/// SIGNAL's output row: what reaches the DAC ("ASIO · 96.0k · 24-bit").
+fn output_value(state: &crate::state::PlayerState) -> String {
+    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
+    let dsd = || crate::dsd::decoder::dsd_label(state.dsd_rate.load(Ordering::Relaxed));
+    let pcm = match (state.stream_mode(), state.output_bits.load(Ordering::Relaxed)) {
+        // Native DSD: the DSD rate is what reaches the DAC.
+        (crate::dsd::PlayMode::Dop, _) => return format!("DoP · {}", dsd()),
+        // Native names the rate it carries, the stream being opened's too.
+        (crate::dsd::PlayMode::NativeDsd(cap), _) => return format!("native · {}", crate::dsd::decoder::dsd_label(cap.bit_rate())),
+        (_, 0) => format!("{:.1}k", out_rate as f32 / 1000.0),
+        (_, b) => format!("{:.1}k · {b}-bit", out_rate as f32 / 1000.0),
+    };
+    if state.asio_device.load(Ordering::Relaxed) { format!("ASIO · {pcm}") } else { pcm }
+}
+
+/// The meta line's format items: the track's place, depth and channels, the
+/// rate, then in exclusive mode the DAC's format.
+fn format_segments(state: &crate::state::PlayerState) -> Vec<String> {
+    let track_n = state.current_track.load(Ordering::Relaxed) + 1;
+    let track_total = state.total_tracks.load(Ordering::Relaxed);
+    let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
+    let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
+    let bits = state.bits_per_sample.load(Ordering::Relaxed);
+    let channels = state.channels.load(Ordering::Relaxed);
+    let ch_label = crate::signal::channel_label(channels, state.ring_channels.load(Ordering::Relaxed));
+    let dsd = state.dsd_rate.load(Ordering::Relaxed);
+    let play = state.stream_mode();
+    // A DSD track at its own rate: played as DSD, the stream runs at DSD/16,
+    // which is no rate of the file; converted, what it became.
+    let rate_label = if dsd > 0 {
+        let mhz = crate::signal::dsd_mhz(dsd);
+        if play.is_payload() || out_rate == 0 { mhz } else { format!("{mhz} → {:.1}k", out_rate as f32 / 1000.0) }
+    } else if src_rate == out_rate {
+        format!("{:.1}k", src_rate as f32 / 1000.0)
+    } else {
+        format!("{:.1}k → {:.1}k", src_rate as f32 / 1000.0, out_rate as f32 / 1000.0)
+    };
+    let depth = if dsd > 0 {
+        format!("{} {ch_label}", crate::dsd::decoder::dsd_label(dsd))
+    } else if bits > 0 {
+        format!("{bits}-bit {ch_label}")
+    } else {
+        // 0 = a lossy codec: no bit depth.
+        ch_label.to_string()
+    };
+    let mut segments = vec![format!("track {track_n} of {track_total}")];
+    // A track not open yet: its place only, not the last one's format.
+    if state.track_format_known() {
+        segments.extend([depth, rate_label]);
+    }
+    // Exclusive mode: the DAC's format, as on Classic's track info line. It
+    // lives here, on the always-visible meta line, because the SIGNAL column
+    // (whose `output` row also shows it) is only drawn from 100 columns up.
+    // Right after the rate, ahead of eq/fx/cf, so it is the last item dropped.
+    // Not for native DSD: its "1-bit" says nothing the rate does not.
+    let out_bits = state.output_bits.load(Ordering::Relaxed);
+    if out_bits > 0 && !matches!(play, crate::dsd::PlayMode::NativeDsd(_)) {
+        segments.push(format!("out {out_bits}-bit"));
+    }
+    segments
+}
+
 fn render_signal_row(p: &Palette, key: &str, value: &str, good: bool, width: usize) -> Line<'static> {
     let gap = width.saturating_sub(tui::width(key) + tui::width(value)).max(1);
     let mut l = LineBuf::new();
@@ -511,6 +543,73 @@ fn render_progress_bar(progress: f64, width: usize, p: &Palette) -> Line<'static
 #[cfg(test)]
 mod minimal_tests {
     use super::*;
+
+    /// A DSD64 track as the FiiO played it: `mode`, the stream at `out_rate`.
+    fn dsd_state(mode: crate::dsd::PlayMode, sample_rate: u64, out_rate: u64, out_bits: u32) -> crate::state::PlayerState {
+        let st = crate::state::PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        st.dsd_rate.store(2_822_400, Ordering::Relaxed);
+        st.sample_rate.store(sample_rate, Ordering::Relaxed);
+        st.output_rate.store(out_rate, Ordering::Relaxed);
+        st.bits_per_sample.store(1, Ordering::Relaxed);
+        st.output_bits.store(out_bits, Ordering::Relaxed);
+        st.channels.store(2, Ordering::Relaxed);
+        st.ring_channels.store(2, Ordering::Relaxed);
+        st.set_stream_mode(mode);
+        st
+    }
+
+    fn native_asio() -> crate::dsd::PlayMode {
+        use crate::dsd::{NativeDsdCap, NativeDsdFormat};
+        crate::dsd::PlayMode::NativeDsd(NativeDsdCap { format: NativeDsdFormat::Asio8Msb, word_rate: 2_822_400 / 8 })
+    }
+
+    #[test]
+    fn a_dsd_track_shows_its_dsd_rate_on_the_meta_line() {
+        let st = dsd_state(native_asio(), 176_400, 176_400, 1);
+        st.total_tracks.store(12, Ordering::Relaxed);
+        // Native: the DSD rate, and no "out 1-bit" (the output row says native).
+        assert_eq!(format_segments(&st), ["track 1 of 12", "DSD64 stereo", "2.8 MHz"]);
+        // Converted: what it became.
+        let st = dsd_state(crate::dsd::PlayMode::Pcm, 88_200, 88_200, 32);
+        st.total_tracks.store(12, Ordering::Relaxed);
+        assert_eq!(format_segments(&st), ["track 1 of 12", "DSD64 stereo", "2.8 MHz → 88.2k", "out 32-bit"]);
+    }
+
+    #[test]
+    fn the_switching_frame_names_the_dsd_rate_being_opened() {
+        // The mode is native before the stream reopens; the track shown is
+        // still the last one (a PCM track: no DSD rate of its own).
+        let st = dsd_state(native_asio(), 192_000, 192_000, 32);
+        st.dsd_rate.store(0, Ordering::Relaxed);
+        assert_eq!(output_value(&st), "native · DSD64");
+    }
+
+    #[test]
+    fn a_track_not_open_yet_has_only_its_place_on_the_meta_line() {
+        // A new track waiting for its output: the last one's depth and rate
+        // are not its own. The DAC's format is the device's, and stays.
+        let st = crate::state::PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.total_tracks.store(6, Ordering::Relaxed);
+        st.bits_per_sample.store(24, Ordering::Relaxed);
+        st.output_bits.store(32, Ordering::Relaxed);
+        st.forget_track_format();
+        assert_eq!(format_segments(&st), ["track 1 of 6", "out 32-bit"]);
+    }
+
+    #[test]
+    fn the_output_row_names_asio() {
+        let st = crate::state::PlayerState::new();
+        st.output_rate.store(352_800, Ordering::Relaxed);
+        st.output_bits.store(32, Ordering::Relaxed);
+        assert_eq!(output_value(&st), "352.8k · 32-bit");
+        st.asio_device.store(true, Ordering::Relaxed);
+        let v = output_value(&st);
+        assert_eq!(v, "ASIO · 352.8k · 32-bit");
+        assert!(tui::width("output") + 1 + tui::width(&v) <= SIGNAL_W, "fits the SIGNAL column");
+    }
 
     #[test]
     fn progress_row_fits_the_column_it_is_given() {

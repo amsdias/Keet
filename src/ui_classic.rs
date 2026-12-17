@@ -38,7 +38,9 @@ const GAP_MIN_H: usize = 16;
 fn compact_info(info: Vec<Line<'static>>, budget: usize) -> Vec<Line<'static>> {
     const DROP_ORDER: [usize; 6] = [9, 7, 6, 3, 4, 1];
     let mut keep: Vec<bool> = info.iter().map(|l| l.cols() > 0).collect();
+    // The title, and the artist row even when blank (an untagged track).
     keep[0] = true;
+    keep[1] = true;
     for &i in &DROP_ORDER {
         if keep.iter().filter(|&&k| k).count() <= budget.max(1) {
             break;
@@ -147,13 +149,27 @@ fn info_lines(
     let who_line = fit_segments(&who, &dot_sep(p), width);
 
     // FLAC 24-bit · 96 kHz → 48 kHz · stereo · 6:12
+    // DSF DSD64 · 2.8 MHz · stereo · 4:59 — a DSD track at its own rate (played
+    // as DSD the stream runs at DSD/16, which is no rate of the file), and
+    // "2.8 MHz → 88.2 kHz" converted.
     let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
     let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
     let bits = state.bits_per_sample.load(Ordering::Relaxed);
+    let dsd = state.dsd_rate.load(Ordering::Relaxed);
+    let play = state.stream_mode();
     let ext_up = ext.to_uppercase();
     // 0 = a lossy codec (AAC in .m4a included): no bit depth to show.
-    let codec = if bits > 0 { format!("{ext_up} {bits}-bit") } else { ext_up };
-    let rate = if src_rate == out_rate || out_rate == 0 {
+    let codec = if dsd > 0 {
+        format!("{ext_up} {}", crate::dsd::decoder::dsd_label(dsd))
+    } else if bits > 0 {
+        format!("{ext_up} {bits}-bit")
+    } else {
+        ext_up
+    };
+    let rate = if dsd > 0 {
+        let mhz = crate::signal::dsd_mhz(dsd);
+        if play.is_payload() || out_rate == 0 { mhz } else { format!("{mhz} → {}", khz(out_rate)) }
+    } else if src_rate == out_rate || out_rate == 0 {
         khz(src_rate)
     } else {
         format!("{} → {}", khz(src_rate), khz(out_rate))
@@ -168,7 +184,8 @@ fn info_lines(
         tui::line(channels, p.dim),
         tui::line(format_time(state.total_secs()), p.dim),
     ];
-    let format_line = fit_segments(&format_items, &dot_sep(p), width);
+    // A track not open yet has no format: none, rather than the last one's.
+    let format_line = if state.track_format_known() { fit_segments(&format_items, &dot_sep(p), width) } else { Line::default() };
 
     let verdict = crate::signal::verdict(&crate::signal::PathInputs::from_state(state, fx_name, cf_name));
     let verdict_line = match crate::signal::fitted(&verdict, " · ", width) {
@@ -176,13 +193,20 @@ fn info_lines(
         None => Line::default(),
     };
 
-    // ● FiiO KA17 · exclusive · 96 kHz / 24-bit
+    // ● FiiO KA17 · exclusive · 96 kHz / 24-bit. Native DSD at the DAC's bit
+    // rate (the stream's is DSD/16), DoP as the PCM frames that carry it.
     let exclusive = state.exclusive.load(Ordering::Relaxed);
     let out_bits = state.output_bits.load(Ordering::Relaxed);
-    let mode = match (exclusive, out_bits) {
-        (true, 0) => format!("exclusive · {}", khz(out_rate)),
-        (true, b) => format!("exclusive · {} / {b}-bit", khz(out_rate)),
+    let how = if state.asio_device.load(Ordering::Relaxed) { "ASIO" } else { "exclusive" };
+    let pcm = if out_bits == 0 { khz(out_rate) } else { format!("{} / {out_bits}-bit", khz(out_rate)) };
+    let mode = match (exclusive, play) {
         (false, _) => format!("shared · {}", khz(out_rate)),
+        (true, crate::dsd::PlayMode::NativeDsd(cap)) => {
+            let bit_rate = cap.bit_rate();
+            format!("{how} · {} · {}", crate::dsd::decoder::dsd_label(bit_rate), crate::signal::dsd_mhz(bit_rate))
+        }
+        (true, crate::dsd::PlayMode::Dop) => format!("{how} · DoP · {pcm}"),
+        (true, crate::dsd::PlayMode::Pcm) => format!("{how} · {pcm}"),
     };
     let device = if ui.device_name.is_empty() { "output" } else { ui.device_name.as_str() };
     // The mode goes whole or not at all: when it would leave the device name
@@ -645,6 +669,114 @@ mod tests {
     }
 
     #[test]
+    fn an_untagged_track_keeps_the_artist_row() {
+        // No artist or album: the row stays (blank), or everything below
+        // it moves up a line on every untagged track.
+        let info: Vec<Line<'static>> = ["title", "", "", "format", "verdict", "", "device", "modes", "", "next"]
+            .map(Line::raw)
+            .to_vec();
+        let kept = compact_info(info, 10).iter().map(tui::plain).collect::<Vec<_>>();
+        assert_eq!(kept, ["title", "", "format", "verdict", "device", "modes", "next"]);
+    }
+
+    #[test]
+    fn the_device_line_names_asio() {
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        st.output_rate.store(96_000, Ordering::Relaxed);
+        st.output_bits.store(32, Ordering::Relaxed);
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
+        ui.device_name = "FiiO KA17".to_string();
+        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[PathBuf::from("/a.flac")], pal(), 80);
+        let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
+        assert!(device.ends_with("FiiO KA17 · ASIO · 96 kHz / 32-bit"), "{device:?}");
+    }
+
+    /// A DSD64 track as the FiiO played it: `mode`, the stream at `out_rate`.
+    fn dsd_state(mode: crate::dsd::PlayMode, sample_rate: u64, out_rate: u64, out_bits: u32) -> PlayerState {
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        st.dsd_rate.store(2_822_400, Ordering::Relaxed);
+        st.sample_rate.store(sample_rate, Ordering::Relaxed);
+        st.output_rate.store(out_rate, Ordering::Relaxed);
+        st.bits_per_sample.store(1, Ordering::Relaxed);
+        st.output_bits.store(out_bits, Ordering::Relaxed);
+        st.channels.store(2, Ordering::Relaxed);
+        st.ring_channels.store(2, Ordering::Relaxed);
+        st.set_stream_mode(mode);
+        st
+    }
+
+    fn native_asio() -> crate::dsd::PlayMode {
+        use crate::dsd::{NativeDsdCap, NativeDsdFormat};
+        crate::dsd::PlayMode::NativeDsd(NativeDsdCap { format: NativeDsdFormat::Asio8Msb, word_rate: 2_822_400 / 8 })
+    }
+
+    #[test]
+    fn a_dsd_track_shows_its_dsd_rate_not_the_stream_rate() {
+        use crate::dsd::PlayMode;
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
+        ui.device_name = "FiiO KA17".to_string();
+        let lines = |st: &PlayerState| {
+            info_lines(st, &ui, "a", "dsf", "", "", &[PathBuf::from("/a.dsf")], pal(), 80).iter().map(tui::plain).collect::<Vec<_>>()
+        };
+        let find = |lines: &[String], s: &str| lines.iter().find(|l| l.contains(s)).cloned().unwrap_or_default();
+        // Native over ASIO: the stream runs at DSD/16 (176.4 kHz), the DAC at 2.8 MHz.
+        let shown = lines(&dsd_state(native_asio(), 176_400, 176_400, 1));
+        assert!(find(&shown, "DSF").starts_with("DSF DSD64 · 2.8 MHz · stereo"), "{shown:?}");
+        assert!(find(&shown, "FiiO").ends_with("FiiO KA17 · ASIO · DSD64 · 2.8 MHz"), "{shown:?}");
+        // Converted: what it became, as a resampled PCM file shows it.
+        let shown = lines(&dsd_state(PlayMode::Pcm, 88_200, 88_200, 32));
+        assert!(find(&shown, "DSF").starts_with("DSF DSD64 · 2.8 MHz → 88.2 kHz · stereo"), "{shown:?}");
+        assert!(find(&shown, "FiiO").ends_with("FiiO KA17 · ASIO · 88.2 kHz / 32-bit"), "{shown:?}");
+        // DoP: PCM frames carrying the DSD, at the DoP rate.
+        let st = dsd_state(PlayMode::Dop, 176_400, 176_400, 24);
+        st.asio_device.store(false, Ordering::Relaxed);
+        let shown = lines(&st);
+        assert!(find(&shown, "FiiO").ends_with("FiiO KA17 · exclusive · DoP · 176.4 kHz / 24-bit"), "{shown:?}");
+    }
+
+    #[test]
+    fn the_switching_frame_names_the_dsd_rate_being_opened() {
+        // A skip from a 192 kHz FLAC into a native DSD64 track: while the
+        // ASIO driver switches, the mode is already native and the rest is
+        // still the FLAC's (its track, its 192 kHz stream).
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
+        ui.device_name = "FiiO KA17".to_string();
+        let st = dsd_state(native_asio(), 192_000, 192_000, 32);
+        st.dsd_rate.store(0, Ordering::Relaxed);
+        st.bits_per_sample.store(24, Ordering::Relaxed);
+        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[PathBuf::from("/a.flac")], pal(), 80);
+        let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
+        assert!(device.ends_with("FiiO KA17 · ASIO · DSD64 · 2.8 MHz"), "{device:?}");
+    }
+
+    #[test]
+    fn a_track_not_open_yet_shows_its_title_and_nothing_of_the_last_one() {
+        // The repeat-all wrap on the Scarlett: track 01 (44.1 kHz) waits for
+        // the ASIO clock change after track 06 (88.2 kHz), and its frame
+        // showed 01's title over 06's "WAV 24-bit · 88.2 kHz" and verdict.
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
+        ui.device_name = "Scarlett".to_string();
+        let st = PlayerState::new();
+        st.exclusive.store(true, Ordering::Relaxed);
+        st.asio_device.store(true, Ordering::Relaxed);
+        st.sample_rate.store(88_200, Ordering::Relaxed);
+        st.output_rate.store(88_200, Ordering::Relaxed);
+        st.bits_per_sample.store(24, Ordering::Relaxed);
+        st.total_samples.store(88_200 * 3, Ordering::Relaxed);
+        st.forget_track_format();
+        let playlist = [PathBuf::from("/01 beeps.wav")];
+        let lines: Vec<String> = info_lines(&st, &ui, "01 beeps", "wav", "None", "Off", &playlist, pal(), 80)
+            .iter().map(tui::plain).collect();
+        assert!(lines[0].contains("01 beeps"), "{lines:?}");
+        assert_eq!((lines[3].as_str(), lines[4].as_str()), ("", ""), "no format, no verdict: {lines:?}");
+        assert!(lines[6].contains("Scarlett · ASIO"), "{lines:?}");
+    }
+
+    #[test]
     fn the_device_line_shows_its_mode_whole_or_not_at_all() {
         let st = PlayerState::new();
         st.exclusive.store(true, Ordering::Relaxed);
@@ -656,7 +788,7 @@ mod tests {
             let lines = info_lines(&st, &ui, "a", "flac", "", "", &playlist, pal(), w);
             let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
             assert!(tui::width(&device) <= w, "{w}: {device:?}");
-            if device.contains("exclusive") {
+            if device.contains("exclusive") || device.contains("ASIO") {
                 assert!(device.ends_with("-bit"), "{w}: the mode cut short: {device:?}");
             }
         }

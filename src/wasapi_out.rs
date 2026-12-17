@@ -25,6 +25,9 @@ use crate::audio::{pack_samples, DeviceBusyError, OutputRenderer};
 use crate::state::PlayerState;
 
 use crate::wasapi_logic::{self as logic, Check, LAYOUTS, RATES};
+use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_ContainerId;
+use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToGUID};
+use windows::Win32::System::Com::STGM_READ;
 
 fn hresult(e: &WasapiError) -> Option<u32> {
     match e {
@@ -43,6 +46,62 @@ fn with_mta<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option
     })
     .join()
     .ok()
+}
+
+/// An endpoint in any state: Windows keeps a gone ("not present")
+/// endpoint's properties, so its device can still be named. Call it on an
+/// MTA thread (`with_mta`).
+fn endpoint(id: &str) -> Option<logic::Endpoint> {
+    let device = DeviceEnumerator::new().ok()?.get_device(id).ok()?;
+    Some(describe(&device, id.to_string()))
+}
+
+fn describe(device: &wasapi::Device, id: String) -> logic::Endpoint {
+    logic::Endpoint { id, container: container_of(device), description: device.get_description().unwrap_or_default() }
+}
+
+/// `PKEY_Device_ContainerId` (the physical device), as `8-4-4-4-12` hex;
+/// None when it cannot be read.
+fn container_of(device: &wasapi::Device) -> Option<String> {
+    // SAFETY: the IMMDevice is used on the thread that created it, as wasapi requires.
+    let store = unsafe { device.as_immdevice().OpenPropertyStore(STGM_READ) }.ok()?;
+    // SAFETY: a key from the system's property set; the value is cleared below.
+    let mut value = unsafe { store.GetValue(&PKEY_Device_ContainerId) }.ok()?;
+    // SAFETY: reads the PROPVARIANT GetValue returned; a value that is not a
+    // GUID is an error, not undefined behaviour.
+    let guid = unsafe { PropVariantToGUID(&value) };
+    // SAFETY: frees what GetValue allocated, once.
+    let _ = unsafe { PropVariantClear(&mut value) };
+    let g = guid.ok()?;
+    let d = g.data4;
+    Some(format!(
+        "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        g.data1, g.data2, g.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
+    ))
+}
+
+/// The active endpoint that replaced `gone_id` (`wasapi_logic::successor`):
+/// Focusrite's ASIO driver re-creates the Scarlett's endpoint under a new id
+/// whenever its clock changes.
+pub fn successor_of(gone_id: &str) -> Option<String> {
+    let gone_id = gone_id.to_string();
+    with_mta(move || {
+        let gone = endpoint(&gone_id)?;
+        let list = DeviceEnumerator::new().ok()?.get_device_collection(Direction::Render).ok()?;
+        let active: Vec<logic::Endpoint> = (0..list.get_nbr_devices().ok()?)
+            .filter_map(|i| list.get_device_at_index(i).ok())
+            .filter_map(|d| Some(describe(&d, d.get_id().ok()?)))
+            .collect();
+        let next = logic::successor(&gone, &active).map(|e| e.id.clone());
+        crate::trace::trace!(
+            "successor: {} (container {:?}, {}) -> {next:?}",
+            gone.id,
+            gone.container,
+            gone.description
+        );
+        next
+    })
+    .flatten()
 }
 
 fn format(layout: (u16, u16), rate: u32, channels: u16) -> WaveFormat {
@@ -208,7 +267,7 @@ impl WasapiOutput {
                             run(o, &mut renderer, &stop_thread, &state)
                         }));
                         if ran.is_err() && !stop_thread.load(Ordering::Relaxed) {
-                            state.stream_error.store(true, Ordering::Relaxed);
+                            state.lose_stream(crate::state::StreamLoss::RenderThread);
                         }
                     }
                 }
@@ -357,7 +416,7 @@ fn run(o: Opened, renderer: &mut OutputRenderer, stop: &AtomicBool, state: &Play
     // Fill the whole buffer before starting, so playback begins with audio.
     if let Err(e) = write(renderer).and_then(|_| o.client.start_stream()) {
         if failed(&e) {
-            state.stream_error.store(true, Ordering::Relaxed);
+            state.lose_stream(crate::state::StreamLoss::RenderThread);
         }
         return;
     }
@@ -367,7 +426,7 @@ fn run(o: Opened, renderer: &mut OutputRenderer, stop: &AtomicBool, state: &Play
             // away. Asking the client tells the two apart.
             if let Err(e) = o.client.get_available_space_in_frames() {
                 if failed(&e) {
-                    state.stream_error.store(true, Ordering::Relaxed);
+                    state.lose_stream(crate::state::StreamLoss::RenderThread);
                     break;
                 }
             }
@@ -375,10 +434,29 @@ fn run(o: Opened, renderer: &mut OutputRenderer, stop: &AtomicBool, state: &Play
         }
         if let Err(e) = write(renderer) {
             if failed(&e) {
-                state.stream_error.store(true, Ordering::Relaxed);
+                state.lose_stream(crate::state::StreamLoss::RenderThread);
             }
             break;
         }
     }
     let _ = o.client.stop_stream();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A gone endpoint still names its device, and its successor is found.
+    /// KEET_GONE_ENDPOINT=<endpoint id> cargo test --bin keet a_gone_endpoint -- --ignored --nocapture
+    #[test]
+    #[ignore = "needs a gone endpoint on this machine"]
+    fn a_gone_endpoint_names_its_device_and_successor() {
+        let id = std::env::var("KEET_GONE_ENDPOINT").expect("KEET_GONE_ENDPOINT");
+        let gone = with_mta(move || endpoint(&id)).flatten().expect("readable while not present");
+        eprintln!("gone: {gone:?}");
+        assert!(gone.container.is_some(), "a container");
+        let next = successor_of(&gone.id);
+        eprintln!("successor: {next:?}");
+        assert!(next.is_some_and(|n| n != gone.id));
+    }
 }
