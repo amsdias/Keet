@@ -394,7 +394,9 @@ pub fn decode_mono(path: &Path, max_secs: f64) -> Result<(Vec<f32>, u32), String
         .map_err(|e| e.to_string())?;
     // AAC's priming is not song time (playback drops it): kicks would read late.
     let revisions = crate::metadata::revisions_newest_first(format.as_mut());
-    let mut priming = crate::gapless::for_mp4(path, &revisions, rate, Some(id)).map_or(0, |g| g.delay as usize);
+    let mut priming = crate::gapless::for_mp4(path.extension().and_then(|e| e.to_str()), &revisions, rate, Some(id), || {
+        std::fs::File::open(path).ok().map(|f| Box::new(f) as Box<dyn symphonia::core::io::MediaSource>)
+    }).map_or(0, |g| g.delay as usize);
     let factor = (1..=(rate / 2000).max(1)).rev().find(|k| rate % k == 0).unwrap_or(1) as usize;
     let limit = (max_secs * rate as f64) as usize / factor;
     let (mut out, mut tmp, mut acc, mut n) = (Vec::new(), Vec::new(), 0.0f32, 0);

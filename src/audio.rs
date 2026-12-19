@@ -1,5 +1,4 @@
 use std::fs::File;
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -177,12 +176,18 @@ fn pick_device_id<T: Copy>(devices: &[(T, String)], wanted: &str) -> Option<T> {
 /// The rate a track opens the output at, and how it plays: a PCM file at its
 /// own rate; a DSD file as `dsd::choose` decides for the device in use (the
 /// rate it is PLAYED at, never its 2.8 MHz).
-pub fn track_playback(state: &PlayerState, path: &Path) -> Option<(u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>)> {
+pub fn track_playback(state: &PlayerState, track: &crate::track::Track) -> Option<(u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>)> {
+    let path = match track {
+        crate::track::Track::Local(p) => p,
+        // A server's song is never opened here (main's thread: no network):
+        // its format comes from the server's listing.
+        crate::track::Track::Remote(r) => return Some(remote_playback(state, r)),
+    };
     let file = File::open(path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
-    if let Some(ext) = path.extension() {
-        hint.with_extension(ext.to_str().unwrap_or(""));
+    if let Some(ext) = track.ext_hint() {
+        hint.with_extension(ext);
     }
     let meta = MetadataOptions::default().limit_visual_bytes(symphonia::core::common::Limit::Maximum(0));
     let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta).ok()?;
@@ -192,14 +197,7 @@ pub fn track_playback(state: &PlayerState, path: &Path) -> Option<(u32, crate::d
     let channels = p.channels.as_ref().map_or(2, |c| c.count());
     // The ring's width: the file's own channels when the device takes them.
     // The ring's layout: the file's own channels when the device takes them.
-    let layout = {
-        let positions = crate::channels::file_positions(p.channels.as_ref(), channels);
-        let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
-        // ASIO plays stereo (its first two outputs).
-        let device_channels = if state.asio_device.load(Ordering::Relaxed) { 2 } else { state.device_channels.load(Ordering::Relaxed) };
-        let width = crate::channels::width_for(&positions, device_channels, &order, state.downmix.load(Ordering::Relaxed));
-        if width > 2 { positions } else { crate::channels::STEREO.to_vec() }
-    };
+    let layout = ring_layout(state, crate::channels::file_positions(p.channels.as_ref(), channels));
     if p.codec != crate::dsd::CODEC_DSD {
         return Some((rate, crate::dsd::PlayMode::Pcm, layout));
     }
@@ -219,6 +217,38 @@ pub fn track_playback(state: &PlayerState, path: &Path) -> Option<(u32, crate::d
     Some((rate, mode, if mode.is_payload() { crate::channels::STEREO.to_vec() } else { layout }))
 }
 
+
+/// The ring's layout: the file's own channels when the device takes them.
+fn ring_layout(state: &PlayerState, positions: Vec<crate::channels::Pos>) -> Vec<crate::channels::Pos> {
+    let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
+    // ASIO plays stereo (its first two outputs).
+    let device_channels = if state.asio_device.load(Ordering::Relaxed) { 2 } else { state.device_channels.load(Ordering::Relaxed) };
+    let width = crate::channels::width_for(&positions, device_channels, &order, state.downmix.load(Ordering::Relaxed));
+    if width > 2 { positions } else { crate::channels::STEREO.to_vec() }
+}
+
+/// How a server's song plays, from what its listing says (OpenSubsonic
+/// `samplingRate`, `channelCount`): always PCM, so a stream left in DoP or
+/// native DSD mode is rebuilt rather than fed PCM as DSD. Its own rate when
+/// listed (bit-perfect in exclusive mode), else the stream's (resampled as
+/// needed: the producer converts to whatever the stream runs at). A DSD file
+/// is converted.
+fn remote_playback(state: &PlayerState, track: &crate::track::RemoteTrack) -> (u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>) {
+    let song = crate::catalog::song(track);
+    let listed = song.as_ref().and_then(|s| s.sampling_rate).filter(|&r| r > 0);
+    let channels = song.as_ref().and_then(|s| s.channel_count).map_or(2, |c| c as usize);
+    let current = u32::try_from(state.output_rate.load(Ordering::Relaxed)).ok().filter(|&r| r > 0).unwrap_or(44_100);
+    let dsd = matches!(&*track.suffix, "dsf" | "dff");
+    let rate = match listed {
+        // The DSD bit rate when listed as one, else DSD64's.
+        _ if dsd => crate::dsd::convert::pcm_rate_for(listed.filter(|&r| r >= 2_822_400).unwrap_or(2_822_400), crate::dsd::decoder::pcm_settings().rate),
+        Some(r) => r,
+        None => current,
+    };
+    // Channel positions are not listed: stereo unless more are.
+    let layout = if channels > 2 { ring_layout(state, crate::channels::file_positions(None, channels)) } else { crate::channels::STEREO.to_vec() };
+    (rate, crate::dsd::PlayMode::Pcm, layout)
+}
 
 /// Print numbered list of output devices to stdout
 /// One device as the compact listing sees it (no device is opened for it).
@@ -1808,10 +1838,10 @@ impl OutputRenderer {
             return self.render_wide(data);
         }
         let channels = self.channels;
-        let paused = self.state.is_paused();
+        let paused = self.state.output_held();
 
         // Check if seek happened - drain buffer immediately for instant response
-        if self.state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+        if self.state.take_drain_request() {
             // Drain all buffered samples instantly
             let to_drain = self.consumer.slots();
             if to_drain > 0 {
@@ -1945,7 +1975,7 @@ impl OutputRenderer {
         let Some(w) = self.wide.as_ref() else { return };
         let ch = self.channels.max(1);
         let rc = w.ring_ch;
-        if self.state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+        if self.state.take_drain_request() {
             let to_drain = self.consumer.slots();
             if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
                 chunk.commit_all();
@@ -1956,7 +1986,7 @@ impl OutputRenderer {
         let available = self.consumer.slots();
         self.state.buffer_level.store(available, Ordering::Relaxed);
         let frames = (data.len() / ch).min(available / rc);
-        if self.state.is_paused() || frames == 0 {
+        if self.state.output_held() || frames == 0 {
             data.fill(0.0);
             return;
         }
@@ -2002,7 +2032,7 @@ impl OutputRenderer {
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
         let mut played = 0usize;
-        if self.state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+        if self.state.take_drain_request() {
             let to_drain = self.consumer.slots();
             if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
                 chunk.commit_all();
@@ -2010,7 +2040,7 @@ impl OutputRenderer {
         } else {
             let available = self.consumer.slots();
             self.state.buffer_level.store(available, Ordering::Relaxed);
-            if !self.state.is_paused() {
+            if !self.state.output_held() {
                 let take = (frames * 2).min(available) / 2 * 2;
                 if let Ok(chunk) = self.consumer.read_chunk(take) {
                     let (first, second) = chunk.as_slices();
@@ -2139,7 +2169,7 @@ mod tests {
         st.asio_device.store(true, Ordering::Relaxed);
         let cap = crate::dsd::NativeDsdCap { format: crate::dsd::NativeDsdFormat::Asio8Msb, word_rate: 22_579_200 / 8 };
         *st.native_dsd.lock().unwrap() = vec![cap];
-        let (rate, mode, _) = track_playback(&st, &p).unwrap();
+        let (rate, mode, _) = track_playback(&st, &crate::track::Track::Local(p.clone())).unwrap();
         std::fs::remove_file(&p).ok();
         assert_eq!(mode, crate::dsd::PlayMode::NativeDsd(cap));
         assert_eq!(rate, 22_579_200 / 16, "the stream runs at the payload rate");
@@ -2342,6 +2372,62 @@ mod tests {
         assert!(restored.is_ok(), "restore failed");
     }
 
+    /// Real hardware: how long `play()` and the first callback take on the
+    /// KA17, at the rate it already runs at and right after a rate change,
+    /// with and without hog mode (DEFERRED #11: a switch is heard ~830 ms
+    /// after the last track ran out, ~665 ms of it in `play()`). Restores
+    /// the format. `cargo test --release ka17_stream_start -- --ignored --nocapture`
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "plays silence on a DAC and changes its rate (restored afterwards)"]
+    fn ka17_stream_start_times() {
+        use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        let dev = cpal::default_host()
+            .output_devices()
+            .expect("devices")
+            .find(|d| d.description().map(|x| x.name().trim() == "FIIO KA17").unwrap_or(false))
+            .expect("FIIO KA17 not connected");
+        let id = coreaudio_device_id(&dev).expect("id");
+        let saved = capture_format(&dev).expect("capture");
+        let start = |rate: u32, label: &str| {
+            let t = Instant::now();
+            let runs = std::sync::Arc::new(AtomicU64::new(0));
+            let r = std::sync::Arc::clone(&runs);
+            let cfg = cpal::StreamConfig { channels: 2, sample_rate: rate, buffer_size: cpal::BufferSize::Default };
+            let stream = dev
+                .build_output_stream(cfg, move |d: &mut [f32], _: &cpal::OutputCallbackInfo| { d.fill(0.0); r.fetch_add(1, Ordering::Relaxed); }, |_| {}, None)
+                .expect("stream");
+            let built = t.elapsed();
+            stream.play().expect("play");
+            let played = t.elapsed();
+            while runs.load(Ordering::Relaxed) == 0 && t.elapsed() < Duration::from_secs(3) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            eprintln!("{label:<34} built {:>4} ms, play() returned {:>4} ms, first callback {:>4} ms",
+                built.as_millis(), played.as_millis(), t.elapsed().as_millis());
+            std::thread::sleep(Duration::from_millis(300));
+            drop(stream);
+        };
+        for hog in [false, true] {
+            let held = if hog { set_exclusive_mode(&dev).expect("hog") } else { None };
+            let h = if hog { "hog" } else { "no hog" };
+            for (rate, change) in [(44_100, true), (44_100, false), (96_000, true), (96_000, false)] {
+                if change {
+                    let t = Instant::now();
+                    macos_audio::set_device_sample_rate_for_id(id, rate).expect("rate");
+                    eprintln!("{h}: rate -> {rate} reported after {} ms", t.elapsed().as_millis());
+                }
+                start(rate, &format!("{h}, {rate} Hz, {}", if change { "after a change" } else { "same rate" }));
+            }
+            if let Some(h) = held {
+                release_exclusive_mode(h);
+            }
+        }
+        restore_format(&saved).expect("restore");
+    }
+
     /// Real hardware: capture, change, restore — the quit-time round trip.
     #[cfg(target_os = "macos")]
     #[test]
@@ -2445,6 +2531,52 @@ mod tests {
         let mut ints = [0i32; 4];
         r.render(&mut ints);
         assert_eq!(st.callback_runs.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn a_server_track_opens_the_stream_by_its_listed_format() {
+        let _guard = crate::catalog::test_lock();
+        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&crate::config::ServerConfig {
+            name: "home".into(), url: "http://127.0.0.1:9".into(), user: "u".into(), password: "p".into(),
+        })]);
+        let song = |id: &str, suffix: &str, rate: Option<u32>, ch: Option<u32>| crate::subsonic::Song {
+            id: id.into(), suffix: suffix.into(), sampling_rate: rate, channel_count: ch, ..Default::default()
+        };
+        let songs = vec![song("hi", "flac", Some(96_000), Some(2)), song("bare", "mp3", None, None), song("dsd", "dsf", Some(2_822_400), Some(2))];
+        crate::catalog::add_songs(crate::track::ServerId(0), songs.clone());
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        // After a DoP stream: every server track resets the mode, so PCM is
+        // never framed as DSD.
+        st.set_stream_mode(crate::dsd::PlayMode::Dop);
+        let tp = |s: &crate::subsonic::Song| track_playback(&st, &crate::catalog::track_of(crate::track::ServerId(0), s));
+        assert_eq!(tp(&songs[0]), Some((96_000, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())), "its own rate");
+        assert_eq!(tp(&songs[1]), Some((48_000, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())), "not listed: the stream's");
+        let (rate, mode, _) = tp(&songs[2]).unwrap();
+        assert_eq!(mode, crate::dsd::PlayMode::Pcm, "server DSD converts");
+        assert_eq!(rate, crate::dsd::convert::pcm_rate_for(2_822_400, crate::dsd::decoder::pcm_settings().rate));
+    }
+
+    #[test]
+    fn a_held_output_counts_no_samples() {
+        let st = Arc::new(PlayerState::new());
+        st.volume.store(100, Ordering::Relaxed);
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(64);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
+        p.push_entire_slice(&[0.5; 16]).unwrap();
+        let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), 2);
+        st.buffering.store(true, Ordering::Relaxed);
+        let mut out = [1.0f32; 8];
+        r.render_f32(&mut out);
+        assert_eq!(out, [0.0; 8], "silence while buffering");
+        assert_eq!(st.samples_played.load(Ordering::Relaxed), 0, "the clock stands still");
+        assert_eq!(st.buffer_level.load(Ordering::Relaxed), 16, "the ring is left as it was");
+        let mut ints = [1i32; 8];
+        r.render(&mut ints);
+        assert_eq!(ints, [0; 8]);
+        st.buffering.store(false, Ordering::Relaxed);
+        r.render_f32(&mut out);
+        assert_eq!(out, [0.5; 8], "then the music, from where it was");
     }
 
     #[test]
@@ -2625,6 +2757,23 @@ mod tests {
         let got: Vec<f32> = std::iter::from_fn(|| vc.pop().ok()).collect();
         assert_eq!(got.len(), want.len());
         assert!(got.iter().zip(&want).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?} vs {want:?}");
+    }
+
+    #[test]
+    fn the_callbacks_drain_drops_a_pending_track() {
+        // A track queued behind 10 frames; a seek then drains the ring: that
+        // track's audio is gone, so it must never be shown.
+        let st = Arc::new(PlayerState::new());
+        let (_p, c) = rtrb::RingBuffer::<f32>::new(64);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
+        let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), 2);
+        let pick = crate::state::Pick { index: 1, track: std::path::PathBuf::from("/t/1.flac").into(), gen: 0 };
+        let details = crate::state::TrackDetails { sample_rate: 44_100, dsd_rate: 0, total_samples: 1, channels: 2, bits_per_sample: 16, rg_gain_db: 0.0 };
+        st.queue_track_start(pick, details, true, 10, 0);
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        r.render_f32(&mut [0.0f32; 4]);
+        st.samples_played.fetch_add(100, Ordering::Relaxed);
+        assert!(!st.promote_due(), "the drained track is never shown");
     }
 
     #[test]

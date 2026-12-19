@@ -519,14 +519,14 @@ fn up(ui: &UiState) -> bool {
 /// The track to look for a tab for: the playing one, while the panel is up
 /// and its tab was looked for another track (or none yet). A closed panel
 /// reads no files.
-pub(crate) fn wanted(ui: &UiState, playlist: &[PathBuf]) -> Option<PathBuf> {
-    let path = playlist.get(ui.current)?;
-    (up(ui) && ui.tab_audio.as_ref() != Some(path)).then(|| path.clone())
+pub(crate) fn wanted(ui: &UiState, playlist: &[crate::track::Track]) -> Option<PathBuf> {
+    let path = playlist.get(ui.current)?.local_path()?;
+    (up(ui) && ui.tab_audio.as_deref() != Some(path)).then(|| path.to_path_buf())
 }
 
 /// The loop's part, every pass: start a load the panel wants, take an
 /// answer. Returns whether anything changed on screen.
-pub(crate) fn step(ui: &mut UiState, playlist: &[PathBuf]) -> bool {
+pub(crate) fn step(ui: &mut UiState, playlist: &[crate::track::Track]) -> bool {
     // Closed with nothing found (or unreadable): the next open looks again,
     // for a file put there meanwhile.
     if !up(ui) && ui.tab.is_none() && ui.tab_receiver.is_none() {
@@ -543,6 +543,17 @@ pub(crate) fn step(ui: &mut UiState, playlist: &[PathBuf]) -> bool {
         ui.tab_loop = TabLoop::Off;
     }
     let mut changed = false;
+    // A server track has no file to find a tab beside: the last track's goes.
+    if playlist.get(ui.current).is_some_and(|t| t.local_path().is_none()) && ui.tab_audio.is_some() {
+        ui.tab = None;
+        ui.tab_map = None;
+        ui.tab_path = None;
+        ui.tab_error = None;
+        ui.tab_onsets = None;
+        ui.tab_audio = None;
+        ui.tab_receiver = None;
+        changed = true;
+    }
     if let Some(path) = wanted(ui, playlist) {
         let (artist, title) = ui.metadata_cache.artist_title(ui.current);
         crate::spawn_tab_worker(ui, path, title, artist);
@@ -1237,17 +1248,35 @@ pub(crate) mod tests {
     #[test]
     fn a_closed_panel_drops_the_tab_and_reopening_loads_again() {
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
-        let playlist = vec![PathBuf::from("/m/song.flac")];
+        let song = PathBuf::from("/m/song.flac");
+        let playlist = vec![crate::track::Track::Local(song.clone())];
         ui.view_mode = ViewMode::Tab;
-        ui.tab_audio = Some(playlist[0].clone());
+        ui.tab_audio = Some(song.clone());
         ui.tab = Some(std::sync::Arc::new(score(2)));
-        ui.tab_onsets = Some((playlist[0].clone(), vec![0.0; 10]));
+        ui.tab_onsets = Some((song.clone(), vec![0.0; 10]));
         step(&mut ui, &playlist);
         assert!(ui.tab.is_some() && ui.tab_onsets.is_some(), "open keeps them");
         ui.view_mode = ViewMode::Player;
         step(&mut ui, &playlist);
         assert!(ui.tab.is_none() && ui.tab_onsets.is_none());
         ui.view_mode = ViewMode::Tab;
-        assert_eq!(wanted(&ui, &playlist), Some(playlist[0].clone()));
+        assert_eq!(wanted(&ui, &playlist), Some(song));
+    }
+
+    #[test]
+    fn a_remote_track_has_no_sidecar_and_no_tab() {
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        let remote = crate::track::Track::Remote(crate::track::RemoteTrack {
+            server: crate::track::ServerId(0),
+            id: "42".into(),
+            suffix: "flac".into(),
+        });
+        assert!(remote.local_path().is_none(), "no file: no .lrc beside it");
+        ui.view_mode = ViewMode::Tab;
+        ui.tab_audio = Some(PathBuf::from("/m/last.flac"));
+        let playlist = vec![remote];
+        assert_eq!(wanted(&ui, &playlist), None, "no file to look beside");
+        step(&mut ui, &playlist);
+        assert!(ui.tab_audio.is_none() && ui.tab_receiver.is_none(), "the last track's tab goes");
     }
 }

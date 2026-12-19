@@ -31,6 +31,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Volume control**: Adjustable 0-150% with per-sample gain
 - **Floating and docked panels**: The playlist (`L`), the lyrics (`Y`) and the guitar tab (`G`) float over the running player, or dock into its layout with `K` (`Shift+K` closes a docked one); Hi-Fi docks the library by itself when the window has room under its EQ
 - **Guitar tabs**: A tab panel (`G`) draws the guitar or bass part of a Guitar Pro 7/8 file beside the track and scrolls it with the song, following the recording's beat once you mark bar 1; bar loops for practice
+- **Music servers**: plays a Subsonic / OpenSubsonic server (Navidrome, Gonic, Airsonic, Ampache …) or one of its playlists as a source, with the same gapless playback, DSP chain and bit-perfect output as local files; covers and play counts come from the server (see [Music Servers](#music-servers-subsonic))
 - **Library browser**: The library (`L`) has a flat track list *and* an artist → album → track **tree** (`Tab` to switch) with live filtering (`/`), play-node (`Enter` plays a track / album / artist), and remove; folder sources auto-sort into artist → album order once tags load (when not shuffling; files you list keep your order)
 - **Playlist features**: Shuffle (toggling off restores the previous order — M3U order survives), repeat (all/one), recursive folder scanning, playlist view with search/sort/track durations/album column, page navigation (Home/End/PgUp/PgDn + vim `g`/`G`/Ctrl+U/D), tag-based sort (artist → album → disc → track), play queue (enqueue tracks after current), M3U import/export, folder rescan, multiple source paths with deduplication
 - **Resume playback**: Save and restore last session (track, position, volume, EQ — including an edited Custom parametric EQ, effects, crossfeed, balance, theme, device, exclusive) automatically
@@ -559,6 +560,37 @@ Add the mount to `/etc/fstab` (or macOS login items) to make it persistent, then
 
 **Performance note:** the metadata scan reads tags from every file, so the first scan of a large library over a slow link takes a while — it runs in the background on up to 4 threads and the UI stays responsive. Playback itself is undemanding: the decode thread stays ~4 seconds ahead, so ordinary Wi-Fi is comfortably fast enough even for hi-res FLAC.
 
+## Music Servers (Subsonic)
+
+Keet plays a Subsonic-compatible server — Navidrome, Gonic, Airsonic-Advanced, Ampache and the like — as a source, beside or instead of folders. Name the servers in `~/.config/keet/config.json`:
+
+```json
+{
+  "servers": [
+    { "name": "home", "url": "http://192.168.1.20:4533", "user": "me", "password": "secret" }
+  ]
+}
+```
+
+Then play a whole server, or one of its playlists, by name:
+
+```bash
+keet home:                 # every song on the server
+keet home:Workout          # one of its playlists (exact name first, then any case)
+keet home: ~/Music         # a server and a folder together
+keet --list-servers        # the servers in config.json and their playlists
+```
+
+`home:` works in the `o` dialog too, and a session that played from a server resumes from it. The files stream as they are (no transcoding), so gapless playback, ReplayGain, the DSP chain, exclusive mode and bit-perfect output all work as they do for local files. A whole server's song list loads in a second or two even for tens of thousands of songs; unless shuffled it sorts by artist and album like a folder, while a playlist keeps its order.
+
+Covers come from the server. Lyrics come from the tags in the stream or from LRCLIB (a server track has no `.lrc` file beside it, nor a guitar tab), and their sync offset is kept per song. Keet tells the server what is playing and counts a play once half the song (or four minutes) has played, so the server's "now playing" and play counts follow Keet.
+
+If the server goes away mid-song, Keet plays what it already has, then holds on that song and tries again (after 1, 2, 4, then every 8 seconds), carrying on where it stopped once the server is back; `n` moves on. On a link too slow for the file, playback pauses with `buffering…` until a few seconds are in, rather than stuttering.
+
+**The password is stored in plain text** in `config.json`. Keet sends only a salted hash of it (Subsonic token authentication), but anyone who can read the file can read the password: keep the file private (`chmod 600 ~/.config/keet/config.json`), and prefer a server account made for Keet over your admin login. Use `https://` for a server reached over the internet.
+
+Not in this version: server-side lyrics, stars and ratings, random or newest lists, internet radio, play-queue sync, offline downloads, transcoding, and Jellyfin, UPnP or Plex.
+
 ## Visualization Modes
 
 Press `V` to cycle through:
@@ -671,6 +703,7 @@ src/
 
 ```
 keet <file-or-folder>... [options]
+keet home: | home:<playlist> [options]   # a server in config.json, or one of its playlists
 
 Options:
   --shuffle, -s     Randomize playlist order (re-shuffles on each repeat)
@@ -682,6 +715,7 @@ Options:
   --rg-mode <mode>  ReplayGain mode: track (default), album, or off
   --device <name>   Select output device by name (substring match)
   --list-devices    List available output devices and exit
+  --list-servers    List the servers in config.json and their playlists, and exit
   --exclusive       Exclusive mode: per-track rate matching, bit-perfect output
   --dop             With --exclusive: this DAC takes DSD over DoP (this run only)
   --asio            With --exclusive: play through the device's ASIO driver (Windows, this run only)

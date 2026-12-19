@@ -497,6 +497,57 @@ pub fn resolve_remote(artist: &str, album: &str, size: CoverSize, os_art: bool) 
     }
 }
 
+/// Where server covers are kept for this session (`<config>/covers/session`):
+/// emptied when Keet starts and when it quits, so nothing outlives a run (a
+/// coverArt id says nothing of artist or album to keep it by).
+pub fn session_covers_dir() -> Option<PathBuf> {
+    Some(crate::playlist::keet_config_dir()?.join("covers").join("session"))
+}
+
+/// Empty the session's cover folder (startup, quit).
+pub fn clear_session_covers(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A server's cover `key` (server and coverArt id): this session's copy in
+/// `dir`, else fetched from `url` and kept there.
+pub fn resolve_server_cover(dir: &Path, key: &str, url: &str, size: CoverSize, os_art: bool) -> crate::lyrics::Lookup<Resolved> {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut hash);
+    let path = dir.join(format!("{:016x}", hash.finish()));
+    if let Some(found) = read_cover_file(&path).and_then(|b| resolved(&b, size, os_art)) {
+        return crate::lyrics::Lookup::Found(found);
+    }
+    match fetch_url(url) {
+        crate::lyrics::Lookup::Found(bytes) => match resolved(&bytes, size, os_art) {
+            Some(found) => {
+                if std::fs::create_dir_all(dir).is_ok() {
+                    let _ = crate::playlist::write_atomic(&path, &bytes);
+                }
+                crate::lyrics::Lookup::Found(found)
+            }
+            // An answer that is no picture (a Subsonic error body) is no cover.
+            None => crate::lyrics::Lookup::NotFound,
+        },
+        crate::lyrics::Lookup::NotFound => crate::lyrics::Lookup::NotFound,
+        _ => crate::lyrics::Lookup::Failed,
+    }
+}
+
+/// A picture's bytes from `url` (8 MB at most).
+fn fetch_url(url: &str) -> crate::lyrics::Lookup<Vec<u8>> {
+    use crate::lyrics::Lookup;
+    match crate::lyrics::http_agent().get(url).config().http_status_as_error(false).build().call() {
+        Ok(r) if r.status() == 200 => match r.into_body().with_config().limit(8 * 1024 * 1024).read_to_vec() {
+            Ok(b) => Lookup::Found(b),
+            Err(_) => Lookup::Failed,
+        },
+        Ok(r) if r.status() == 404 => Lookup::NotFound,
+        _ => Lookup::Failed,
+    }
+}
+
 fn read_embedded(track_path: &Path) -> Option<Vec<u8>> {
     let file = File::open(track_path).ok()?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
@@ -1204,5 +1255,51 @@ mod viz_sixel_tests {
         assert!(!is_windows_terminal_exe(r"C:\Windows\System32\conhost.exe"));
         assert!(!is_windows_terminal_exe(r"C:\x\NotWindowsTerminal.exe"));
         assert!(!is_windows_terminal_exe(""));
+    }
+}
+
+#[cfg(test)]
+mod server_cover_tests {
+    use super::*;
+    use crate::fake_http::{FakeServer, Req, Resp};
+
+    #[test]
+    fn a_remote_cover_comes_from_get_cover_art() {
+        let img = image::RgbImage::from_pixel(32, 32, image::Rgb([200, 40, 40]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(img.as_raw(), 32, 32, image::ExtendedColorType::Rgb8).unwrap();
+        let fake = FakeServer::start(move |r: &Req| match (r.path.as_str(), r.query.get("id").map(String::as_str)) {
+            ("/rest/getCoverArt", Some("al-1")) => Resp::ok(png.clone()),
+            _ => Resp::status(404),
+        });
+        let url = |id| format!("{}/rest/getCoverArt?id={id}&size=600", fake.url());
+        let dir = std::env::temp_dir().join(format!("keet_server_cover_{}", std::process::id()));
+        let get = |id| resolve_server_cover(&dir, id, &url(id), CoverSize::CLASSIC, false);
+        assert!(matches!(get("al-1"), crate::lyrics::Lookup::Found(_)));
+        assert!(matches!(get("none"), crate::lyrics::Lookup::NotFound));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_server_cover_is_kept_for_the_session_only() {
+        let img = image::RgbImage::from_pixel(32, 32, image::Rgb([40, 200, 40]));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(img.as_raw(), 32, 32, image::ExtendedColorType::Rgb8).unwrap();
+        let served = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let on = std::sync::Arc::clone(&served);
+        let fake = FakeServer::start(move |_: &Req| if on.load(std::sync::atomic::Ordering::SeqCst) { Resp::ok(png.clone()) } else { Resp::status(404) });
+        let dir = std::env::temp_dir().join(format!("keet_session_covers_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let url = format!("{}/rest/getCoverArt?id=al-1&size=600", fake.url());
+        let found = |s| matches!(resolve_server_cover(&dir, "0/al-1", &url, s, false), crate::lyrics::Lookup::Found(_));
+        assert!(found(CoverSize::CLASSIC));
+        // The server says no more; the session's copy still answers, at
+        // another theme's size too.
+        served.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert!(found(CoverSize::MINIMAL));
+        // Startup and quit empty it.
+        clear_session_covers(&dir);
+        assert!(!found(CoverSize::CLASSIC));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

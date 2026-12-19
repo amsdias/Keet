@@ -51,14 +51,15 @@ jobs:
             target: x86_64-unknown-linux-gnu
             bin: keet
             out: keet-${{ github.ref_name }}-linux-x86_64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            bin: keet
-            out: keet-${{ github.ref_name }}-macos-x86_64
+          # Both Macs in one job on one arm64 runner, which cross-builds x86_64:
+          # v2.2.0's release waited twice for an arm64 runner GitHub had none
+          # of, so a second macOS job is a second chance to be stuck.
           - os: macos-latest
             target: aarch64-apple-darwin
             bin: keet
             out: keet-${{ github.ref_name }}-macos-aarch64
+            extra_target: x86_64-apple-darwin
+            extra_out: keet-${{ github.ref_name }}-macos-x86_64
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             bin: keet.exe
@@ -71,7 +72,7 @@ jobs:
         uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
           toolchain: ${{ env.RUST_VERSION }}
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
 
       # Sync Cargo.toml version with the git tag (strip leading 'v')
       - name: Set version from tag (Linux/macOS)
@@ -115,6 +116,14 @@ jobs:
         run: |
           cd dist
           Compress-Archive -Path ${{ matrix.bin }},LICENSE,THIRD_PARTY_LICENSES -DestinationPath ${{ matrix.out }}.zip
+
+      - name: Build and compress the second macOS target
+        if: matrix.extra_target
+        run: |
+          cargo build --release --target ${{ matrix.extra_target }}
+          mkdir dist/extra
+          cp target/${{ matrix.extra_target }}/release/${{ matrix.bin }} LICENSE THIRD_PARTY_LICENSES dist/extra/
+          tar -czf dist/${{ matrix.extra_out }}.tar.gz -C dist/extra ${{ matrix.bin }} LICENSE THIRD_PARTY_LICENSES
 
       # Beside the zip, not instead of it: winget keeps a portable install on
       # the zip (it upgrades with the same kind of installer), new ones get the MSI.

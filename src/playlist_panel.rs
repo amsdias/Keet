@@ -287,8 +287,8 @@ mod tests {
 
     #[test]
     fn a_tree_without_the_keys_shows_no_cursor_even_after_it_shrank() {
-        let playlist: Vec<std::path::PathBuf> = (0..4).map(|i| format!("/A{i}/t.flac").into()).collect();
-        let mut ui = UiState::new(playlist.clone(), crate::metadata::MetadataCache::new(playlist.len()));
+        let playlist: Vec<crate::track::Track> = (0..4).map(|i| std::path::PathBuf::from(format!("/A{i}/t.flac")).into()).collect();
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(playlist.len()));
         ui.view_mode = crate::state::ViewMode::Playlist; // the tree is built while it shows
         crate::ui::poll_library_tree(&mut ui, &playlist);
         assert!(!ui.tree_rows.is_empty());

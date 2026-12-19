@@ -449,19 +449,45 @@ impl RateCaps {
 /// the note printed when nothing could be played.
 #[derive(Clone, Debug)]
 pub(crate) struct SkipError {
-    pub path: PathBuf,
+    pub track: crate::track::Track,
     pub reason: String,
 }
 
 impl SkipError {
     pub(crate) fn short(&self) -> String {
-        let name = self.path.file_name().map_or_else(|| self.path.display().to_string(), |n| n.to_string_lossy().into_owned());
-        format!("{name}: {}", self.reason)
+        format!("{}: {}", self.track.display_fallback(), self.reason)
     }
 
     pub(crate) fn full(&self) -> String {
-        format!("{}: {}", self.path.display(), self.reason)
+        match self.track.local_path() {
+            Some(p) => format!("{}: {}", p.display(), self.reason),
+            None => self.short(),
+        }
     }
+}
+
+/// How long after `↑` or `↓` main waits before it reopens the output for another
+/// track (exclusive mode). A change of an ASIO driver's clock holds Keet for a
+/// second or more (a Scarlett: 1 to 4 s): two quick presses were two of them,
+/// the first for a track already left. About as long as a double press takes,
+/// and counted from the press: most of it passes while the track opens.
+pub(crate) const SKIP_SETTLE: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// What main does when the wait before a rate change ends
+/// (`PlayerState::after_play_out`).
+#[derive(Debug, PartialEq)]
+pub(crate) enum AfterPlayOut {
+    /// The track heard has ended: the output is reopened under its title,
+    /// then the track the change is for starts.
+    Switch,
+    /// The track heard was left (`↑`, a seek past its end) or never sounded:
+    /// the track the change is for is shown, then the output reopened for it.
+    /// `again`: `↑` came once more since, for the one after it.
+    Leave { again: bool },
+    /// `↑`: this track, queued at the old rate, from its start.
+    Play(Pick),
+    /// Repeat-one: the track heard once more.
+    Repeat,
 }
 
 /// A track as main named it to the producer: its position in the playlist at
@@ -470,8 +496,37 @@ impl SkipError {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Pick {
     pub index: usize,
-    pub path: PathBuf,
+    pub track: crate::track::Track,
     pub gen: u64,
+}
+
+/// What the screen shows of a track (`PlayerState`'s fields of the same
+/// names): published when the track starts PLAYING, not when it opens.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TrackDetails {
+    pub sample_rate: u64,
+    pub dsd_rate: u32,
+    pub total_samples: u64,
+    pub channels: usize,
+    pub bits_per_sample: usize,
+    pub rg_gain_db: f32,
+}
+
+/// A track the producer has opened, waiting for its audio to be reached
+/// (`PlayerState::queue_track_start`, `promote_due`).
+#[derive(Clone, Debug)]
+pub(crate) struct TrackStart {
+    pub pick: Pick,
+    pub details: TrackDetails,
+    /// Main has not been told of this track (a producer's first track and a
+    /// reopen of the track on screen are not news).
+    pub announce: bool,
+    /// The `samples_played` (the shown track's clock) at which its first frame plays.
+    pub at: u64,
+    /// Its own clock at that frame: a seek or resume target, else 0.
+    pub clock_from: u64,
+    /// `drain_epoch` when queued: a drain since discarded its audio.
+    epoch: u64,
 }
 
 /// The producer's next-track question and main's answer.
@@ -481,14 +536,30 @@ enum NextSlot {
     Answered(Option<Pick>),
 }
 
+/// A source and the worker listing it.
+pub type SourceListing = (crate::track::Source, std::sync::mpsc::Receiver<Result<Vec<crate::track::Track>, String>>);
+
 pub struct PlayerState {
     // Control flags
     pub(crate) paused: AtomicBool,
     pub(crate) quit: AtomicBool,
     pub(crate) skip_next: AtomicBool,
+    /// When `↑` or `↓` was last pressed (`skip_settles_in`).
+    skip_pressed: Mutex<Option<std::time::Instant>>,
     pub(crate) skip_prev: AtomicBool,
     pub(crate) seek_request: AtomicI64,
     pub(crate) jump_to_track: AtomicI64,
+    /// Set while the producer's read waits on a server (a stream stalled).
+    pub(crate) net_waiting: std::sync::Arc<AtomicBool>,
+    /// Set while the producer waits for the ring to play down: it can queue
+    /// no more until then (`decode::wait_for_room`).
+    pub(crate) ring_fed: AtomicBool,
+    /// The output waits for a slow server to fill the ring (`player::Buffering`):
+    /// silence, the clock still, the ring untouched. Never the user's pause.
+    pub(crate) buffering: AtomicBool,
+    /// The producer stopped because the server went away: the track it was
+    /// on and where in it (see `set_server_lost`).
+    server_lost: Mutex<Option<(Pick, f64)>>,
 
     // Track info
     pub(crate) current_track: AtomicUsize,
@@ -496,12 +567,21 @@ pub struct PlayerState {
     pub(crate) sample_rate: AtomicU64,      // Source file sample rate
     pub(crate) output_rate: AtomicU64,      // Output stream sample rate
     pub(crate) total_samples: AtomicU64,    // Total samples in source file
-    pub(crate) samples_played: AtomicU64,   // Samples played (at output rate)
-    /// Frames of the PREVIOUS track still queued in the ring when this track's
-    /// clock was zeroed. The callback counts them into `samples_played` as they
-    /// play, so the clock subtracts them: the track's time starts at 0 when its
-    /// own first sample plays, not up to ~0.5 s early.
-    pub(crate) clock_preroll: AtomicU64,
+    pub(crate) samples_played: AtomicU64,   // Frames of the shown track played (at output rate)
+    /// Tracks opened whose audio has not been reached (`queue_track_start`):
+    /// the producer runs ~0.5 s ahead, and published at the open the title,
+    /// format and clock switched that early. Never touched by the callback.
+    pending_starts: Mutex<std::collections::VecDeque<TrackStart>>,
+    /// The track a rate change was asked for. Its own slot: written into
+    /// `producer_pick`, it stood in for the track shown while the tracks
+    /// before it were still pending (a short track before it never showed).
+    pub(crate) rate_change_to: Mutex<Option<Pick>>,
+    /// The track before that one played to its end: not left by `↑` or a
+    /// seek past its end, and not a file without audio.
+    pub(crate) rate_change_after_end: AtomicBool,
+    /// Counts the callback's drains (`take_drain_request`): a pending track
+    /// queued before one had its audio discarded and is never shown.
+    drain_epoch: AtomicU64,
     pub(crate) channels: AtomicUsize,
     pub(crate) bits_per_sample: AtomicUsize,
 
@@ -612,7 +692,7 @@ pub struct PlayerState {
     /// Files the producer found unplayable (would not open, or gave no
     /// audio), for the "next" line; and whether the track main shows as
     /// playing was one — the next report is then taken as named.
-    pub(crate) unplayable: Mutex<std::collections::HashSet<PathBuf>>,
+    pub(crate) unplayable: Mutex<std::collections::HashSet<crate::track::Track>>,
     pub(crate) shown_track_unplayable: AtomicBool,
     /// Some track has produced audio this session (set by the producer).
     pub(crate) produced_audio: AtomicBool,
@@ -713,16 +793,24 @@ impl PlayerState {
             paused: AtomicBool::new(false),
             quit: AtomicBool::new(false),
             skip_next: AtomicBool::new(false),
+            skip_pressed: Mutex::new(None),
             skip_prev: AtomicBool::new(false),
             seek_request: AtomicI64::new(0),
             jump_to_track: AtomicI64::new(-1),
+            net_waiting: std::sync::Arc::new(AtomicBool::new(false)),
+            server_lost: Mutex::new(None),
+            ring_fed: AtomicBool::new(false),
+            buffering: AtomicBool::new(false),
             current_track: AtomicUsize::new(0),
             total_tracks: AtomicUsize::new(0),
             sample_rate: AtomicU64::new(44100),
             output_rate: AtomicU64::new(44100),
             total_samples: AtomicU64::new(0),
             samples_played: AtomicU64::new(0),
-            clock_preroll: AtomicU64::new(0),
+            pending_starts: Mutex::new(std::collections::VecDeque::new()),
+            rate_change_to: Mutex::new(None),
+            rate_change_after_end: AtomicBool::new(false),
+            drain_epoch: AtomicU64::new(0),
             channels: AtomicUsize::new(2),
             bits_per_sample: AtomicUsize::new(16),
             producer_done: AtomicBool::new(false),
@@ -835,16 +923,60 @@ impl PlayerState {
         RepeatMode::from_u8(self.repeat_mode.load(Ordering::Relaxed))
     }
 
+    /// Whether the track heard plays again (repeat-one) instead of the one a
+    /// rate change was asked for: the producer has ended by then, main takes
+    /// the key. Only a track heard to its end, and not one `↑` has left since.
+    pub(crate) fn repeats_before_rate_change(&self) -> bool {
+        self.repeat_mode() == RepeatMode::One
+            && self.rate_change_after_end.load(Ordering::Relaxed)
+            && !self.skip_next.load(Ordering::Relaxed)
+    }
+
+    /// Main, once the wait before a rate change is over: what comes next.
+    /// The producer has ended, so the keys pressed since are taken here.
+    pub(crate) fn after_play_out(&self) -> AfterPlayOut {
+        let ended = self.rate_change_after_end.load(Ordering::Relaxed);
+        if self.take_skip_next() {
+            self.pending_track_after_heard().map_or(AfterPlayOut::Leave { again: !ended }, AfterPlayOut::Play)
+        } else if self.repeats_before_rate_change() {
+            AfterPlayOut::Repeat
+        } else if ended {
+            AfterPlayOut::Switch
+        } else {
+            AfterPlayOut::Leave { again: false }
+        }
+    }
+
     pub fn toggle_pause(&self) { self.paused.fetch_xor(true, Ordering::Relaxed); }
     /// Set the pause state outright. Media keys' Play and Pause mean a state,
     /// not a toggle: checking then toggling could invert a keypress landing
     /// in between (Play pausing).
     pub fn set_paused(&self, paused: bool) { self.paused.store(paused, Ordering::Relaxed); }
     pub fn is_paused(&self) -> bool { self.paused.load(Ordering::Relaxed) }
+    /// Whether the output plays nothing: paused, or buffering.
+    pub fn output_held(&self) -> bool { self.is_paused() || self.buffering.load(Ordering::Relaxed) }
     pub fn quit(&self) { self.quit.store(true, Ordering::Relaxed); }
     pub fn should_quit(&self) -> bool { self.quit.load(Ordering::Relaxed) }
-    pub fn next(&self) { self.skip_next.store(true, Ordering::Relaxed); }
-    pub fn prev(&self) { self.skip_prev.store(true, Ordering::Relaxed); }
+    pub fn next(&self) {
+        self.skip_next.store(true, Ordering::Relaxed);
+        self.note_skip();
+    }
+    /// Before the output is reopened for another track: how much longer to
+    /// wait for another `↑` or `↓`, which would leave that track too
+    /// (`SKIP_SETTLE` after the last one; None: no longer).
+    pub(crate) fn skip_settles_in(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let pressed = (*self.skip_pressed.lock().ok()?)?;
+        SKIP_SETTLE.checked_sub(now.saturating_duration_since(pressed)).filter(|left| !left.is_zero())
+    }
+    pub fn prev(&self) {
+        self.skip_prev.store(true, Ordering::Relaxed);
+        self.note_skip();
+    }
+    fn note_skip(&self) {
+        if let Ok(mut t) = self.skip_pressed.lock() {
+            *t = Some(std::time::Instant::now());
+        }
+    }
     pub fn jump_to(&self, index: usize) {
         self.jump_to_track.store(index as i64, Ordering::Relaxed);
     }
@@ -868,6 +1000,23 @@ impl PlayerState {
     /// Why the stream was last lost, once (recovery traces it).
     pub fn take_stream_loss(&self) -> &'static str {
         StreamLoss::name(self.stream_error_why.swap(0, Ordering::Relaxed))
+    }
+
+    /// The producer lost the server at `at` seconds into `pick` and stopped
+    /// there: not a broken track, a track to start again when it is back.
+    pub fn set_server_lost(&self, pick: Pick, at: f64) {
+        if let Ok(mut l) = self.server_lost.lock() {
+            *l = Some((pick, at));
+        }
+    }
+
+    pub fn take_server_lost(&self) -> Option<(Pick, f64)> {
+        self.server_lost.lock().ok().and_then(|mut l| l.take())
+    }
+
+    /// Whether the producer stopped on a lost server (not yet taken).
+    pub fn server_lost_pending(&self) -> bool {
+        self.server_lost.lock().is_ok_and(|l| l.is_some())
     }
 
     pub fn take_skip_next(&self) -> bool { self.skip_next.swap(false, Ordering::Relaxed) }
@@ -963,8 +1112,7 @@ impl PlayerState {
     pub fn time_secs(&self) -> f64 {
         let s = self
             .samples_played
-            .load(Ordering::Relaxed)
-            .saturating_sub(self.clock_preroll.load(Ordering::Relaxed)) as f64;
+            .load(Ordering::Relaxed) as f64;
         let r = self.output_rate.load(Ordering::Relaxed) as f64;
         if r > 0.0 { s / r } else { 0.0 }
     }
@@ -993,7 +1141,7 @@ impl PlayerState {
         self.dsd_rate.store(0, Ordering::Relaxed);
         self.total_samples.store(0, Ordering::Relaxed);
         self.samples_played.store(0, Ordering::Relaxed);
-        self.clock_preroll.store(0, Ordering::Relaxed);
+        self.clear_pending();
     }
 
     pub fn viz_mode(&self) -> VizMode {
@@ -1247,6 +1395,147 @@ impl PlayerState {
         self.viz_style.store(if cur == 0 { 1 } else { 0 }, Ordering::Relaxed);
     }
 
+    /// The consumer's one way to take a drain request (`reset_consumer_counter`):
+    /// true = discard the ring now. Counts the drain, so every track queued
+    /// before it — its audio discarded — is dropped unseen (`promote_due`).
+    pub(crate) fn take_drain_request(&self) -> bool {
+        // The epoch moves BEFORE the flag clears: the producer queues its next
+        // track once it sees the flag clear, and that track must land in the
+        // new epoch (bumped after, it was retired with the audio it follows).
+        // Safe as load-then-clear: the one consumer takes it, and whoever set
+        // it waits for it to clear before setting it again.
+        if !self.reset_consumer_counter.load(Ordering::Acquire) {
+            return false;
+        }
+        self.drain_epoch.fetch_add(1, Ordering::AcqRel);
+        self.reset_consumer_counter.store(false, Ordering::Release);
+        true
+    }
+
+    /// Producer: a track is open; its first frame plays after `queued_frames`
+    /// more frames of what is in the ring. With nothing ahead of it (a
+    /// producer's first track, a reopen after a drain) it is published at once;
+    /// otherwise when playback reaches it (`promote_due`).
+    pub(crate) fn queue_track_start(&self, pick: Pick, details: TrackDetails, announce: bool, queued_frames: u64, clock_from: u64) {
+        let Ok(mut pending) = self.pending_starts.lock() else { return };
+        // A drain asked for and not yet taken (it missed the producer's wait):
+        // everything in the ring goes, this track plays first after it.
+        let queued_frames = if self.reset_consumer_counter.load(Ordering::Acquire) {
+            pending.clear();
+            0
+        } else {
+            queued_frames
+        };
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        pending.retain(|s| s.epoch == epoch);
+        let at = self.samples_played.load(Ordering::Relaxed) + queued_frames;
+        let start = TrackStart { pick, details, announce, at, clock_from, epoch };
+        if pending.is_empty() && queued_frames == 0 {
+            self.start_shown(&start, &mut pending);
+        } else {
+            pending.push_back(start);
+        }
+    }
+
+    /// Main: publish the tracks whose first frame has played — every one that
+    /// is not news, and at most ONE that is (each goes through
+    /// `handle_transition`, which judges a report against the track shown).
+    /// Whether anything was published.
+    pub(crate) fn promote_due(&self) -> bool {
+        let Ok(mut pending) = self.pending_starts.lock() else { return false };
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        pending.retain(|s| s.epoch == epoch);
+        let mut any = false;
+        while pending.front().is_some_and(|s| self.samples_played.load(Ordering::Relaxed) >= s.at) {
+            let Some(start) = pending.pop_front() else { break };
+            self.start_shown(&start, &mut pending);
+            any = true;
+            if start.announce {
+                break;
+            }
+        }
+        any
+    }
+
+    /// `start` becomes the track shown: its clock starts at `clock_from` (one
+    /// atomic add: the callback counts concurrently), what is still pending is
+    /// rebased onto that clock, and its details are published.
+    fn start_shown(&self, start: &TrackStart, pending: &mut std::collections::VecDeque<TrackStart>) {
+        let shift = start.clock_from.wrapping_sub(start.at);
+        self.samples_played.fetch_add(shift, Ordering::Relaxed);
+        for s in pending.iter_mut() {
+            s.at = s.at.wrapping_add(shift);
+        }
+        let d = start.details;
+        self.sample_rate.store(d.sample_rate, Ordering::Relaxed);
+        self.dsd_rate.store(d.dsd_rate, Ordering::Relaxed);
+        self.total_samples.store(d.total_samples, Ordering::Relaxed);
+        self.channels.store(d.channels, Ordering::Relaxed);
+        self.bits_per_sample.store(d.bits_per_sample, Ordering::Relaxed);
+        self.rg_gain_db.store(d.rg_gain_db.to_bits(), Ordering::Relaxed);
+        self.track_info_ready.store(true, Ordering::Release);
+        // A reopen at a seek target is no news, but its clock moved: draw it.
+        self.note_remote_change();
+        if start.announce {
+            self.signal_next_track(&start.pick);
+        }
+    }
+
+    /// How long until the next pending track starts playing (the main loop
+    /// wakes then); None with nothing pending, or while the clock stands
+    /// still (paused, held, no stream): the gap would never shrink.
+    pub(crate) fn next_start_in(&self) -> Option<std::time::Duration> {
+        if self.output_held() || self.stream_error.load(Ordering::Relaxed) {
+            return None;
+        }
+        let pending = self.pending_starts.lock().ok()?;
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        let at = pending.iter().find(|s| s.epoch == epoch)?.at;
+        let rate = self.output_rate.load(Ordering::Relaxed);
+        if rate == 0 {
+            return None;
+        }
+        let left = at.saturating_sub(self.samples_played.load(Ordering::Relaxed));
+        Some(std::time::Duration::from_secs_f64(left as f64 / rate as f64))
+    }
+
+    /// The first track opened but not yet heard, if any.
+    pub(crate) fn pending_track(&self) -> Option<Pick> {
+        let pending = self.pending_starts.lock().ok()?;
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        pending.iter().find(|s| s.epoch == epoch).map(|s| s.pick.clone())
+    }
+
+    /// Where `↑` goes with tracks queued but not heard: the first of them that
+    /// is not the one heard again (a repeat-one pass, which `↑` leaves).
+    pub(crate) fn pending_track_after_heard(&self) -> Option<Pick> {
+        let heard = self.reported_pick();
+        let pending = self.pending_starts.lock().ok()?;
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        pending.iter().find(|s| s.epoch == epoch && Some(&s.pick) != heard.as_ref()).map(|s| s.pick.clone())
+    }
+
+    /// Forget every pending track (a new producer starts its own).
+    pub(crate) fn clear_pending(&self) {
+        if let Ok(mut pending) = self.pending_starts.lock() {
+            pending.clear();
+        }
+    }
+
+    /// Producer: a chained Ogg link added `frames` to its track: the pending
+    /// one (the last queued, the producer's own), else the one shown.
+    pub(crate) fn grow_track_total(&self, frames: u64) {
+        let Ok(mut pending) = self.pending_starts.lock() else { return };
+        let epoch = self.drain_epoch.load(Ordering::Acquire);
+        pending.retain(|s| s.epoch == epoch);
+        match pending.back_mut() {
+            Some(own) => own.details.total_samples += frames,
+            None => {
+                self.total_samples.fetch_add(frames, Ordering::Relaxed);
+            }
+        }
+    }
+
     pub fn signal_next_track(&self, pick: &Pick) {
         if let Ok(mut p) = self.producer_pick.lock() {
             *p = Some(pick.clone());
@@ -1258,9 +1547,9 @@ impl PlayerState {
     /// shows as playing (the producer's first, or one that opened but gave no
     /// audio) — never heard, so the report that follows is not checked
     /// against it.
-    pub(crate) fn mark_unplayable(&self, path: &std::path::Path, shown: bool) {
+    pub(crate) fn mark_unplayable(&self, track: &crate::track::Track, shown: bool) {
         if let Ok(mut u) = self.unplayable.lock() {
-            u.insert(path.to_path_buf());
+            u.insert(track.clone());
         }
         if shown {
             self.shown_track_unplayable.store(true, Ordering::Release);
@@ -1280,14 +1569,14 @@ impl PlayerState {
         }
     }
 
-    pub(crate) fn is_unplayable(&self, path: &std::path::Path) -> bool {
-        self.unplayable.lock().is_ok_and(|u| u.contains(path))
+    pub(crate) fn is_unplayable(&self, track: &crate::track::Track) -> bool {
+        self.unplayable.lock().is_ok_and(|u| u.contains(track))
     }
 
     /// Producer: `path` was skipped, for `reason` (shown by main).
-    pub(crate) fn report_skip_error(&self, path: &std::path::Path, reason: impl std::fmt::Display) {
+    pub(crate) fn report_skip_error(&self, track: &crate::track::Track, reason: impl std::fmt::Display) {
         if let Ok(mut err) = self.decode_error.lock() {
-            *err = Some(SkipError { path: path.to_path_buf(), reason: reason.to_string() });
+            *err = Some(SkipError { track: track.clone(), reason: reason.to_string() });
         }
     }
 
@@ -1321,6 +1610,22 @@ impl PlayerState {
         if let Ok(mut slot) = self.next_slot.lock() {
             *slot = NextSlot::Idle;
         }
+    }
+
+    /// Main, before a new producer starts: nothing the last one left is this
+    /// one's.
+    pub(crate) fn forget_last_producer(&self) {
+        // Its question about what comes next, and main's answer.
+        self.cancel_next_question();
+        // The tracks it queued.
+        self.clear_pending();
+        self.shown_track_unplayable.store(false, Ordering::Relaxed);
+        // Its hold on a lost server, and a rate change it asked for as `↓` or
+        // a jump was taken: main would join this producer for them, which
+        // plays on and then waits for main's answer to what comes next (the
+        // two wait for each other for good, the UI frozen).
+        self.take_server_lost();
+        self.rate_change_needed.store(false, Ordering::Relaxed);
     }
 
     /// Main: the producer's open question, if any.
@@ -1557,12 +1862,12 @@ pub struct UiState {
     pub cursor: usize,
     pub filtered_indices: Vec<usize>,
     pub current: usize,
-    pub source_paths: Vec<PathBuf>,
+    pub sources: Vec<crate::track::Source>,
     pub shuffle: bool,
     /// Playlist order snapshot taken when shuffle is toggled ON, so toggling it
     /// OFF can restore the real prior order (an M3U's curated order isn't
     /// reconstructible by sorting).
-    pub pre_shuffle_order: Option<Vec<PathBuf>>,
+    pub pre_shuffle_order: Option<Vec<crate::track::Track>>,
     pub repeat_mode: RepeatMode,
     pub enqueue_count: usize,
     pub status_message: Option<(String, Instant)>,
@@ -1613,8 +1918,8 @@ pub struct UiState {
     /// A pending bulk remove awaiting `[y/n]` confirmation: (label, playlist indices).
     /// Held as PATHS: the tag scan can re-sort the list while the prompt is up,
     /// and positions staged before that pointed at other tracks.
-    pub tree_pending_remove: Option<(String, Vec<PathBuf>)>,
-    pub removed_paths: std::collections::HashSet<PathBuf>,
+    pub tree_pending_remove: Option<(String, Vec<crate::track::Track>)>,
+    pub removed_paths: std::collections::HashSet<crate::track::Track>,
     /// Bumped by every playlist edit (`ui::reindex_and_restart_scan`, the
     /// one path they all take). The producer's picks carry the generation
     /// they were made at; a different one means the list moved under them.
@@ -1679,6 +1984,8 @@ pub struct UiState {
     pub output_opened_at: Option<Instant>,
     /// A rescan in progress on a worker thread (see `ui::poll_rescan`).
     pub rescan_receiver: Option<std::sync::mpsc::Receiver<crate::playlist::RescanResult>>,
+    /// A server source being listed on a worker thread (`ui::poll_source`).
+    pub source_receiver: Option<SourceListing>,
     /// The lyrics panel's first screen row, as the last frame drew it.
     pub lyrics_scroll: usize,
     /// Rows the user scrolled (w/s, the wheel) since the last frame, applied
@@ -1910,7 +2217,7 @@ impl UiState {
         self.viz_shown
     }
 
-    pub fn new(source_paths: Vec<PathBuf>, metadata_cache: std::sync::Arc<crate::metadata::MetadataCache>) -> Self {
+    pub fn new(sources: Vec<crate::track::Source>, metadata_cache: std::sync::Arc<crate::metadata::MetadataCache>) -> Self {
         Self {
             view_mode: ViewMode::Player,
             input_mode: InputMode::Normal,
@@ -1918,7 +2225,7 @@ impl UiState {
             cursor: 0,
             filtered_indices: Vec::new(),
             current: 0,
-            source_paths,
+            sources,
             shuffle: false,
             pre_shuffle_order: None,
             repeat_mode: RepeatMode::Off,
@@ -1964,6 +2271,7 @@ impl UiState {
             hq_resampler: false,
             lyrics_offsets: Default::default(),
             rescan_receiver: None,
+            source_receiver: None,
             recovery_retry_at: None,
             recovery_failures: 0,
             output_opened_at: None,
@@ -2327,19 +2635,172 @@ mod state_tests {
         assert_eq!(RateCaps { fixed: true, ..one }.locked_rate(), None);
     }
 
+    fn pick(index: usize) -> Pick {
+        Pick { index, track: std::path::PathBuf::from(format!("/t/{index}.flac")).into(), gen: 0 }
+    }
+
+    fn details(sample_rate: u64, total_samples: u64) -> TrackDetails {
+        TrackDetails { sample_rate, total_samples, dsd_rate: 0, channels: 2, bits_per_sample: 16, rg_gain_db: 0.0 }
+    }
+
     #[test]
-        fn clock_starts_when_the_tracks_own_audio_does() {
-        // 0.5 s of the previous track is still queued when this track's clock
-        // is zeroed; the clock must hold at 0 until those frames have played.
+    fn a_track_queued_with_nothing_ahead_is_published_at_once() {
         let st = PlayerState::new();
         st.output_rate.store(48_000, Ordering::Relaxed);
-        st.samples_played.store(0, Ordering::Relaxed);
-        st.clock_preroll.store(24_000, Ordering::Relaxed);
+        st.queue_track_start(pick(0), details(44_100, 441_000), false, 0, 0);
+        assert_eq!(st.sample_rate.load(Ordering::Relaxed), 44_100);
+        assert!(st.track_info_ready.load(Ordering::Relaxed));
+        assert_eq!(st.track_transition_count.load(Ordering::Acquire), 0, "a first track is not announced");
+    }
+
+    #[test]
+    fn nothing_is_promoted_before_its_frame() {
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.samples_played.store(96_000, Ordering::Relaxed); // 2 s into the shown track
+        st.queue_track_start(pick(1), details(96_000, 9_600), true, 24_000, 0); // starts 0.5 s from now
+        assert!(!st.promote_due());
+        assert_eq!(st.time_secs(), 2.0, "the shown track's clock runs on");
+        st.samples_played.fetch_add(24_000, Ordering::Relaxed);
+        assert!(st.promote_due());
+        assert_eq!(st.sample_rate.load(Ordering::Relaxed), 96_000);
         assert_eq!(st.time_secs(), 0.0);
-        st.samples_played.store(24_000, Ordering::Relaxed);
-        assert_eq!(st.time_secs(), 0.0);
-        st.samples_played.store(72_000, Ordering::Relaxed);
-        assert_eq!(st.time_secs(), 1.0);
+        assert_eq!(st.track_transition_count.load(Ordering::Acquire), 1);
+        assert_eq!(st.reported_pick().unwrap().index, 1);
+    }
+
+    #[test]
+    fn a_drain_drops_what_was_pending() {
+        let st = PlayerState::new();
+        st.queue_track_start(pick(1), details(44_100, 1), true, 24_000, 0);
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        assert!(st.take_drain_request());
+        st.samples_played.fetch_add(48_000, Ordering::Relaxed);
+        assert!(!st.promote_due(), "its audio was discarded: never shown");
+        assert!(st.pending_track().is_none());
+    }
+
+    #[test]
+    fn one_announced_track_is_promoted_per_call() {
+        let st = PlayerState::new();
+        st.queue_track_start(pick(1), details(44_100, 1), true, 100, 0);
+        st.queue_track_start(pick(2), details(44_100, 1), true, 200, 0);
+        st.samples_played.fetch_add(1_000, Ordering::Relaxed);
+        assert!(st.promote_due());
+        assert_eq!(st.reported_pick().unwrap().index, 1);
+        assert_eq!(st.samples_played.load(Ordering::Relaxed), 900, "1000 heard, 100 of them the last track's");
+        assert!(st.promote_due());
+        assert_eq!(st.reported_pick().unwrap().index, 2);
+        assert_eq!(st.samples_played.load(Ordering::Relaxed), 800, "the second was rebased with the first: 100 more of track 1");
+    }
+
+    #[test]
+    fn a_reopen_starts_at_its_target() {
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.queue_track_start(pick(0), details(48_000, 480_000), false, 0, 48_000 * 3);
+        assert_eq!(st.time_secs(), 3.0);
+    }
+
+    #[test]
+    fn the_next_start_is_known_and_a_chained_link_grows_the_pending_track() {
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.queue_track_start(pick(0), details(48_000, 1_000), false, 0, 0);
+        st.queue_track_start(pick(1), details(48_000, 1_000), true, 24_000, 0);
+        assert_eq!(st.next_start_in(), Some(std::time::Duration::from_millis(500)));
+        st.grow_track_total(500);
+        assert_eq!(st.total_samples.load(Ordering::Relaxed), 1_000, "the shown track is not the one that grew");
+        st.samples_played.fetch_add(24_000, Ordering::Relaxed);
+        assert!(st.promote_due());
+        assert_eq!(st.total_samples.load(Ordering::Relaxed), 1_500);
+        st.grow_track_total(500);
+        assert_eq!(st.total_samples.load(Ordering::Relaxed), 2_000, "nothing pending: the shown track grows");
+        assert_eq!(st.next_start_in(), None);
+    }
+
+    #[test]
+    fn a_track_queued_before_a_late_drain_survives_it() {
+        // A reopen whose drain the callback has not taken yet (it missed
+        // await_consumer_drain's bound): what was pending is stale, and the
+        // reopened track starts right after the drain. Queued behind the stale
+        // ones, it went with them when the drain came.
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.queue_track_start(pick(0), details(48_000, 1_000), false, 0, 0);
+        st.queue_track_start(pick(1), details(48_000, 1_000), true, 24_000, 0);
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        st.queue_track_start(pick(2), details(48_000, 1_000), true, 30_000, 0);
+        assert!(st.take_drain_request());
+        assert_eq!(st.reported_pick().map(|p| p.index), Some(2), "shown once the drain is due");
+        assert!(st.pending_track().is_none());
+    }
+
+    #[test]
+    fn a_still_clock_wakes_nobody_for_the_next_start() {
+        // Paused (or held, or a dead stream) 3 ms before the next track: the
+        // gap never shrinks, and waking at it spun the loop for the whole pause.
+        let st = PlayerState::new();
+        st.output_rate.store(48_000, Ordering::Relaxed);
+        st.queue_track_start(pick(0), details(48_000, 1_000), false, 0, 0);
+        st.queue_track_start(pick(1), details(48_000, 1_000), true, 144, 0);
+        assert!(st.next_start_in().is_some());
+        st.paused.store(true, Ordering::Relaxed);
+        assert_eq!(st.next_start_in(), None, "paused");
+        st.paused.store(false, Ordering::Relaxed);
+        st.buffering.store(true, Ordering::Relaxed);
+        assert_eq!(st.next_start_in(), None, "buffering");
+        st.buffering.store(false, Ordering::Relaxed);
+        st.stream_error.store(true, Ordering::Relaxed);
+        assert_eq!(st.next_start_in(), None, "no stream");
+    }
+
+    /// `↑` and a clock change: main waits a moment for another `↑`, which
+    /// would leave the track before its output opened.
+    #[test]
+    fn an_output_switch_waits_a_moment_after_the_last_next() {
+        let st = PlayerState::new();
+        let now = std::time::Instant::now();
+        assert_eq!(st.skip_settles_in(now), None, "nobody pressed it: switch at once");
+        st.next();
+        let now = std::time::Instant::now();
+        let left = st.skip_settles_in(now).expect("just pressed");
+        assert!(left <= SKIP_SETTLE, "{left:?}");
+        assert!(st.skip_settles_in(now + SKIP_SETTLE / 2).is_some_and(|l| l < left), "it runs down");
+        assert_eq!(st.skip_settles_in(now + SKIP_SETTLE), None, "over");
+        // Taken (the track was left): the wait is for the one after it.
+        assert!(st.take_skip_next());
+        assert!(st.skip_settles_in(now).is_some());
+    }
+
+    /// Two quick `↓` were two clock changes as two `↑` were. A jump names
+    /// its track: nothing to wait for.
+    #[test]
+    fn an_output_switch_waits_a_moment_after_a_skip_back_too() {
+        let st = PlayerState::new();
+        st.jump_to(3);
+        assert_eq!(st.skip_settles_in(std::time::Instant::now()), None, "a jump switches at once");
+        st.prev();
+        let now = std::time::Instant::now();
+        assert!(st.skip_settles_in(now).is_some(), "the first of two presses opened the output");
+        assert_eq!(st.skip_settles_in(now + SKIP_SETTLE), None, "over");
+    }
+
+    /// A rate change asked for just before `↓` or a jump is not the new
+    /// producer's: taken as its own, main joined it while it played on, and
+    /// the screen and every key, `q` too, froze for good.
+    #[test]
+    fn nothing_the_last_producer_left_is_the_next_ones() {
+        let st = PlayerState::new();
+        st.rate_change_needed.store(true, Ordering::Relaxed);
+        st.shown_track_unplayable.store(true, Ordering::Relaxed);
+        st.set_server_lost(pick(0), 1.0);
+        st.ask_next(pick(0));
+        st.forget_last_producer();
+        assert!(!st.rate_change_needed.load(Ordering::Relaxed), "the rate change went with its producer");
+        assert!(!st.shown_track_unplayable.load(Ordering::Relaxed));
+        assert!(!st.server_lost_pending());
+        assert!(st.next_question().is_none());
     }
 
     #[test]
@@ -2351,7 +2812,7 @@ mod state_tests {
         st.output_rate.store(88_200, Ordering::Relaxed);
         st.total_samples.store(88_200 * 3, Ordering::Relaxed);
         st.samples_played.store(88_200 * 3, Ordering::Relaxed);
-        st.clock_preroll.store(4_410, Ordering::Relaxed);
+        st.queue_track_start(pick(1), details(88_200, 1), true, 4_410, 0);
         st.dsd_rate.store(2_822_400, Ordering::Relaxed);
         assert!(st.track_format_known());
         st.forget_track_format();
@@ -2359,6 +2820,7 @@ mod state_tests {
         assert_eq!((st.time_secs(), st.total_secs()), (0.0, 0.0));
         assert_eq!(st.dsd_rate.load(Ordering::Relaxed), 0);
         assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200, "the output is the device's, not the track's");
+        assert!(st.pending_track().is_none(), "nor a track queued after it");
     }
 
     #[test]

@@ -59,6 +59,12 @@ mod playlist_panel;
 mod lyrics_panel;
 mod tab_panel;
 mod welcome;
+mod track;
+mod subsonic;
+mod remote_reader;
+mod catalog;
+#[cfg(test)]
+mod fake_http;
 #[cfg(target_os = "windows")]
 mod wasapi_out;
 #[cfg(target_os = "windows")]
@@ -69,7 +75,6 @@ mod wasapi_logic;
 
 use std::env;
 use std::io::{self, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -157,7 +162,7 @@ fn open_startup_output(
     host: &cpal::Host,
     mut device: cpal::Device,
     mut exclusive: bool,
-    first_track: &std::path::Path,
+    first_track: &crate::track::Track,
     current_output_rate: u32,
     state: &Arc<PlayerState>,
     restore: &mut audio::DeviceRestore,
@@ -410,19 +415,102 @@ fn install_panic_hook() {
 /// canonical path, shuffled if asked. One unreadable source among several is
 /// skipped with a warning (returned, for the status line: printed to stderr
 /// the first frame would wipe it); a lone one is an error.
-fn load_initial_playlist(source_paths: &[PathBuf], shuffle: bool)
-    -> Result<(Vec<PathBuf>, Option<String>), Box<dyn std::error::Error>>
+/// A resumed session's sources: those still there, the local paths missing
+/// (an unplugged drive), and a note for each server no longer configured.
+fn saved_sources(
+    saved: &[String],
+    names: &crate::track::ServerNames,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> (Vec<crate::track::Source>, Vec<String>, Vec<String>) {
+    let (mut sources, mut missing, mut gone) = (Vec::new(), Vec::new(), Vec::new());
+    for key in saved {
+        match crate::track::Source::from_key(key, names) {
+            // Local sources are saved as absolute paths, so `name:` read as
+            // a path is a server that is no longer configured.
+            crate::track::Source::Local(_) if crate::track::names_a_server(key) => {
+                gone.push(format!("{}: not in config.json", key.strip_suffix(':').unwrap_or(key)));
+            }
+            crate::track::Source::Local(p) if !exists(&p) => missing.push(p.display().to_string()),
+            src => sources.push(src),
+        }
+    }
+    (sources, missing, gone)
+}
+
+/// Where a resumed session starts: the saved track's place in the list and
+/// `position`, or the top of the list and 0 when it is no longer there.
+fn resume_start(
+    playlist: &[crate::track::Track],
+    saved: &str,
+    names: &crate::track::ServerNames,
+    position: i64,
+) -> (usize, i64) {
+    crate::track::Track::from_key(saved, names)
+        .and_then(|t| playlist.iter().position(|p| *p == t))
+        .map_or((0, 0), |i| (i, position))
+}
+
+/// `load_source` for a server source at startup: still listing after a
+/// second, it says so (on the user's screen: the alternate screen is not
+/// entered yet), once.
+fn load_server_source(src: &crate::track::Source) -> Result<Vec<crate::track::Track>, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = src.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(playlist::load_source(&job, false));
+    });
+    match rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(result) => result,
+        Err(_) => {
+            let key = src.key(&crate::track::server_names());
+            eprintln!("listing {}…", key.strip_suffix(':').unwrap_or(&key));
+            rx.recv().unwrap_or_else(|_| Err(format!("{key}: listing failed")))
+        }
+    }
+}
+
+/// `--list-servers`: each configured server, reached or not, and its
+/// playlists. Never the password, nor a request URL (they carry the token).
+fn list_servers(servers: &[config::ServerConfig]) {
+    if servers.is_empty() {
+        println!("No servers in config.json (\"servers\": [{{\"name\", \"url\", \"user\", \"password\"}}]).");
+        return;
+    }
+    for server in servers {
+        let client = subsonic::Client::new(server);
+        let found = client.ping().and_then(|()| client.playlists());
+        match found {
+            Ok(lists) => {
+                let names: Vec<String> = lists.into_iter().map(|(_, n)| ansi::sanitize_display(&n)).collect();
+                println!("{}  {}  {} playlists{}{}", server.name, subsonic::shown_url(&server.url), names.len(),
+                    if names.is_empty() { "" } else { ": " }, names.join(", "));
+            }
+            Err(e) => println!("{}  {}  {e}", server.name, subsonic::shown_url(&server.url)),
+        }
+    }
+}
+
+fn load_initial_playlist(source_paths: &[crate::track::Source], shuffle: bool)
+    -> Result<(Vec<crate::track::Track>, Option<String>), Box<dyn std::error::Error>>
 {
     let mut combined = Vec::new();
     let mut skipped = Vec::new();
     for src in source_paths {
-        match build_playlist(src, false) {
+        let Some(path) = src.local() else {
+            match load_server_source(src) {
+                Ok(tracks) => combined.extend(tracks),
+                Err(e) if source_paths.len() == 1 => return Err(e.into()),
+                Err(e) => skipped.push(e),
+            }
+            continue;
+        };
+        match build_playlist(path, false) {
             Ok(tracks) => combined.extend(tracks),
             Err(e) => {
                 if source_paths.len() == 1 {
-                    return Err(format!("{e}: {}", src.display()).into());
+                    return Err(format!("{e}: {}", path.display()).into());
                 }
-                skipped.push(format!("{}: {}", src.display(), e));
+                skipped.push(format!("{}: {}", path.display(), e));
             }
         }
     }
@@ -431,10 +519,7 @@ fn load_initial_playlist(source_paths: &[PathBuf], shuffle: bool)
     }
     // Deduplicate by canonical path
     let mut seen = std::collections::HashSet::new();
-    combined.retain(|p| {
-        let key = std::fs::canonicalize(p).unwrap_or_else(|_| p.clone());
-        seen.insert(key)
-    });
+    combined.retain(|t| seen.insert(crate::playlist::canonical(t)));
     if shuffle { shuffle_list(&mut combined); }
     let note = (!skipped.is_empty()).then(|| format!("skipped {}", skipped.join("; ")));
     Ok((combined, note))
@@ -634,7 +719,7 @@ const OUTPUT_PROVEN_AFTER: Duration = Duration::from_secs(5);
 /// 1, 2, 4, then 8 s. Each attempt opens (and in exclusive mode can probe) a
 /// device on the UI thread; a fixed second would hammer a device that stays
 /// unavailable and stall the UI each time.
-fn recovery_backoff(failures: u32) -> Duration {
+pub(crate) fn recovery_backoff(failures: u32) -> Duration {
     Duration::from_secs(1 << failures.min(3))
 }
 
@@ -744,9 +829,11 @@ fn spawn_tab_worker(ui: &mut state::UiState, path: std::path::PathBuf, title: Op
 /// Kick off the lyrics loader on a background thread and install its receiver on `ui`.
 /// Reads embedded tags from the file if not already cached, then falls back to LRCLIB.
 /// The main thread never blocks on disk or HTTP.
-fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: Option<u32>) {
+fn spawn_lyrics_worker(ui: &mut state::UiState, track: crate::track::Track, dur: Option<u32>) {
     // A manual sync fix belongs to the track it was made for, and is kept.
-    ui.lyrics_offset = ui.lyrics_offsets.get(&path);
+    ui.lyrics_offset = ui.lyrics_offsets.get(&track);
+    // A server track has no file: no `.lrc` beside it, no tags to read here.
+    let path: Option<std::path::PathBuf> = track.local_path().map(std::path::Path::to_path_buf);
     // Bump the generation first, whatever comes next; each worker snapshots
     // it and bails out of the slow LRCLIB fetch if the user has skipped to
     // another track in the meantime (a backlog of blocked HTTP threads
@@ -765,7 +852,7 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: O
             // The same lyrics in the file (tools write both) change nothing:
             // taken, they reset a view the user had already scrolled.
             // Compared parsed: header tags or spaces at line ends are no change.
-            let answer = match lyrics::read_sidecar(&path) {
+            let answer = match path.as_deref().and_then(lyrics::read_sidecar) {
                 Some(text) if !lyrics::same_lyrics(&text, &l) => lyrics::LyricsAnswer::Found(lyrics::parse_lyrics(&text), lyrics::LyricsSource::File),
                 _ => lyrics::LyricsAnswer::Missing,
             };
@@ -786,14 +873,14 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: O
         use lyrics::{Lookup, LyricsAnswer, LyricsSource};
         // The file beside the track first: it wins, and the tag read below
         // (slow on a share) is then not needed.
-        if let Some(text) = lyrics::read_sidecar(&path) {
+        if let Some(text) = path.as_deref().and_then(lyrics::read_sidecar) {
             let _ = tx.send(LyricsAnswer::Found(lyrics::parse_lyrics(&text), LyricsSource::File));
             return;
         }
         let (artist, title, embedded) = if cached_artist.is_some() || cached_title.is_some() {
-            (cached_artist, cached_title, metadata::read_lyrics(&path))
+            (cached_artist, cached_title, path.as_deref().and_then(metadata::read_lyrics))
         } else {
-            metadata::read_artist_title_lyrics(&path)
+            path.as_deref().map_or((None, None, None), metadata::read_artist_title_lyrics)
         };
         let current = || gen_ref.load(std::sync::atomic::Ordering::Relaxed) == gen_snap;
         let found = |s: &str| LyricsAnswer::Found(lyrics::parse_lyrics(s), LyricsSource::Lrclib);
@@ -802,16 +889,7 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: O
         } else if let (Some(a), Some(t)) = (artist, title) {
             // Asked once more after a wait when busy or failed; the wait ends
             // early if the track changes.
-            let wait = |d: std::time::Duration| {
-                let until = std::time::Instant::now() + d;
-                while std::time::Instant::now() < until {
-                    if !current() {
-                        return false;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-                }
-                current()
-            };
+            let wait = |d: std::time::Duration| lyrics::wait_while_current(d, current);
             let disk = lyrics::LyricsDisk::in_config();
             // Skip the network round-trip if a newer request has already
             // been issued (what is already known is still read).
@@ -819,14 +897,19 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: O
             // from the caches put back a `.lrc` the user had deleted.
             let fresh = std::cell::Cell::new(false);
             let fetch = || {
-                let r = if current() { lyrics::fetch_lrclib(&a, &t, dur) } else { Lookup::Failed };
+                // Not before the track has played a moment (ONLINE_DELAY).
+                let r = if lyrics::wait_while_current(lyrics::ONLINE_DELAY, current) {
+                    lyrics::fetch_lrclib(&a, &t, dur)
+                } else {
+                    Lookup::Failed
+                };
                 fresh.set(matches!(r, Lookup::Found(_)));
                 r
             };
             match lyrics::lookup_lrclib(&net_cache, disk.as_ref(), (&a, &t, dur), fetch, wait) {
                 Lookup::Found(text) => {
-                    if save_lrc && fresh.get() {
-                        lyrics::save_sidecar(&path, &text);
+                    if let Some(p) = path.as_deref().filter(|_| save_lrc && fresh.get()) {
+                        lyrics::save_sidecar(p, &text);
                     }
                     found(&text)
                 }
@@ -844,7 +927,7 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, path: std::path::PathBuf, dur: O
 /// Kick off the album-cover loader on a background thread. Tries embedded,
 /// sidecar, on-disk cache, then iTunes Search (saving result back to cache).
 /// Exits early (before HTTP) if a newer track has been selected.
-fn spawn_cover_worker(ui: &mut state::UiState, path: std::path::PathBuf, size: cover::CoverSize) {
+fn spawn_cover_worker(ui: &mut state::UiState, track: crate::track::Track, size: cover::CoverSize) {
     // Any older worker is out of date, whatever comes next.
     let gen_snap = ui.cover_gen.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if !ui.cover_enabled {
@@ -863,29 +946,40 @@ fn spawn_cover_worker(ui: &mut state::UiState, path: std::path::PathBuf, size: c
     let os_art = ui.os_art;
     std::thread::spawn(move || {
         // Local sources are cheap — always try them regardless of generation.
-        let local = cover::resolve_local(
-            &path,
+        let local = track.local_path().and_then(|path| cover::resolve_local(
+            path,
             cached_artist.as_deref(),
             cached_album.as_deref(),
             size,
             os_art,
-        );
+        ));
         if let Some(img) = local {
             let _ = tx.send(Some(img));
             return;
         }
-        // Remote fetch is slow (HTTP) — skip if user has already skipped past this track.
-        if gen_ref.load(std::sync::atomic::Ordering::Relaxed) != gen_snap {
-            let _ = tx.send(None);
-            return;
+        // A server's song: its cover is the server's, if it has one.
+        if let crate::track::Track::Remote(r) = &track {
+            let cover = crate::catalog::song(r)
+                .and_then(|song| song.cover_art)
+                .zip(crate::catalog::client(r.server))
+                .map(|(id, client)| (format!("{}/{id}", r.server.0), client.cover_url(&id, 600)));
+            if let (Some((key, url)), Some(dir)) = (cover, cover::session_covers_dir()) {
+                if let lyrics::Lookup::Found(img) = cover::resolve_server_cover(&dir, &key, &url, size, os_art) {
+                    let _ = tx.send(Some(img));
+                    return;
+                }
+            }
         }
+        // iTunes only once the track has played a moment (ONLINE_DELAY), and
+        // not for a track skipped past meanwhile.
+        let current = || gen_ref.load(std::sync::atomic::Ordering::Relaxed) == gen_snap;
         // A found cover lands in the on-disk cache (resolve_local above);
         // what is remembered here is an album iTunes does not have, so it is
         // not searched for again on every play.
         let remote = match (cached_artist, cached_album) {
             (Some(a), Some(al)) => {
                 let key = format!("{a}\0{al}");
-                if misses.known(&key).is_some() {
+                if misses.known(&key).is_some() || !lyrics::wait_while_current(lyrics::ONLINE_DELAY, current) {
                     None
                 } else {
                     match cover::resolve_remote(&a, &al, size, os_art) {
@@ -986,7 +1080,7 @@ fn should_log_crash(info: &str) -> bool {
 
 fn build_resume_state(
     ui: &state::UiState,
-    playlist: &[std::path::PathBuf],
+    playlist: &[crate::track::Track],
     player_state: &state::PlayerState,
     eq_presets: &[eq::EqPreset],
     fx_presets: &[effects::EffectsPreset],
@@ -1004,9 +1098,11 @@ fn build_resume_state(
     // Keet never changes its working directory, so this is the folder typed.
     let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned();
     ResumeState {
-        source_paths: ui.source_paths.iter().map(|p| abs(p)).collect(),
+        source_paths: ui.sources.iter()
+            .map(|s| s.local().map_or_else(|| s.key(&crate::track::server_names()), abs))
+            .collect(),
         track_path: playlist.get(ui.current)
-            .map(|p| abs(p))
+            .map(|t| t.local_path().map_or_else(|| t.saved_key(), abs))
             .unwrap_or_default(),
         position_secs: player_state.time_secs(),
         shuffle: ui.shuffle,
@@ -1264,6 +1360,22 @@ fn pin_large_allocations() {
     }
 }
 
+/// Hand memory freed after a big job back to the system. glibc keeps what a
+/// thread frees in that thread's arena: a server listing parses on 4 threads,
+/// and on Linux the process stayed ~25 MB larger than on Windows after it.
+pub(crate) fn release_freed_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: a plain glibc call; it locks each arena itself.
+        unsafe {
+            malloc_trim(0);
+        }
+    }
+}
+
 fn main() {
     pin_large_allocations();
     if let Err(e) = run() {
@@ -1284,6 +1396,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     install_panic_hook();
+    // Server covers are kept for one run: a crash's leftovers go now.
+    if let Some(dir) = cover::session_covers_dir() {
+        cover::clear_session_covers(&dir);
+    }
 
     let args: Vec<String> = env::args().collect();
 
@@ -1313,11 +1429,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("Unknown theme '{}' (expected: classic, minimal, hifi)", name);
     }
 
+    // Persistent user preferences (config.json) — applies on every launch.
+    // Read before the sources: `home:` is a source only once `home` is a
+    // configured server.
+    let app_config = config::load();
+    crate::track::set_server_names(crate::track::ServerNames::from(&app_config.servers[..]));
+    catalog::set_servers(app_config.servers.iter().map(subsonic::Client::new).collect());
+    let names = crate::track::server_names();
+    if opts.list_servers {
+        list_servers(&app_config.servers);
+        return Ok(());
+    }
     // Loaded once and reused for the volume/EQ/device restore further down.
     let resume_state_loaded = if opts.resume { load_state() } else { None };
     // Saved sources gone from disk: said on the status line once the UI runs
     // (stderr printed here is wiped by the first frame).
     let mut missing_saved: Vec<String> = Vec::new();
+    // Saved server sources whose server is no longer configured.
+    let mut gone_servers: Vec<String> = Vec::new();
     // The picker comes up with no session, and when none of the session's
     // sources is on disk (a drive unplugged, or a relative path saved by an
     // older Keet and resumed from another folder, as a Start menu shortcut
@@ -1325,15 +1454,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut picked = false;
     let (source_paths, shuffle, repeat_mode) = if opts.resume {
         let resumed = resume_state_loaded.as_ref().and_then(|rs| {
-            let paths: Vec<PathBuf> = rs.source_paths.iter()
-                .filter_map(|s| {
-                    let p = PathBuf::from(s);
-                    if p.exists() { Some(p) } else {
-                        missing_saved.push(s.clone());
-                        None
-                    }
-                })
-                .collect();
+            let (paths, missing, gone) = saved_sources(&rs.source_paths, &names, |p| p.exists());
+            missing_saved = missing;
+            gone_servers = gone;
             if paths.is_empty() { return None; }
             let rm = match rs.repeat_mode.as_deref() {
                 Some("one") => state::RepeatMode::One,
@@ -1352,20 +1475,24 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
                 // The configured theme colours the screen (the session's
                 // theme is restored later, with its other settings).
                 let kind = opts.theme
-                    .or_else(|| config::load().theme.as_deref().and_then(theme::ThemeKind::from_str))
+                    .or_else(|| app_config.theme.as_deref().and_then(theme::ThemeKind::from_str))
                     .unwrap_or(theme::ThemeKind::Classic);
                 // Typed --shuffle / --repeat apply to the folder chosen here
                 // too (they were dropped). Quitting the screen is a choice,
                 // not an error: no usage text, exit code 0.
                 match ui::run_first_launch_picker(kind) {
-                    Some(p) => (vec![p], opts.shuffle, if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off }),
+                    Some(p) => (vec![p.into()], opts.shuffle, if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off }),
                     None => return Ok(()),
                 }
             }
         }
     } else {
         let repeat = if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off };
-        (opts.sources.clone(), opts.shuffle, repeat)
+        // A path that is not valid UTF-8 cannot spell a server name.
+        let sources = opts.sources.iter()
+            .map(|p| p.to_str().map_or_else(|| p.clone().into(), |t| crate::track::parse_source(t, &names)))
+            .collect::<Vec<crate::track::Source>>();
+        (sources, opts.shuffle, repeat)
     };
     let hq_resampler = opts.hq_resampler;
     let eq_arg = opts.eq.clone();
@@ -1380,13 +1507,13 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         && !(term::no_color()
             && matches!(cover::detect_protocol(), cover::GraphicsProtocol::HalfBlock));
     let theme_arg: Option<theme::ThemeKind> = opts.theme;
-    // Persistent user preferences (config.json) — applies on every launch.
-    let app_config = config::load();
     // DSD conversion settings, before anything decodes (the metadata scan,
     // the producer, the tab panel's onset decode all make DSD decoders).
     dsd::decoder::set_pcm_settings(app_config.dsd_pcm_rate(), app_config.dsd_filter(), app_config.dsd_gain_db());
 
     let (playlist, skipped_sources) = load_initial_playlist(&source_paths, shuffle)?;
+    // (index, 1) where the saved track is, (0, 0) when it is gone.
+    let resume_at = resume_state_loaded.as_ref().map(|rs| resume_start(&playlist, &rs.track_path, &names, 1));
     let state = Arc::new(PlayerState::new());
     state.downmix.store(app_config.downmix.unwrap_or(false), Ordering::Relaxed);
     state.total_tracks.store(playlist.len(), Ordering::Relaxed);
@@ -1429,7 +1556,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         .as_ref()
         .map_or(0, |rs| apply_resume_state(&state, rs, &eq_presets, &fx_presets, &cf_presets));
     // A folder from the picker does not start at the old session's place.
-    let resume_position = if picked { 0 } else { resume_position };
+    // Not in the list any more (a deleted file, a song gone from its
+    // server): the list plays from the top, not at the saved position in
+    // another track.
+    let resume_position = if picked || resume_at.is_some_and(|(_, found)| found == 0) { 0 } else { resume_position };
     // Resolve the launch theme: --theme flag → config.json default → resumed
     // last-session theme → Classic. The config default applies on every launch
     // (including with explicit source paths), unlike the resume theme.
@@ -1514,6 +1644,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // with set_status_for each replaced the one before.
     if !missing_saved.is_empty() {
         ui.queue_notice(format!("saved source not found: {}", missing_saved.join("; ")), Duration::from_secs(10));
+    }
+    if !gone_servers.is_empty() {
+        ui.queue_notice(format!("skipped {}", gone_servers.join("; ")), Duration::from_secs(10));
     }
     if let Some(note) = skipped_sources {
         ui.queue_notice(note, Duration::from_secs(10));
@@ -1649,10 +1782,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     arm_auto_sort(&mut ui);
 
     // Set starting track for resume
-    if let Some(ref rs) = resume_state_loaded {
-        if let Some(idx) = playlist.iter().position(|p| p.to_string_lossy() == rs.track_path.as_str()) {
-            ui.current = idx;
-        }
+    if let Some((idx, _)) = resume_at {
+        ui.current = idx;
     }
 
     // --- Persistent audio setup (created once, reused across all tracks) ---
@@ -1751,6 +1882,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // done (and taken) by the quit key, which silences the stream first; this
     // covers the rarer exits, most of which have already dropped the stream.
     player.release_output();
+    if let Some(dir) = cover::session_covers_dir() {
+        cover::clear_session_covers(&dir);
+    }
 
     // Exit immediately — implicit drops of cpal::Stream (ALSA backend) and
     // souvlaki::MediaControls (D-Bus) can block indefinitely on Linux, hanging
@@ -1795,6 +1929,29 @@ fn exclusive_start<D>(
 #[cfg(test)]
 mod main_tests {
     use super::*;
+    use crate::track::{RemoteTrack, ServerId, ServerNames, Source, Track};
+
+    fn home() -> ServerNames {
+        ServerNames(vec!["home".into()])
+    }
+
+    #[test]
+    fn resume_on_a_removed_server_is_a_skipped_source() {
+        let saved = ["gone:".to_string(), "gone:Mix".into(), "/m".into(), "/unplugged".into(), "home:".into()];
+        let (sources, missing, notes) = saved_sources(&saved, &home(), |p| p != std::path::Path::new("/unplugged"));
+        assert_eq!(sources, [Source::Local("/m".into()), Source::Server(ServerId(0))]);
+        assert_eq!(missing, ["/unplugged"]);
+        assert_eq!(notes, ["gone: not in config.json", "gone:Mix: not in config.json"]);
+    }
+
+    #[test]
+    fn resume_on_a_missing_song_starts_at_the_top() {
+        let song = |id: &str| Track::Remote(RemoteTrack { server: ServerId(0), id: id.into(), suffix: "flac".into() });
+        let playlist = [song("a"), song("b")];
+        assert_eq!(resume_start(&playlist, "keet-remote:home:b", &home(), 42), (1, 42));
+        assert_eq!(resume_start(&playlist, "keet-remote:home:zzz", &home(), 42), (0, 0), "not its position in another song");
+        assert_eq!(resume_start(&[Track::Local("/a.flac".into())], "/gone.flac", &home(), 42), (0, 0));
+    }
 
     #[test]
     fn a_resumed_exclusive_session_opens_its_saved_device_not_the_default() {
@@ -1845,7 +2002,7 @@ mod main_tests {
             std::fs::write(lyrics::sidecar_path(&audio), sidecar).unwrap();
             let mut ui = UiState::new(Vec::new(), metadata::MetadataCache::new(1));
             ui.metadata_cache.set_lyrics_for_test(0, "[00:01.00]hello\n[00:02.00]world");
-            spawn_lyrics_worker(&mut ui, audio.clone(), None);
+            spawn_lyrics_worker(&mut ui, audio.clone().into(), None);
             assert!(ui.lyrics().is_some(), "the embedded lyrics show at once");
             ui.lyrics_receiver.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap()
         };
@@ -1864,7 +2021,7 @@ mod main_tests {
         let before = ui.lyrics_gen.load(Ordering::Relaxed);
         // ...and the next track has its own lyrics.
         ui.current = 1;
-        spawn_lyrics_worker(&mut ui, std::path::PathBuf::from("/b.flac"), None);
+        spawn_lyrics_worker(&mut ui, std::path::PathBuf::from("/b.flac").into(), None);
         assert!(ui.lyrics().is_some(), "the embedded lyrics show");
         assert_ne!(ui.lyrics_gen.load(Ordering::Relaxed), before, "the old lookup is no longer current");
     }

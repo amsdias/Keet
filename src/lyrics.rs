@@ -326,6 +326,25 @@ pub fn fetch_lrclib(artist: &str, title: &str, duration_secs: Option<u32>) -> Lo
 }
 
 
+/// How long a track plays before Keet asks LRCLIB or iTunes about it. Asked
+/// at every track start, skipping through ten songs sent ten requests, and
+/// LRCLIB's rate limit then turned away the song the user stopped at. What
+/// is on disk (the file, its tags, the caches) still shows at once.
+pub const ONLINE_DELAY: std::time::Duration = std::time::Duration::from_millis(1500);
+
+/// Waits up to `d` while `current()` holds (the track has not changed),
+/// looking every 100 ms; whether it still holds.
+pub fn wait_while_current(d: std::time::Duration, current: impl Fn() -> bool) -> bool {
+    let until = std::time::Instant::now() + d;
+    while std::time::Instant::now() < until {
+        if !current() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100).min(until - std::time::Instant::now()));
+    }
+    current()
+}
+
 /// The wait after a 429 that gave no Retry-After: LRCLIB sends none, and
 /// its limit lasts several seconds (5 s often asked again inside it).
 const BUSY_WAIT_SECS: u64 = 10;
@@ -625,13 +644,13 @@ impl OffsetStore {
     }
 
     /// The saved offset for `track` (0 when none).
-    pub fn get(&mut self, track: &std::path::Path) -> f64 {
-        self.map().get(&*track.to_string_lossy()).copied().unwrap_or(0.0)
+    pub fn get(&mut self, track: &crate::track::Track) -> f64 {
+        self.map().get(&track.saved_key()).copied().unwrap_or(0.0)
     }
 
     /// Remember `secs` for `track` and save. Zero forgets it.
-    pub fn set(&mut self, track: &std::path::Path, secs: f64) {
-        set_offset(self.map(), &track.to_string_lossy(), secs);
+    pub fn set(&mut self, track: &crate::track::Track, secs: f64) {
+        set_offset(self.map(), &track.saved_key(), secs);
         if let (Some(f), Some(map)) = (Self::file(), self.map.as_ref()) {
             if let Some(dir) = f.parent() {
                 let _ = std::fs::create_dir_all(dir);
@@ -658,6 +677,21 @@ fn set_offset(map: &mut std::collections::HashMap<String, f64>, key: &str, secs:
 
 #[cfg(test)]
 mod tests {
+    use super::wait_while_current;
+
+    #[test]
+    fn the_wait_before_going_online_ends_when_the_track_changes() {
+        let start = std::time::Instant::now();
+        assert!(wait_while_current(std::time::Duration::from_millis(200), || true));
+        assert!(start.elapsed() >= std::time::Duration::from_millis(200), "it waits the whole time");
+
+        let looks = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
+        let current = || { looks.set(looks.get() + 1); looks.get() < 3 };
+        assert!(!wait_while_current(std::time::Duration::from_secs(10), current), "the track changed: nothing to ask");
+        assert!(start.elapsed() < std::time::Duration::from_secs(1), "given up at once, not after the wait");
+    }
+
     use super::*;
 
     #[test]
@@ -854,6 +888,18 @@ mod tests {
     }
 
     #[test]
+    fn lyrics_offsets_key_remote_tracks_by_server_and_id() {
+        use crate::track::{RemoteTrack, ServerId, ServerNames, Track};
+        let names = ServerNames(vec!["home".to_string(), "work".to_string()]);
+        let on = |server, id: &str| Track::Remote(RemoteTrack { server: ServerId(server), id: id.into(), suffix: "flac".into() });
+        let (a, b, c) = (on(0, "42"), on(1, "42"), on(0, "43"));
+        assert_ne!(a.key(&names), b.key(&names), "the same id on two servers");
+        assert_ne!(a.key(&names), c.key(&names));
+        assert_ne!(a.key(&names), Track::Local("42".into()).key(&names), "never a local path");
+        assert_eq!(Track::from_key(&a.key(&names), &names), Some(a), "read back as the same song");
+    }
+
+    #[test]
     fn offsets_are_rounded_and_zero_forgets_the_track() {
         let mut map = std::collections::HashMap::new();
         set_offset(&mut map, "a.flac", 0.30000000000000004);
@@ -865,10 +911,10 @@ mod tests {
     #[test]
     fn the_offset_store_is_per_track() {
         let mut store = OffsetStore::default();
-        let (a, b) = (std::path::Path::new("/m/a.flac"), std::path::Path::new("/m/b.flac"));
-        store.set(a, 1.5);
-        assert_eq!(store.get(a), 1.5);
-        assert_eq!(store.get(b), 0.0);
+        let (a, b): (crate::track::Track, crate::track::Track) = (std::path::PathBuf::from("/m/a.flac").into(), std::path::PathBuf::from("/m/b.flac").into());
+        store.set(&a, 1.5);
+        assert_eq!(store.get(&a), 1.5);
+        assert_eq!(store.get(&b), 0.0);
     }
 
     fn times(raw: &str) -> Vec<f64> {

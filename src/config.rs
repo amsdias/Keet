@@ -82,6 +82,9 @@ pub struct Config {
     /// file (a system set to 5.1, listened to on headphones).
     #[serde(default)]
     pub downmix: Option<bool>,
+    /// Subsonic servers (Navidrome, Gonic …), played as `<name>:` sources.
+    #[serde(skip)]
+    pub servers: Vec<ServerConfig>,
     /// Keys that were present but unreadable (wrong type), skipped one by
     /// one; shown on the status line at startup.
     #[serde(skip)]
@@ -90,6 +93,67 @@ pub struct Config {
     /// range): each said on its own at startup.
     #[serde(skip)]
     pub adjusted: Vec<String>,
+}
+
+/// One Subsonic server. The password is kept as written (the server's
+/// token auth needs it), so config.json is the user's to protect.
+#[derive(Clone, Default, PartialEq)]
+pub struct ServerConfig {
+    pub name: String,
+    pub url: String,
+    pub user: String,
+    pub password: String,
+}
+
+/// Never the password, nor one written into the URL.
+impl std::fmt::Debug for ServerConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("name", &self.name)
+            .field("url", &crate::subsonic::shown_url(&self.url))
+            .field("user", &self.user)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `servers`: each entry read on its own, a bad one named (never by its
+/// password) and skipped.
+fn parse_servers(v: &serde_json::Value, problems: &mut Vec<String>) -> Vec<ServerConfig> {
+    let Some(list) = v.as_array() else {
+        problems.push("servers (wrong type)".into());
+        return Vec::new();
+    };
+    let mut out: Vec<ServerConfig> = Vec::new();
+    for (i, entry) in list.iter().enumerate() {
+        let text = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
+        let (name, url) = (text("name"), text("url"));
+        let label = if name.is_empty() { format!("servers[{i}]") } else { format!("server \"{name}\"") };
+        let why = if !entry.is_object() {
+            Some("not an object")
+        } else if name.is_empty() {
+            Some("no name")
+        } else if name.chars().count() == 1 {
+            Some("a one-letter name reads as a drive")
+        } else if name.contains(':') {
+            Some("a name cannot hold ':'")
+        } else if out.iter().any(|s| s.name == name) {
+            Some("a second server of that name")
+        } else if url.is_empty() {
+            Some("no url")
+        } else {
+            None
+        };
+        match why {
+            Some(why) => problems.push(format!("{label} ({why})")),
+            None => out.push(ServerConfig {
+                name,
+                url: url.trim_end_matches('/').to_string(),
+                user: text("user"),
+                password: entry.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            }),
+        }
+    }
+    out
 }
 
 /// Classic's three truecolor roles as `#RRGGBB`; any left out (or unreadable)
@@ -202,6 +266,9 @@ fn parse(contents: &str) -> Config {
         }
         Some(_) => problems.push("classic_colors (wrong type)".into()),
         None => {}
+    }
+    if let Some(v) = obj.get("servers") {
+        c.servers = parse_servers(v, &mut problems);
     }
     c.problems = problems;
     c
@@ -361,6 +428,18 @@ pub fn load_presets<T: serde::de::DeserializeOwned>(subdir: &str, name: fn(&mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn servers_are_read_and_bad_ones_listed() {
+        let c = parse(r#"{"servers":[{"name":"home","url":"http://h:4533/","user":"a","password":"secret-pw"},
+                                     {"name":"C","url":"http://x","user":"a","password":"secret-pw"},
+                                     {"name":"nourl","user":"a","password":"secret-pw"},
+                                     {"name":"home","url":"http://y","user":"a","password":"secret-pw"}]}"#);
+        assert_eq!(c.servers.len(), 1);
+        assert_eq!(c.servers[0].url, "http://h:4533", "the trailing slash is trimmed");
+        assert_eq!(c.problems.len(), 3, "{:?}", c.problems); // one-letter name; missing url; duplicate
+        assert!(c.problems.iter().all(|p| !p.contains("secret-pw")), "{:?}", c.problems);
+    }
 
     #[test]
     fn json_files_load_with_a_byte_order_mark() {

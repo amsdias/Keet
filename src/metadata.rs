@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -57,16 +57,16 @@ impl MetadataCache {
         })
     }
 
-    pub fn display_name(&self, index: usize, path: &Path) -> String {
+    pub fn display_name(&self, index: usize, track: &crate::track::Track) -> String {
         let entries = self.entries.read().unwrap();
         if let Some(Some(meta)) = entries.get(index) {
             meta.display.clone()
         } else {
-            crate::ansi::sanitize_display(&path.file_name().unwrap_or_default().to_string_lossy())
+            crate::ansi::sanitize_display(&track.display_fallback())
         }
     }
 
-    pub fn search_matches(&self, index: usize, path: &Path, query: &str) -> bool {
+    pub fn search_matches(&self, index: usize, track: &crate::track::Track, query: &str) -> bool {
         if query.is_empty() {
             return false;
         }
@@ -74,11 +74,7 @@ impl MetadataCache {
         if let Some(Some(meta)) = entries.get(index) {
             meta.search_text.contains(query)
         } else {
-            path.file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_lowercase()
-                .contains(query)
+            track.display_fallback().to_lowercase().contains(query)
         }
     }
 
@@ -182,9 +178,9 @@ impl MetadataCache {
         }
     }
 
-    pub fn reindex(&self, new_playlist: &[PathBuf], old_playlist: &[PathBuf]) {
+    pub fn reindex(&self, new_playlist: &[crate::track::Track], old_playlist: &[crate::track::Track]) {
         let mut entries = self.entries.write().unwrap();
-        let mut map: HashMap<PathBuf, CachedMeta> = HashMap::new();
+        let mut map: HashMap<crate::track::Track, CachedMeta> = HashMap::new();
         for (i, path) in old_playlist.iter().enumerate() {
             if let Some(meta) = entries.get_mut(i).and_then(|e| e.take()) {
                 map.insert(path.clone(), meta);
@@ -446,7 +442,9 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
     let duration_secs = match rate_of(format.as_ref()).filter(|&r| r > 0) {
         Some(rate) => {
             let container = duration_secs.map_or(0, |d| (d * rate as f64).round() as u64);
-            crate::gapless::for_mp4(path, &revisions, rate, track_id)
+            crate::gapless::for_mp4(path.extension().and_then(|e| e.to_str()), &revisions, rate, track_id, || {
+                File::open(path).ok().map(|f| Box::new(f) as Box<dyn symphonia::core::io::MediaSource>)
+            })
                 .and_then(|g| g.with_length_from(container).length)
                 .map_or(duration_secs, |len| Some(len as f64 / rate as f64))
         }
@@ -500,6 +498,36 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
 }
 
 /// Parse a numeric prefix from a tag value: "5" → 5, "5/12" → 5, U32(7) → 7.
+/// A server song's entry, from what the server listed (lyrics and
+/// ReplayGain come from the stream itself when it is decoded).
+fn remote_meta(song: &crate::subsonic::Song) -> CachedMeta {
+    let clean = |t: &Option<Box<str>>| t.as_deref().map(crate::ansi::sanitize_display).filter(|t| !t.is_empty());
+    let (title, artist, album) = (clean(&song.title), clean(&song.artist), clean(&song.album));
+    let display = match (&artist, &title) {
+        (Some(a), Some(t)) => format!("{a} - {t}"),
+        (None, Some(t)) => t.clone(),
+        (Some(a), None) => a.clone(),
+        (None, None) => crate::ansi::sanitize_display(&song.id),
+    };
+    // As a local track's: the shown name (a file name has no server match).
+    let search_text = format!("{}\0", display.to_lowercase());
+    CachedMeta {
+        display,
+        search_text,
+        artist,
+        title,
+        album,
+        rg_track_gain: None,
+        rg_track_peak: None,
+        rg_album_gain: None,
+        rg_album_peak: None,
+        lyrics: None,
+        duration_secs: song.duration.filter(|d| d.is_finite() && *d > 0.0),
+        track_number: song.track,
+        disc_number: song.disc,
+    }
+}
+
 fn parse_leading_u32(value: &RawValue) -> Option<u32> {
     match value {
         RawValue::UnsignedInt(n) => (*n).try_into().ok(),
@@ -527,7 +555,7 @@ pub fn read_artist_title_lyrics(path: &Path) -> (Option<String>, Option<String>,
 }
 
 pub fn spawn_metadata_scan(
-    playlist: Vec<PathBuf>,
+    playlist: Vec<crate::track::Track>,
     cache: Arc<MetadataCache>,
 ) -> JoinHandle<()> {
     let num_threads = std::thread::available_parallelism()
@@ -558,7 +586,12 @@ pub fn spawn_metadata_scan(
                     continue;
                 }
 
-                if let Some(meta) = read_metadata_full(&playlist[i]) {
+                let meta = match &playlist[i] {
+                    crate::track::Track::Local(path) => read_metadata_full(path),
+                    // A server track's tags come from the server's list, not a file.
+                    crate::track::Track::Remote(r) => crate::catalog::song(r).map(|song| remote_meta(&song)),
+                };
+                if let Some(meta) = meta {
                     cache.set(i, meta);
                 }
             }
@@ -576,6 +609,7 @@ pub fn spawn_metadata_scan(
 #[cfg(test)]
 mod real_file_tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn meta(secs: Option<f64>) -> CachedMeta {
         CachedMeta {
@@ -596,6 +630,37 @@ mod real_file_tests {
     }
 
     #[test]
+    fn a_remote_track_takes_its_tags_from_the_list() {
+        use crate::track::ServerId;
+        let _guard = crate::catalog::test_lock();
+        // An unreachable server: any read would fail, so the tags must come
+        // from the list alone.
+        let config = crate::config::ServerConfig { name: "home".into(), url: "http://127.0.0.1:1".into(), user: "u".into(), password: "p".into() };
+        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&config)]);
+        let song = crate::subsonic::Song {
+            id: "42".into(),
+            title: Some("T".into()),
+            artist: Some("A".into()),
+            album: Some("Al\x1b[2Jbum".into()),
+            track: Some(3),
+            disc: Some(1),
+            duration: Some(61.0),
+            suffix: "flac".into(),
+            cover_art: None,
+            ..Default::default()
+        };
+        let track = crate::catalog::track_of(ServerId(0), &song);
+        crate::catalog::add_songs(ServerId(0), vec![song]);
+        let cache = MetadataCache::new(1);
+        spawn_metadata_scan(vec![track.clone()], Arc::clone(&cache)).join().unwrap();
+        assert_eq!(cache.display_name(0, &track), "A - T");
+        assert_eq!(cache.artist_title(0), (Some("A".into()), Some("T".into())));
+        assert!(!cache.album(0).unwrap().contains('\x1b'), "tags from a server are untrusted text");
+        assert_eq!((cache.track_number(0), cache.disc_number(0), cache.duration(0)), (Some(3), Some(1), Some(61.0)));
+        assert!(cache.search_matches(0, &track, "t"));
+    }
+
+    #[test]
     fn the_kept_total_and_longest_follow_every_write() {
         let c = MetadataCache::new(3);
         c.set(0, meta(Some(100.0)));
@@ -608,7 +673,7 @@ mod real_file_tests {
         c.set(2, meta(Some(20.0)));
         assert_eq!((c.total_duration(), c.max_duration()), (170.0, 100.0));
         // A reindex drops the removed track's time.
-        let old: Vec<PathBuf> = ["/a", "/b", "/c"].iter().map(PathBuf::from).collect();
+        let old: Vec<crate::track::Track> = ["/a", "/b", "/c"].iter().map(|p| PathBuf::from(p).into()).collect();
         c.reindex(&old[1..], &old);
         assert_eq!((c.total_duration(), c.max_duration()), (70.0, 50.0));
     }

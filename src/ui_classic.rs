@@ -8,7 +8,6 @@
 //! message line and a key bar for the view.
 
 use crate::tui::Cols;
-use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 
 use ratatui::layout::Rect;
@@ -99,7 +98,7 @@ fn titled_rule(p: &Palette, title: &str, hint: &str, width: usize) -> Line<'stat
 /// The track that plays next, as the producer will be told (`ui::next_pick`):
 /// files already found unplayable are passed over, so the line never names
 /// one that has been reported as skipped.
-fn next_index(ui: &UiState, state: &PlayerState, playlist: &[PathBuf]) -> Option<usize> {
+fn next_index(ui: &UiState, state: &PlayerState, playlist: &[crate::track::Track]) -> Option<usize> {
     let len = playlist.len();
     if state.repeat_mode() == RepeatMode::One {
         return Some(ui.current);
@@ -112,7 +111,7 @@ fn next_index(ui: &UiState, state: &PlayerState, playlist: &[PathBuf]) -> Option
     }
 }
 
-fn track_title(ui: &UiState, idx: usize, playlist: &[PathBuf], fallback: &str) -> String {
+fn track_title(ui: &UiState, idx: usize, playlist: &[crate::track::Track], fallback: &str) -> String {
     ui.metadata_cache
         .title(idx)
         .or_else(|| playlist.get(idx).map(|p| ui.metadata_cache.display_name(idx, p)))
@@ -130,7 +129,7 @@ fn info_lines(
     ext: &str,
     fx_name: &str,
     cf_name: &str,
-    playlist: &[PathBuf],
+    playlist: &[crate::track::Track],
     p: &Palette,
     width: usize,
 ) -> Vec<Line<'static>> {
@@ -585,6 +584,7 @@ fn player_body(f: &mut Frame, cx: &mut Ctx, p: &Palette, block_was_intact: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn pal() -> &'static Palette {
         palette(ThemeKind::Classic)
@@ -688,7 +688,7 @@ mod tests {
         st.output_bits.store(32, Ordering::Relaxed);
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
         ui.device_name = "FiiO KA17".to_string();
-        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[PathBuf::from("/a.flac")], pal(), 80);
+        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[crate::track::Track::from(PathBuf::from("/a.flac"))], pal(), 80);
         let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
         assert!(device.ends_with("FiiO KA17 · ASIO · 96 kHz / 32-bit"), "{device:?}");
     }
@@ -720,7 +720,7 @@ mod tests {
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
         ui.device_name = "FiiO KA17".to_string();
         let lines = |st: &PlayerState| {
-            info_lines(st, &ui, "a", "dsf", "", "", &[PathBuf::from("/a.dsf")], pal(), 80).iter().map(tui::plain).collect::<Vec<_>>()
+            info_lines(st, &ui, "a", "dsf", "", "", &[crate::track::Track::from(PathBuf::from("/a.dsf"))], pal(), 80).iter().map(tui::plain).collect::<Vec<_>>()
         };
         let find = |lines: &[String], s: &str| lines.iter().find(|l| l.contains(s)).cloned().unwrap_or_default();
         // Native over ASIO: the stream runs at DSD/16 (176.4 kHz), the DAC at 2.8 MHz.
@@ -748,7 +748,7 @@ mod tests {
         let st = dsd_state(native_asio(), 192_000, 192_000, 32);
         st.dsd_rate.store(0, Ordering::Relaxed);
         st.bits_per_sample.store(24, Ordering::Relaxed);
-        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[PathBuf::from("/a.flac")], pal(), 80);
+        let lines = info_lines(&st, &ui, "a", "flac", "", "", &[crate::track::Track::from(PathBuf::from("/a.flac"))], pal(), 80);
         let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
         assert!(device.ends_with("FiiO KA17 · ASIO · DSD64 · 2.8 MHz"), "{device:?}");
     }
@@ -768,7 +768,7 @@ mod tests {
         st.bits_per_sample.store(24, Ordering::Relaxed);
         st.total_samples.store(88_200 * 3, Ordering::Relaxed);
         st.forget_track_format();
-        let playlist = [PathBuf::from("/01 beeps.wav")];
+        let playlist = [crate::track::Track::from(PathBuf::from("/01 beeps.wav"))];
         let lines: Vec<String> = info_lines(&st, &ui, "01 beeps", "wav", "None", "Off", &playlist, pal(), 80)
             .iter().map(tui::plain).collect();
         assert!(lines[0].contains("01 beeps"), "{lines:?}");
@@ -783,7 +783,7 @@ mod tests {
         st.output_bits.store(24, Ordering::Relaxed);
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(1));
         ui.device_name = "FiiO KA17 USB Audio Device".to_string();
-        let playlist = [PathBuf::from("/a.flac")];
+        let playlist = [crate::track::Track::from(PathBuf::from("/a.flac"))];
         for w in [20, 30, 40, 45, 60, 100] {
             let lines = info_lines(&st, &ui, "a", "flac", "", "", &playlist, pal(), w);
             let device = lines.iter().map(tui::plain).find(|l| l.contains("FiiO")).unwrap();
@@ -798,7 +798,7 @@ mod tests {
     fn the_next_track_follows_the_repeat_mode() {
         let st = PlayerState::new();
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(3));
-        let three = [PathBuf::from("/a"), PathBuf::from("/b"), PathBuf::from("/c")];
+        let three = [crate::track::Track::from(PathBuf::from("/a")), crate::track::Track::from(PathBuf::from("/b")), crate::track::Track::from(PathBuf::from("/c"))];
         ui.current = 2;
         assert_eq!(next_index(&ui, &st, &three), None, "last track, no repeat");
         st.repeat_mode.store(RepeatMode::All as u8, Ordering::Relaxed);

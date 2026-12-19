@@ -2,8 +2,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use crate::state::SUPPORTED_EXTENSIONS;
+use crate::track::Track;
 
-pub fn shuffle_list(list: &mut [PathBuf]) {
+pub fn shuffle_list<T>(list: &mut [T]) {
     use std::sync::atomic::{AtomicU64, Ordering};
     // A monotonic counter ensures two shuffles within the same clock tick still
     // get distinct seeds (wall-clock nanos alone isn't enough when called back-to-back).
@@ -26,7 +27,52 @@ pub fn shuffle_list(list: &mut [PathBuf]) {
     }
 }
 
-pub fn build_playlist(path: &Path, shuffle: bool) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+/// The tracks of one source; Err is the line to show (`reason: path`).
+pub fn load_source(src: &crate::track::Source, shuffle: bool) -> Result<Vec<Track>, String> {
+    use crate::track::Source;
+    match src {
+        Source::Local(p) => build_playlist(p, shuffle).map_err(|e| format!("{e}: {}", p.display())),
+        Source::Server(id) | Source::ServerPlaylist(id, _) => {
+            let Some(client) = crate::catalog::client(*id) else {
+                return Err(format!("{}: not in config.json", src.key(&crate::track::server_names())));
+            };
+            let said = |e: crate::subsonic::ServerError| format!("{}: {e}", client.name());
+            let songs = match src {
+                Source::ServerPlaylist(_, name) => {
+                    let lists = client.playlists().map_err(said)?;
+                    // The name as typed first, then any case.
+                    let found = lists.iter().find(|(_, n)| n == name)
+                        .or_else(|| lists.iter().find(|(_, n)| n.to_lowercase() == name.to_lowercase()));
+                    let Some((list_id, _)) = found else {
+                        return Err(format!("{}: no playlist named {name}", client.name()));
+                    };
+                    client.playlist(list_id).map_err(said)?
+                }
+                _ => {
+                    client.ping().map_err(said)?;
+                    client.songs().map_err(said)?
+                }
+            };
+            let mut tracks: Vec<Track> = songs.iter().map(|s| crate::catalog::track_of(*id, s)).collect();
+            crate::catalog::add_songs(*id, songs);
+            crate::release_freed_memory();
+            if tracks.is_empty() {
+                return Err(format!("{}: no songs", client.name()));
+            }
+            if shuffle {
+                shuffle_list(&mut tracks);
+            }
+            Ok(tracks)
+        }
+    }
+}
+
+pub fn build_playlist(path: &Path, shuffle: bool) -> Result<Vec<Track>, Box<dyn std::error::Error>> {
+    Ok(build_paths(path, shuffle)?.into_iter().map(Track::Local).collect())
+}
+
+/// The files a folder, an M3U or a single file names.
+fn build_paths(path: &Path, shuffle: bool) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     // Check for M3U playlist file
     if let Some(ext) = path.extension() {
         let ext_lower = ext.to_string_lossy().to_lowercase();
@@ -217,7 +263,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// Save a playlist as an M3U file.
 /// If `name` contains a path separator, treat it as a full path.
 /// Otherwise, save to ~/.config/keet/playlists/<name>.m3u.
-pub fn save_m3u(playlist: &[PathBuf], name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn save_m3u(playlist: &[Track], name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     // ".M3U" is an M3U too: a case-sensitive check made "Mix.M3U" into
     // "Mix.m3u" beside it (on a case-sensitive file system) or "Mix.M3U.m3u".
     let is_m3u = |n: &str| {
@@ -250,7 +296,8 @@ pub fn save_m3u(playlist: &[PathBuf], name: &str) -> Result<PathBuf, Box<dyn std
     }
 
     let mut content: Vec<u8> = b"#EXTM3U\n".to_vec();
-    for track in playlist {
+    // shortcut: a server track has no path to write, so it is left out.
+    for track in playlist.iter().filter_map(Track::local_path) {
         // Unix paths are bytes: written as they are, a name that is not valid
         // UTF-8 still resolves when the playlist is read back.
         #[cfg(unix)]
@@ -265,6 +312,15 @@ pub fn save_m3u(playlist: &[PathBuf], name: &str) -> Result<PathBuf, Box<dyn std
     Ok(path)
 }
 
+/// A track as edits and rescans compare it: a local file by its canonical
+/// path (a symlink and its target are one track), a remote one as it is.
+pub fn canonical(t: &Track) -> Track {
+    match t {
+        Track::Local(p) => Track::Local(fs::canonicalize(p).unwrap_or_else(|_| p.clone())),
+        Track::Remote(_) => t.clone(),
+    }
+}
+
 /// The playlist for the next repeat-all cycle (before any shuffle). With a
 /// folder among the sources, every source is read again so new files join the
 /// cycle; otherwise (M3U or single files) the current list is kept. Either way
@@ -273,14 +329,22 @@ pub fn save_m3u(playlist: &[PathBuf], name: &str) -> Result<PathBuf, Box<dyn std
 /// per track — so it runs off the UI thread (on a big or network library it
 /// would freeze the UI at every wrap).
 pub fn next_cycle(
-    sources: &[PathBuf],
-    current: &[PathBuf],
-    removed: &std::collections::HashSet<PathBuf>,
-) -> Vec<PathBuf> {
-    let mut list: Vec<PathBuf> = if sources.iter().any(|p| p.is_dir()) {
-        let combined: Vec<PathBuf> = sources
+    sources: &[crate::track::Source],
+    current: &[Track],
+    removed: &std::collections::HashSet<Track>,
+) -> Vec<Track> {
+    use crate::track::Source;
+    // A whole server is read again like a folder; a server playlist is kept
+    // like an M3U.
+    let changes = |s: &Source| match s {
+        Source::Local(p) => p.is_dir(),
+        Source::Server(_) => true,
+        Source::ServerPlaylist(..) => false,
+    };
+    let mut list: Vec<Track> = if sources.iter().any(changes) {
+        let combined: Vec<Track> = sources
             .iter()
-            .filter_map(|src| build_playlist(src, false).ok())
+            .filter_map(|src| load_source(src, false).ok())
             .flatten()
             .collect();
         // Nothing readable this time (a share gone offline): keep playing
@@ -290,8 +354,8 @@ pub fn next_cycle(
         current.to_vec()
     };
     let mut seen = std::collections::HashSet::new();
-    list.retain(|p| {
-        let key = fs::canonicalize(p).unwrap_or_else(|_| p.clone());
+    list.retain(|t| {
+        let key = canonical(t);
         !removed.contains(&key) && seen.insert(key)
     });
     list
@@ -302,21 +366,21 @@ pub fn next_cycle(
 /// network library) and applied on it by [`apply_rescan`].
 pub struct RescanResult {
     /// Every track the sources hold now, in source order.
-    pub fresh: Vec<PathBuf>,
-    /// Canonical form of each path seen (fresh tracks and the playlist
+    pub fresh: Vec<Track>,
+    /// Canonical form of each track seen (fresh tracks and the playlist
     /// snapshot), so applying needs no filesystem access.
-    pub canon: std::collections::HashMap<PathBuf, PathBuf>,
+    pub canon: std::collections::HashMap<Track, Track>,
     /// A source could not be read: its tracks are then unknown, not gone.
     pub had_error: bool,
 }
 
 /// Read every source (folder or M3U) and canonicalise the paths. Pure I/O;
 /// `snapshot` is the playlist at the time, canonicalised here too.
-pub fn scan_sources(sources: &[PathBuf], snapshot: &[PathBuf]) -> RescanResult {
+pub fn scan_sources(sources: &[crate::track::Source], snapshot: &[Track]) -> RescanResult {
     let mut fresh = Vec::new();
     let mut had_error = false;
     for src in sources {
-        match build_playlist(src, false) {
+        match load_source(src, false) {
             Ok(list) => fresh.extend(list),
             Err(_) => had_error = true,
         }
@@ -324,7 +388,7 @@ pub fn scan_sources(sources: &[PathBuf], snapshot: &[PathBuf]) -> RescanResult {
     let canon = fresh
         .iter()
         .chain(snapshot)
-        .map(|p| (p.clone(), fs::canonicalize(p).unwrap_or_else(|_| p.clone())))
+        .map(|t| (t.clone(), canonical(t)))
         .collect();
     RescanResult { fresh, canon, had_error }
 }
@@ -337,22 +401,22 @@ pub fn scan_sources(sources: &[PathBuf], snapshot: &[PathBuf]) -> RescanResult {
 /// everything the first kept. When a source could not be read nothing is dropped:
 /// its tracks are unknown, not gone. Returns (added, removed).
 pub fn apply_rescan(
-    playlist: &mut Vec<PathBuf>,
+    playlist: &mut Vec<Track>,
     r: &RescanResult,
-    current_track_path: Option<&Path>,
-    removed: &std::collections::HashSet<PathBuf>,
+    current_track: Option<&Track>,
+    removed: &std::collections::HashSet<Track>,
 ) -> (usize, usize) {
     use std::collections::HashSet;
-    let key = |p: &PathBuf| r.canon.get(p).cloned().unwrap_or_else(|| p.clone());
-    let fresh_keys: HashSet<PathBuf> = r.fresh.iter().map(key).filter(|k| !removed.contains(k)).collect();
+    let key = |t: &Track| r.canon.get(t).cloned().unwrap_or_else(|| t.clone());
+    let fresh_keys: HashSet<Track> = r.fresh.iter().map(key).filter(|k| !removed.contains(k)).collect();
 
     let before = playlist.len();
     if !r.had_error {
-        playlist.retain(|p| fresh_keys.contains(&key(p)) || current_track_path == Some(p.as_path()));
+        playlist.retain(|t| fresh_keys.contains(&key(t)) || current_track == Some(t));
     }
     let dropped = before - playlist.len();
 
-    let mut have: HashSet<PathBuf> = playlist.iter().map(key).collect();
+    let mut have: HashSet<Track> = playlist.iter().map(key).collect();
     let mut added = 0;
     for f in &r.fresh {
         let k = key(f);
@@ -365,13 +429,13 @@ pub fn apply_rescan(
     // two sources or a symlink), keeping the first — except for the playing
     // file, whose PLAYING entry stays: keeping an earlier copy instead moved
     // playback to that position, replaying or skipping a stretch.
-    let current_key = current_track_path.map(|c| key(&c.to_path_buf()));
+    let current_key = current_track.map(key);
     let mut seen = HashSet::new();
     let mut kept_current = false;
     playlist.retain(|p| {
         let k = key(p);
         if current_key.as_ref() == Some(&k) {
-            let keep = !kept_current && current_track_path == Some(p.as_path());
+            let keep = !kept_current && current_track == Some(p);
             kept_current |= keep;
             keep
         } else {
@@ -384,6 +448,11 @@ pub fn apply_rescan(
 #[cfg(test)]
 mod m3u_tests {
     use super::*;
+    use crate::track::Track;
+
+    fn t(p: impl Into<PathBuf>) -> Track {
+        Track::Local(p.into())
+    }
 
     fn tmp_lib(name: &str, files: &[&str]) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("keet_rescan_{name}_{}", std::process::id()));
@@ -407,10 +476,10 @@ mod m3u_tests {
         // "Skip:" when it plays, as before), and an audio file with another
         // extension is found by its content.
         fs::write(dir.join("x.mp3"), b"").unwrap();
-        assert_eq!(build_playlist(&dir.join("x.mp3"), false).unwrap(), [dir.join("x.mp3")]);
+        assert_eq!(build_playlist(&dir.join("x.mp3"), false).unwrap(), [t(dir.join("x.mp3"))]);
         let flac = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine_lr.flac");
         fs::copy(&flac, dir.join("song.audio")).unwrap();
-        assert_eq!(build_playlist(&dir.join("song.audio"), false).unwrap(), [dir.join("song.audio")]);
+        assert_eq!(build_playlist(&dir.join("song.audio"), false).unwrap(), [t(dir.join("song.audio"))]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -418,21 +487,21 @@ mod m3u_tests {
     fn the_next_repeat_cycle_rereads_folders_without_removed_tracks() {
         let a = tmp_lib("cycle_a", &["a1.flac", "a2.flac"]);
         fs::write(a.join("a3.flac"), b"").unwrap(); // added since the last cycle
-        let current = vec![a.join("a1.flac"), a.join("a2.flac")];
-        let removed: std::collections::HashSet<PathBuf> =
-            [fs::canonicalize(a.join("a2.flac")).unwrap()].into_iter().collect();
-        let next = next_cycle(std::slice::from_ref(&a), &current, &removed);
+        let current = vec![t(a.join("a1.flac")), t(a.join("a2.flac"))];
+        let removed: std::collections::HashSet<Track> =
+            [t(fs::canonicalize(a.join("a2.flac")).unwrap())].into_iter().collect();
+        let next = next_cycle(&[a.clone().into()], &current, &removed);
         let _ = fs::remove_dir_all(&a);
-        assert_eq!(next, vec![a.join("a1.flac"), a.join("a3.flac")]);
+        assert_eq!(next, vec![t(a.join("a1.flac")), t(a.join("a3.flac"))]);
     }
 
     #[test]
     fn the_next_repeat_cycle_of_a_playlist_file_keeps_its_order_minus_removals() {
         // Not a folder: nothing to rescan, the list stays as it was.
-        let current = vec![PathBuf::from("/m/x.flac"), PathBuf::from("/m/y.flac")];
-        let removed: std::collections::HashSet<PathBuf> = [PathBuf::from("/m/x.flac")].into_iter().collect();
-        let next = next_cycle(&[PathBuf::from("/m/list.m3u")], &current, &removed);
-        assert_eq!(next, vec![PathBuf::from("/m/y.flac")]);
+        let current = vec![t("/m/x.flac"), t("/m/y.flac")];
+        let removed: std::collections::HashSet<Track> = [t("/m/x.flac")].into_iter().collect();
+        let next = next_cycle(&[PathBuf::from("/m/list.m3u").into()], &current, &removed);
+        assert_eq!(next, vec![t("/m/y.flac")]);
     }
 
     #[test]
@@ -441,8 +510,8 @@ mod m3u_tests {
         // every track not under ~/A, then the pass for ~/B removed all of A's.
         let a = tmp_lib("multi_a", &["a1.flac", "a2.flac"]);
         let b = tmp_lib("multi_b", &["b1.flac"]);
-        let sources = vec![a.clone(), b.clone()];
-        let mut playlist = vec![a.join("a1.flac"), a.join("a2.flac"), b.join("b1.flac")];
+        let sources = vec![a.clone().into(), b.clone().into()];
+        let mut playlist = vec![t(a.join("a1.flac")), t(a.join("a2.flac")), t(b.join("b1.flac"))];
         fs::remove_file(a.join("a2.flac")).unwrap();
         fs::write(b.join("b2.flac"), b"").unwrap();
 
@@ -451,25 +520,25 @@ mod m3u_tests {
             apply_rescan(&mut playlist, &r, None, &std::collections::HashSet::new());
         let _ = (fs::remove_dir_all(&a), fs::remove_dir_all(&b));
         assert_eq!((added, removed), (1, 1));
-        assert_eq!(playlist, vec![a.join("a1.flac"), b.join("b1.flac"), b.join("b2.flac")]);
+        assert_eq!(playlist, vec![t(a.join("a1.flac")), t(b.join("b1.flac")), t(b.join("b2.flac"))]);
     }
 
     #[test]
     fn rescan_does_not_bring_back_removed_tracks_or_drop_an_unreadable_source() {
         let a = tmp_lib("removed_a", &["a1.flac", "a2.flac"]);
         let gone = a.join("no-such-folder");
-        let mut playlist = vec![a.join("a1.flac"), PathBuf::from("/elsewhere/x.flac")];
-        let r = scan_sources(&[a.clone(), gone], &playlist);
+        let mut playlist = vec![t(a.join("a1.flac")), t("/elsewhere/x.flac")];
+        let r = scan_sources(&[a.clone().into(), gone.into()], &playlist);
         assert!(r.had_error);
         // a2 was removed by the user: it must stay out.
-        let removed: std::collections::HashSet<PathBuf> =
-            [fs::canonicalize(a.join("a2.flac")).unwrap()].into_iter().collect();
+        let removed: std::collections::HashSet<Track> =
+            [t(fs::canonicalize(a.join("a2.flac")).unwrap())].into_iter().collect();
         let (added, dropped) = apply_rescan(&mut playlist, &r, None, &removed);
         let _ = fs::remove_dir_all(&a);
         // A source that failed to read says nothing about its tracks, so
         // nothing is dropped on its account (/elsewhere/x.flac stays).
         assert_eq!((added, dropped), (0, 0));
-        assert_eq!(playlist, vec![a.join("a1.flac"), PathBuf::from("/elsewhere/x.flac")]);
+        assert_eq!(playlist, vec![t(a.join("a1.flac")), t("/elsewhere/x.flac")]);
     }
 
     #[test]
@@ -506,11 +575,11 @@ mod m3u_tests {
     fn a_rescan_keeps_the_playing_copy_of_a_duplicated_file() {
         // The same file under two names (a symlink, two sources): dedup kept
         // the FIRST, dropping the entry actually playing.
-        let first = PathBuf::from("/lib/link/song.flac");
-        let playing = PathBuf::from("/lib/real/song.flac");
-        let other = PathBuf::from("/lib/real/other.flac");
+        let first = t("/lib/link/song.flac");
+        let playing = t("/lib/real/song.flac");
+        let other = t("/lib/real/other.flac");
         let mut playlist = vec![first.clone(), other.clone(), playing.clone()];
-        let canon: std::collections::HashMap<PathBuf, PathBuf> =
+        let canon: std::collections::HashMap<Track, Track> =
             [(first.clone(), playing.clone()), (playing.clone(), playing.clone()), (other.clone(), other.clone())].into();
         let r = RescanResult { fresh: vec![playing.clone(), other.clone()], canon, had_error: false };
         apply_rescan(&mut playlist, &r, Some(&playing), &Default::default());
@@ -552,11 +621,140 @@ mod m3u_tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("mix.m3u");
         fs::write(&target, b"old contents that are longer than the new ones").unwrap();
-        let saved = save_m3u(&[PathBuf::from("/music/a.flac")], target.to_str().unwrap()).unwrap();
+        let saved = save_m3u(&[t("/music/a.flac")], target.to_str().unwrap()).unwrap();
         let text = fs::read_to_string(&saved).unwrap();
         let leftovers = fs::read_dir(&dir).unwrap().count();
         let _ = fs::remove_dir_all(&dir);
         assert_eq!(text, "#EXTM3U\n/music/a.flac\n");
         assert_eq!(leftovers, 1, "only the playlist itself");
+    }
+}
+
+#[cfg(test)]
+mod server_source_tests {
+    use super::*;
+    use crate::fake_http::{FakeServer, Req, Resp};
+    use crate::track::{ServerId, Source, Track};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    fn ok(inner: &str) -> Resp {
+        Resp::ok(format!(r#"{{"subsonic-response":{{"status":"ok","version":"1.16.1",{inner}}}}}"#))
+    }
+
+    fn song(id: &str) -> String {
+        format!(r#"{{"id":"{id}","title":"T{id}","suffix":"flac"}}"#)
+    }
+
+    /// A fake server named home holding `library` (song ids) and one
+    /// playlist, "Road trip", of `list`; `up` false answers every request
+    /// with 503. Made server 0 of the catalogue.
+    fn home(library: Arc<Mutex<Vec<String>>>, list: Vec<&'static str>, up: Arc<AtomicBool>) -> FakeServer {
+        let fake = FakeServer::start(move |r: &Req| {
+            if !up.load(Ordering::Relaxed) {
+                return Resp::status(503);
+            }
+            match r.path.as_str() {
+                "/rest/ping" => ok(r#""x":0"#),
+                "/rest/search3" => {
+                    let off: usize = r.query["songOffset"].parse().unwrap();
+                    let count: usize = r.query["songCount"].parse().unwrap();
+                    let lib = library.lock().unwrap();
+                    let page: Vec<String> = lib.iter().skip(off).take(count).map(|s| song(s)).collect();
+                    ok(&format!(r#""searchResult3":{{"song":[{}]}}"#, page.join(",")))
+                }
+                "/rest/getPlaylists" => ok(r#""playlists":{"playlist":[{"id":"p9","name":"Road trip"}]}"#),
+                "/rest/getPlaylist" => {
+                    let entries: Vec<String> = list.iter().map(|s| song(s)).collect();
+                    ok(&format!(r#""playlist":{{"id":"p9","entry":[{}]}}"#, entries.join(",")))
+                }
+                _ => Resp::status(404),
+            }
+        });
+        let config = crate::config::ServerConfig { name: "home".into(), url: fake.url(), user: "u".into(), password: "p".into() };
+        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&config)]);
+        fake
+    }
+
+    fn ids(tracks: &[Track]) -> Vec<String> {
+        tracks.iter().map(|t| match t {
+            Track::Remote(r) => r.id.to_string(),
+            Track::Local(p) => p.display().to_string(),
+        }).collect()
+    }
+
+    fn library(n: usize) -> Arc<Mutex<Vec<String>>> {
+        Arc::new(Mutex::new((0..n).map(|i| format!("s{i}")).collect()))
+    }
+
+    #[test]
+    fn a_server_source_lists_the_library() {
+        let _guard = crate::catalog::test_lock();
+        let _fake = home(library(1100), vec![], Arc::new(AtomicBool::new(true)));
+        let tracks = load_source(&Source::Server(ServerId(0)), false).unwrap();
+        assert_eq!(tracks.len(), 1100);
+        assert_eq!(ids(&tracks)[..3], ["s0", "s1", "s2"]);
+        let Track::Remote(r) = &tracks[1099] else { panic!("a server song") };
+        assert_eq!(&*r.suffix, "flac");
+        assert_eq!(crate::catalog::song(r).unwrap().title.as_deref(), Some("Ts1099"), "the catalogue holds it");
+    }
+
+    #[test]
+    fn a_server_playlist_keeps_its_order_and_is_not_sorted() {
+        let _guard = crate::catalog::test_lock();
+        let _fake = home(library(3), vec!["s2", "s0", "s1"], Arc::new(AtomicBool::new(true)));
+        let src = Source::ServerPlaylist(ServerId(0), "road TRIP".into());
+        let tracks = load_source(&src, false).unwrap();
+        assert_eq!(ids(&tracks), ["s2", "s0", "s1"]);
+        assert!(!crate::ui::source_is_sortable(&[src]));
+        let err = load_source(&Source::ServerPlaylist(ServerId(0), "Nope".into()), false).unwrap_err();
+        assert_eq!(err, "home: no playlist named Nope");
+    }
+
+    #[test]
+    fn a_whole_server_is_sorted_like_a_folder() {
+        assert!(crate::ui::source_is_sortable(&[Source::Server(ServerId(0))]));
+    }
+
+    #[test]
+    fn a_failed_server_is_said_in_plain_words() {
+        let _guard = crate::catalog::test_lock();
+        let _fake = home(library(3), vec![], Arc::new(AtomicBool::new(false)));
+        let err = load_source(&Source::Server(ServerId(0)), false).unwrap_err();
+        assert!(err.starts_with("home: cannot reach http://127.0.0.1:"), "{err}");
+        let err = load_source(&Source::Server(ServerId(5)), false).unwrap_err();
+        assert!(err.contains("not in config.json"), "{err}");
+    }
+
+    #[test]
+    fn a_rescan_refetches_a_server_and_keeps_the_playing_track() {
+        let _guard = crate::catalog::test_lock();
+        let lib = library(3);
+        let _fake = home(Arc::clone(&lib), vec![], Arc::new(AtomicBool::new(true)));
+        let sources = [Source::Server(ServerId(0))];
+        let mut playlist = load_source(&sources[0], false).unwrap();
+        let playing = playlist[1].clone();
+        *lib.lock().unwrap() = vec!["s0".into(), "s2".into(), "s3".into()]; // s1 gone, s3 new
+        let r = scan_sources(&sources, &playlist);
+        assert!(!r.had_error);
+        apply_rescan(&mut playlist, &r, Some(&playing), &Default::default());
+        assert_eq!(ids(&playlist), ["s0", "s1", "s2", "s3"], "the playing song stays, the new one joins");
+        let removed_elsewhere = r.fresh.iter().find(|t| ids(&[(*t).clone()]) == ["s0"]).unwrap().clone();
+        apply_rescan(&mut playlist, &r, None, &[removed_elsewhere].into_iter().collect());
+        assert_eq!(ids(&playlist), ["s2", "s3"], "s1 no longer plays; a removed song is not re-added");
+    }
+
+    #[test]
+    fn a_failed_server_drops_nothing_on_rescan() {
+        let _guard = crate::catalog::test_lock();
+        let up = Arc::new(AtomicBool::new(true));
+        let _fake = home(library(3), vec![], Arc::clone(&up));
+        let sources = [Source::Server(ServerId(0))];
+        let mut playlist = load_source(&sources[0], false).unwrap();
+        up.store(false, Ordering::Relaxed);
+        let r = scan_sources(&sources, &playlist);
+        assert!(r.had_error);
+        apply_rescan(&mut playlist, &r, None, &Default::default());
+        assert_eq!(ids(&playlist), ["s0", "s1", "s2"]);
     }
 }

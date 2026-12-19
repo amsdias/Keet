@@ -1,10 +1,10 @@
-use std::fs::File;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
 use symphonia::core::codecs::audio::AudioDecoderOptions;
-use symphonia::core::formats::probe::Hint;
+use symphonia::core::errors::SeekErrorKind;
 use symphonia::core::formats::{FormatOptions, SeekMode, SeekTo, TrackType};
 use symphonia::core::io::MediaSourceStream;
 use symphonia::core::common::Limit;
@@ -16,7 +16,7 @@ use audioadapter_buffers::direct::{InterleavedSlice, SequentialSliceOfVecs};
 
 use rtrb::Producer;
 
-use crate::state::{Pick, PlayerState};
+use crate::state::{Pick, PlayerState, TrackDetails};
 use crate::state::RgMode;
 
 /// Append `input` (interleaved, `channels`-channel) to `out` as interleaved
@@ -136,6 +136,23 @@ struct Links {
     index: usize,
     /// The furthest link whose length is already in `total_samples`.
     counted: usize,
+    /// The end of the furthest packet read in the current link (link time):
+    /// its length where the container gives none (a damaged last page).
+    end_secs: f64,
+}
+
+impl Links {
+    /// Note a packet of the current link as read.
+    fn read(&mut self, packet: &symphonia::core::packet::Packet, track: &symphonia::core::formats::Track) {
+        if let Some(t) = track.time_base.and_then(|tb| tb.calc_time(packet.pts.saturating_add(packet.dur))) {
+            self.end_secs = self.end_secs.max(t.as_secs_f64());
+        }
+    }
+
+    /// The current link's length: the container's, else as far as it was read.
+    fn len_secs(&self, track: &symphonia::core::formats::Track, sample_rate: u32) -> f64 {
+        track.num_frames.map_or(self.end_secs, |n| n as f64 / sample_rate as f64)
+    }
 }
 
 /// Move onto the next link of a chained stream (the demuxer returned
@@ -160,14 +177,21 @@ fn enter_next_link(
     let Ok(d) = crate::codecs::codecs().make_audio_decoder(&params, &AudioDecoderOptions::default()) else {
         return false;
     };
-    links.start_secs += track.num_frames.unwrap_or(0) as f64 / sample_rate as f64;
+    let len_secs = links.len_secs(track, sample_rate);
+    links.start_secs += len_secs;
     links.index += 1;
     if links.index > links.counted {
         links.counted = links.index;
+        // A link with no length was left out of the total when it began:
+        // counted now, as far as it was read.
+        if track.num_frames.is_none() {
+            state.grow_track_total((len_secs * sample_rate as f64) as u64);
+        }
         if let Some(n) = next.num_frames {
-            state.total_samples.fetch_add(n, Ordering::Relaxed);
+            state.grow_track_total(n);
         }
     }
+    links.end_secs = 0.0;
     *decoder = d;
     *track = next;
     true
@@ -177,18 +201,16 @@ fn enter_next_link(
 /// past the link playing. None if the file no longer opens as before.
 #[allow(clippy::type_complexity)]
 fn open_first_link(
-    path: &std::path::Path,
+    path: &crate::track::Track,
+    state: &Arc<PlayerState>,
     sample_rate: u32,
 ) -> Option<(
     Box<dyn symphonia::core::formats::FormatReader>,
     symphonia::core::formats::Track,
     Box<dyn symphonia::core::codecs::audio::AudioDecoder>,
 )> {
-    let mss = MediaSourceStream::new(Box::new(File::open(path).ok()?), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        hint.with_extension(ext);
-    }
+    let (source, hint) = crate::track::open_track(path, unstick(state), Arc::clone(&state.net_waiting)).ok()?;
+    let mss = MediaSourceStream::new(source, Default::default());
     let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
     let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta_opts).ok()?;
     let track = format.default_track(TrackType::Audio)?.clone();
@@ -275,7 +297,7 @@ impl Lineup for MainLineup {
 /// the reverse) — in shared mode too: the ring carries one width.
 fn rate_change_for(
     state: &PlayerState,
-    path: &std::path::Path,
+    path: &crate::track::Track,
     output_rate: u32,
 ) -> Option<(u32, crate::dsd::PlayMode, Vec<crate::channels::Pos>)> {
     let (next_rate, mode, layout) = crate::audio::track_playback(state, path)?;
@@ -291,6 +313,61 @@ fn rate_change_for(
 /// this — a loop that waits only on ring space deadlocks the join when the
 /// audio callback is dead and the ring never drains (frozen UI, raw mode eats
 /// Ctrl+C). Add new join-preceding signals HERE, not at individual wait sites.
+/// A reader's cancel: a read waiting on a server gives up when the producer
+/// is wanted elsewhere (`producer_should_unstick`) or the user skips on (`↑`,
+/// taken where the read gave up: `cancelled_by_user`).
+fn unstick(state: &Arc<PlayerState>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+    let state = Arc::clone(state);
+    Arc::new(move || producer_should_unstick(&state) || state.skip_next.load(Ordering::Relaxed))
+}
+
+/// A server track's source that remembers a read the network failed (or a
+/// cancel ended): symphonia swallows one while it looks for the format, and
+/// calls the file one it does not know.
+struct NotedSource {
+    source: Box<dyn symphonia::core::io::MediaSource>,
+    failed: Arc<AtomicBool>,
+}
+
+impl NotedSource {
+    fn note<T>(&self, result: std::io::Result<T>) -> std::io::Result<T> {
+        if result.as_ref().is_err_and(crate::remote_reader::is_network_error) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        result
+    }
+}
+
+impl std::io::Read for NotedSource {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let got = self.source.read(out);
+        self.note(got)
+    }
+}
+
+impl std::io::Seek for NotedSource {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let at = self.source.seek(to);
+        self.note(at)
+    }
+}
+
+impl symphonia::core::io::MediaSource for NotedSource {
+    fn is_seekable(&self) -> bool {
+        self.source.is_seekable()
+    }
+
+    fn byte_len(&self) -> Option<u64> {
+        self.source.byte_len()
+    }
+}
+
+/// Whether a network error is the user's doing (the reader was cancelled for
+/// a quit, jump, skip back or `↑`), not the server going away.
+fn cancelled_by_user(state: &PlayerState) -> bool {
+    producer_should_unstick(state) || state.skip_next.load(Ordering::Relaxed)
+}
+
 pub(crate) fn producer_should_unstick(state: &PlayerState) -> bool {
     state.should_quit()
         || state.skip_prev.load(Ordering::Relaxed)
@@ -564,6 +641,12 @@ fn push_held_tail(
     push_deque_front(producer, state, tail, n);
 }
 
+/// Frames queued in a ring of `ring_capacity` samples with `free` slots,
+/// `width` samples a frame.
+fn queued_frames(ring_capacity: usize, free: usize, width: usize) -> u64 {
+    ((ring_capacity - free) / width.max(1)) as u64
+}
+
 /// Take a pending seek that targets a track whose decode has already finished
 /// (its audio still draining from the ring). `None` = no seek pending.
 /// `Some(Some(t))` = reopen that track at `t` seconds; `Some(None)` = the target
@@ -573,17 +656,39 @@ fn take_seek_for_finished_track(state: &PlayerState) -> Option<Option<f64>> {
     if rel == 0.0 {
         return None;
     }
+    Some(audible_seek_target(state, rel))
+}
+
+/// A seek by `rel` seconds on the track you hear (the one shown: its clock and
+/// length): its target there, or None past its end.
+fn audible_seek_target(state: &PlayerState, rel: f64) -> Option<f64> {
     let target = (state.time_secs() + rel).max(0.0);
     let len = state.total_secs();
-    Some((len <= 0.0 || target < len).then_some(target))
+    (len <= 0.0 || target < len).then_some(target)
+}
+
+/// The track you hear while the producer runs ahead of it: the one shown
+/// (`reported_pick`), else `own`.
+fn audible_track(state: &PlayerState, own: &Option<Pick>) -> Option<Pick> {
+    state.reported_pick().or_else(|| own.clone())
+}
+
+/// Sleep while the ring plays down: the producer has given it all it takes for
+/// now, which ends buffering (`player::Buffering`: the output it holds would
+/// never play it down).
+fn wait_for_room(state: &PlayerState, ms: u64) {
+    state.ring_fed.store(true, Ordering::Relaxed);
+    thread::sleep(Duration::from_millis(ms));
+    state.ring_fed.store(false, Ordering::Relaxed);
 }
 
 /// How waiting on the final track ended.
 enum TailEnd {
     /// The ring is down to the level waited for (or the producer must unwind).
     Done,
-    /// A seek past its end dropped the rest.
-    Dropped,
+    /// A seek past its end dropped the rest; the track queued after the one
+    /// heard, if any (it plays from its start).
+    Dropped(Option<Pick>),
     /// A seek landed inside it: reopen it there.
     Reopen(f64),
     /// The playlist was edited while it played (a track queued after it?).
@@ -606,15 +711,24 @@ fn wait_out_final_tail(
             return TailEnd::Done;
         }
         if let Some(target) = take_seek_for_finished_track(state) {
+            // Read before the drain, which retires what was pending.
+            let front = state.pending_track();
             state.reset_consumer_counter.store(true, Ordering::Release);
             await_consumer_drain(state);
-            return target.map_or(TailEnd::Dropped, TailEnd::Reopen);
+            return target.map_or(TailEnd::Dropped(front), TailEnd::Reopen);
         }
         if edited() {
             return TailEnd::Edited;
         }
-        thread::sleep(Duration::from_millis(10));
+        wait_for_room(state, 10);
     }
+}
+
+/// Whether the DSD converter carried from the last track (built for
+/// `carried`: DSD rate, channels) continues this one (`key`).
+/// After a skip its filters hold the end of audio that was thrown away.
+fn dsd_carry_fits(carried: (u32, usize), key: (u32, usize), is_dsd: bool, payload: bool, after_skip: bool) -> bool {
+    is_dsd && !payload && !after_skip && carried == key
 }
 
 /// A resampler handed from one track to the next so a gapless join stays
@@ -853,7 +967,8 @@ fn compute_rg_gain(mode: RgMode, tags: &RgTags) -> f32 {
 
 /// Exclusive mode: stop here so main can rebuild the stream at `rate` for
 /// `next`. Nothing can fade or carry across the rebuild, so the held tail is
-/// played out plain and a carried resampler flushed first.
+/// played out plain and a carried resampler flushed first. `heard_to_end`:
+/// see `PlayerState::rate_change_after_end`.
 #[allow(clippy::too_many_arguments)]
 fn request_rate_change(
     state: &PlayerState,
@@ -868,6 +983,7 @@ fn request_rate_change(
     mode: crate::dsd::PlayMode,
     layout: Vec<crate::channels::Pos>,
     next: Pick,
+    heard_to_end: bool,
 ) {
     if let Some(mut t) = crossfade_tail.take() {
         push_held_tail(producer, state, &mut t);
@@ -882,9 +998,10 @@ fn request_rate_change(
     if let Ok(mut l) = state.next_track_layout.lock() {
         *l = layout;
     }
-    if let Ok(mut p) = state.producer_pick.lock() {
+    if let Ok(mut p) = state.rate_change_to.lock() {
         *p = Some(next);
     }
+    state.rate_change_after_end.store(heard_to_end, Ordering::Relaxed);
     state.rate_change_needed.store(true, Ordering::Relaxed);
 }
 
@@ -894,7 +1011,7 @@ pub fn decode_playlist(
     start_at: Option<f64>,
     lineup: &mut dyn Lineup,
     producer: &mut Producer<f32>,
-    state: &PlayerState,
+    state: &Arc<PlayerState>,
     output_rate: u32,
     hq_resampler: bool,
     eq: &mut crate::eq::EqChain,
@@ -932,20 +1049,46 @@ pub fn decode_playlist(
     // Where the first track starts (a resume): applied before anything of it
     // is pushed, as a reopen's target is (see the seek handling below).
     let mut initial_seek: Option<f64> = start_at;
+    // The track about to open is the one on screen, reopened at a seek: not
+    // news to main (announced, it counted a new play and reloaded its lyrics).
+    let mut reopen_shown = false;
+    // The track about to open is the one heard, once more (repeat-one): until
+    // it starts it can still make way for the track after it.
+    let mut repeat_pass = false;
+    // No track follows `pick`, whose audio is still playing out.
+    let mut nothing_follows = false;
+    // The last track played to its end (see `request_rate_change`).
+    let mut heard_to_end = false;
     // The size of the ring this producer actually writes to, read from the
     // ring itself: `state.ring_capacity` can describe a different ring (after
     // a failed reopen at another rate), and `ring_capacity - producer.slots()`
     // would underflow.
     let ring_capacity = producer.buffer().capacity();
 
+    // The stream cannot play `$next` as it is (another rate, mode or width):
+    // main rebuilds it and starts a producer there. Asked before EVERY move to
+    // another track: after a broken file, or a `↑` while a track opened, it
+    // was not, and the one after played at the wrong rate (PCM on a DSD
+    // stream: noise).
+    macro_rules! rebuild_for {
+        ($next:ident) => {
+            if let Some((rate, mode, layout)) = rate_change_for(state, &$next.track, output_rate) {
+                request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
+                    output_rate, eq, effects, crossfeed, rate, mode, layout, $next, heard_to_end);
+                break;
+            }
+        };
+    }
+
     // An unplayable track: say so (only the first track's failure changes
     // the screen, see signal_unplayable) and move on to the one after it.
     macro_rules! skip_track {
         () => {
-            state.mark_unplayable(&pick.path, first_iteration);
+            state.mark_unplayable(&pick.track, first_iteration);
             // A start position (a resume, a reopen for a seek) was this
-            // track's: the next one starts at its own beginning.
+            // track's: the next one starts at its own beginning, and is news.
             initial_seek = None;
+            reopen_shown = false;
             // Asked after the last track that played, not the broken one: a
             // track queued after the playing one meanwhile sits before the
             // broken file, and "what follows the broken file" passed it by
@@ -957,6 +1100,7 @@ pub fn decode_playlist(
             };
             match lineup.next_after(state, &after) {
                 Some(next) => {
+                    rebuild_for!(next); // before main is told: it moves on with the change
                     signal_unplayable(state, first_iteration, &next);
                     // What the next track is asked again after, on an edit:
                     // the last track that played, kept as it was (main skips
@@ -966,6 +1110,54 @@ pub fn decode_playlist(
                     // "what follows a track that never played" means nothing
                     // once the list is reordered (the transition check covers
                     // edits there).
+                    if first_iteration {
+                        asked_after = None;
+                    }
+                    pick = next;
+                    continue;
+                }
+                None => break,
+            }
+        };
+    }
+
+    // `↑` while a track opens (never heard, so not unplayable).
+    macro_rules! skip_unopened {
+        ($repeated:expr) => {
+            state.take_skip_next();
+            // A seek still pending was for the track you hear.
+            state.take_seek();
+            // Tracks queued but not heard yet: `↑` goes one past the track
+            // you hear, the first of them (read before the drain retires them).
+            let front = state.pending_track_after_heard();
+            state.reset_consumer_counter.store(true, Ordering::Release);
+            await_consumer_drain(state);
+            initial_seek = None;
+            reopen_shown = false;
+            // Opening behind a track that ran to its end, it is the next one
+            // itself: asked for again, and passed over only if `↑` comes once
+            // more (a server may never send it). Not a repeat pass: what
+            // follows that.
+            let is_next = !first_iteration && !prev_track_skipped && !$repeated;
+            prev_track_skipped = true;
+            heard_to_end = false;
+            // What the track left behind held back is not played either.
+            crossfade_tail = None;
+            carry = None;
+            if let Some(front) = front {
+                asked_after = None;
+                pick = front;
+                continue;
+            }
+            if is_next {
+                continue;
+            }
+            match lineup.next_after(state, &pick) {
+                Some(next) => {
+                    rebuild_for!(next);
+                    // The producer's first track was never shown playing:
+                    // main moves on with this one (as for a broken file).
+                    signal_unplayable(state, first_iteration, &next);
                     if first_iteration {
                         asked_after = None;
                     }
@@ -987,27 +1179,143 @@ pub fn decode_playlist(
         {
             break;
         }
+        // Read once: every other way round the loop opens a track anew.
+        let repeated = std::mem::take(&mut repeat_pass);
 
-        let path_buf = pick.path.clone();
+        if std::mem::take(&mut nothing_follows) {
+            // Last track: its decode is done but its audio is still
+            // playing. Stay until it has, so a seek in those seconds
+            // reaches this track instead of lingering until a respawned
+            // producer applies it to another one, and so a track queued
+            // meanwhile follows it.
+            if producer_should_unstick(state) {
+                break;
+            }
+            // Until ~0.5 s is left the held crossfade tail and the carried
+            // resampler stay held, so a track queued meanwhile gets the
+            // join any next track gets: crossfaded, or gapless through the
+            // same resampler. Letting go of them at once gave it a fresh
+            // resampler's start-up dip and no crossfade. Past that point
+            // they are played out, and a later queue simply follows.
+            let hold_level = output_rate as usize; // ~0.5 s stereo, as the drain wait
+            let mut held = crossfade_tail.is_some() || carry.is_some();
+            // Edits are looked for against the generation the producer
+            // last knew of (its pick's), not the one when the wait began:
+            // a track queued between "nothing follows" and this point was
+            // already counted then, never seen, and followed only once the
+            // ring had run dry. An edit the answer already covered costs
+            // one more question, answered "nothing" again.
+            let mut seen_gen = pick.gen;
+            let mut reopen_last = false;
+            let next = loop {
+                let down_to = if held { hold_level } else { 0 };
+                // Repeat-one pressed while it plays out counts as an edit.
+                let repeat_now = || state.repeat_mode() == crate::state::RepeatMode::One && state.pending_track().is_none();
+                match wait_out_final_tail(producer, state, ring_capacity, down_to, || lineup.generation(state) != seen_gen || repeat_now()) {
+                    TailEnd::Done if held && !producer_should_unstick(state) => {
+                        if let Some(mut t) = crossfade_tail.take() {
+                            push_held_tail(producer, state, &mut t);
+                        }
+                        if let Some(c) = carry.take() {
+                            flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
+                        }
+                        held = false;
+                    }
+                    TailEnd::Done => {
+                        // An edit in the very last moment still counts.
+                        break if lineup.generation(state) != seen_gen && !producer_should_unstick(state) {
+                            lineup.next_after(state, &pick)
+                        } else {
+                            None
+                        };
+                    }
+                    TailEnd::Dropped(front) => {
+                        crossfade_tail = None;
+                        carry = None;
+                        // Queued but not heard: it plays from its start.
+                        if let Some(front) = front {
+                            pick = front;
+                            asked_after = None;
+                            initial_seek = None;
+                            prev_track_skipped = true;
+                            reopen_last = true;
+                        }
+                        break None;
+                    }
+                    TailEnd::Reopen(target) => {
+                        // The held audio is pre-seek audio. The track
+                        // heard is reopened, which is the one shown.
+                        crossfade_tail = None;
+                        carry = None;
+                        pick = audible_track(state, &last_track).unwrap_or(pick);
+                        reopen_shown = true;
+                        asked_after = None;
+                        initial_seek = Some(target);
+                        prev_track_skipped = true;
+                        reopen_last = true;
+                        break None;
+                    }
+                    TailEnd::Edited if repeat_now() => {
+                        asked_after = None;
+                        initial_seek = None;
+                        repeat_pass = true;
+                        reopen_last = true;
+                        break None;
+                    }
+                    TailEnd::Edited => {
+                        seen_gen = lineup.generation(state);
+                        if let Some(next) = lineup.next_after(state, &pick) {
+                            break Some(next);
+                        }
+                    }
+                }
+            };
+            if reopen_last {
+                continue; // at the seek target, or again from the top
+            }
+            match next {
+                Some(next) => {
+                    rebuild_for!(next);
+                    asked_after = Some(std::mem::replace(&mut pick, next));
+                }
+                None => break,
+            }
+        }
+
+        let path_buf = pick.track.clone();
         let path = &path_buf;
         if let Ok(mut d) = state.producer_decoding.lock() {
             *d = Some(pick.clone());
         }
 
         // --- Open file and probe format ---
-        let file = match File::open(path) {
-            Ok(f) => f,
+        // Where this track starts: where it is taken up again if its server
+        // goes away before any of it is decoded.
+        let opened_at = initial_seek.unwrap_or(0.0);
+        let (source, hint) = match crate::track::open_track(path, unstick(state), Arc::clone(&state.net_waiting)) {
+            Ok(opened) => opened,
+            // The server went away, not the song: hold here (see `lost`).
+            Err(e) if crate::remote_reader::is_network_error(&e) => {
+                if producer_should_unstick(state) {
+                    break;
+                }
+                if cancelled_by_user(state) {
+                    skip_unopened!(repeated);
+                }
+                state.set_server_lost(pick.clone(), opened_at);
+                break;
+            }
             Err(e) => {
                 state.report_skip_error(path, &e);
                 skip_track!();
             }
         };
-        let mss = MediaSourceStream::new(Box::new(file), Default::default());
-
-        let mut hint = Hint::new();
-        if let Some(ext) = path.extension() {
-            hint.with_extension(ext.to_str().unwrap_or(""));
-        }
+        let net_failed = Arc::new(AtomicBool::new(false));
+        let source = match path {
+            crate::track::Track::Remote(_) => Box::new(NotedSource { source, failed: Arc::clone(&net_failed) }),
+            crate::track::Track::Local(_) => source,
+        };
+        let mss = MediaSourceStream::new(source, Default::default());
 
         // Skip embedded picture (cover art) reads in the decoder thread —
         // covers are loaded by a dedicated worker (`spawn_cover_worker`) that
@@ -1019,6 +1327,17 @@ pub fn decode_playlist(
             .probe(&hint, mss, FormatOptions::default(), meta_opts)
         {
             Ok(p) => p,
+            // The network, whatever symphonia makes of it: not a broken file.
+            Err(_) if net_failed.load(Ordering::Relaxed) => {
+                if producer_should_unstick(state) {
+                    break;
+                }
+                if cancelled_by_user(state) {
+                    skip_unopened!(repeated);
+                }
+                state.set_server_lost(pick.clone(), opened_at);
+                break;
+            }
             Err(e) => {
                 state.report_skip_error(path, &e);
                 skip_track!();
@@ -1059,7 +1378,7 @@ pub fn decode_playlist(
         let is_dsd = audio_params.codec == crate::dsd::CODEC_DSD;
         let payload = is_dsd && state.stream_mode().is_payload();
         let dsd_key = (audio_params.sample_rate.unwrap_or(0), audio_params.channels.as_ref().map_or(0, |c| c.count()));
-        let carried = dsd_carry.take().filter(|c| is_dsd && !payload && (c.0, c.1) == dsd_key);
+        let carried = dsd_carry.take().filter(|c| dsd_carry_fits((c.0, c.1), dsd_key, is_dsd, payload, prev_track_skipped));
         let made = if let Some((_, _, d)) = carried {
             Ok(d)
         } else if payload {
@@ -1120,7 +1439,10 @@ pub fn decode_playlist(
 
         // AAC in MP4: the real audio inside the decoded stream, in frames at
         // the track's sample rate (see gapless.rs).
-        let gapless = crate::gapless::for_mp4(path, &revisions, sample_rate, Some(track.id)).map(|g| g.with_length_from(total));
+        let gapless = crate::gapless::for_mp4(path.ext_hint(), &revisions, sample_rate, Some(track.id), || {
+            crate::track::open_track(path, unstick(state), Arc::clone(&state.net_waiting)).ok().map(|(s, _)| s)
+        })
+        .map(|g| g.with_length_from(total));
         let total = gapless.and_then(|g| g.length).unwrap_or(total);
         // Priming frames are not part of the track's time: the clock and seek
         // targets are shifted by them.
@@ -1128,8 +1450,9 @@ pub fn decode_playlist(
 
         let mut broke_for_skip = false;
         let mut skipped = false;
-        // Set when a seek aimed at the previous track needs it reopened.
-        let mut reopen: Option<(Pick, f64)> = None;
+        // A skip or seek aimed at the track you hear, not this one: reopen
+        // that pick at the target (None: from its start).
+        let mut reopen: Option<(Pick, Option<f64>)> = None;
 
         // Wait for buffer to drain so display update matches audio playback.
         // Gated on "not the first decoded track of this producer" rather than
@@ -1138,14 +1461,35 @@ pub fn decode_playlist(
         // ring (~4 s) before the restart is audible.
         if !first_iteration {
             let drain_threshold = output_rate as usize; // ~0.5s stereo
+            let mut pass_dropped = false;
             loop {
+                // Repeat-one switched off before this pass started (Shift+R
+                // goes through it on the way to off): it is not played.
+                if repeated && state.repeat_mode() != crate::state::RepeatMode::One {
+                    pass_dropped = true;
+                    break;
+                }
                 let buffered = ring_capacity - producer.slots();
-                if buffered <= drain_threshold { break; }
+                if buffered <= drain_threshold {
+                    // A repeat pass starts without a crossfade: the tail held
+                    // for one plays out plain, from where the fade would begin.
+                    match crossfade_tail.take_if(|_| repeated) {
+                        Some(mut t) => {
+                            push_held_tail(producer, state, &mut t);
+                            continue;
+                        }
+                        None => break,
+                    }
+                }
                 if producer_should_unstick(state) {
                     broke_for_skip = true;
                     break;
                 }
                 if state.take_skip_next() {
+                    // With tracks queued but not heard (short ones), the next
+                    // after the track you hear is the first of them, not this.
+                    reopen = state.pending_track_after_heard().map(|front| (front, None));
+                    heard_to_end = false;
                     state.reset_consumer_counter.store(true, Ordering::Release);
                     await_consumer_drain(state);
                     // The held tail and any carried resampler input belong to
@@ -1153,6 +1497,9 @@ pub fn decode_playlist(
                     crossfade_tail = None;
                     carry = None;
                     prev_track_skipped = true;
+                    // `↑` moves on from a repeated track, as it does earlier
+                    // in it.
+                    pass_dropped = repeated && reopen.is_none();
                     break;
                 }
                 // A seek here is aimed at the PREVIOUS track: its decode has
@@ -1161,25 +1508,51 @@ pub fn decode_playlist(
                 // (about to be zeroed), it would jump the next track ahead or
                 // drop a backward seek.
                 if let Some(target) = take_seek_for_finished_track(state) {
+                    let front = state.pending_track();
+                    heard_to_end = false;
                     state.reset_consumer_counter.store(true, Ordering::Release);
                     await_consumer_drain(state);
                     crossfade_tail = None;
                     carry = None;
                     prev_track_skipped = true;
-                    reopen = last_track.clone().zip(target);
+                    // Past the heard track's end: the next after it from its
+                    // start (with none queued, this one, as it is).
+                    reopen = match target {
+                        Some(t) => audible_track(state, &last_track).map(|p| (p, Some(t))),
+                        None => front.map(|f| (f, None)),
+                    };
                     break;
                 }
-                if state.is_paused() {
-                    thread::sleep(Duration::from_millis(50));
-                } else {
-                    thread::sleep(Duration::from_millis(10));
+                // Repeat-one pressed after this track was picked: the track
+                // that just ended plays again instead (nothing of this one
+                // has been pushed). Not with tracks queued unheard: the one
+                // to repeat is the one heard, and that would take a drain.
+                if let Some(prev) = asked_after.as_ref().filter(|_| {
+                    state.repeat_mode() == crate::state::RepeatMode::One && state.pending_track().is_none()
+                }) {
+                    reopen = Some((prev.clone(), None));
+                    repeat_pass = true;
+                    break;
                 }
+                wait_for_room(state, if state.is_paused() { 50 } else { 10 });
             }
             if broke_for_skip { break; }
-            if let Some((a, t)) = reopen {
+            // What follows the track heard, as if it had never been repeated.
+            if pass_dropped {
+                match lineup.next_after(state, &pick) {
+                    Some(next) => {
+                        rebuild_for!(next);
+                        asked_after = Some(std::mem::replace(&mut pick, next));
+                    }
+                    None => nothing_follows = true,
+                }
+                continue;
+            }
+            if let Some((a, t)) = reopen.take() {
+                reopen_shown = t.is_some();
                 pick = a;
                 asked_after = None;
-                initial_seek = Some(t);
+                initial_seek = t;
                 continue;
             }
             // The list was edited while this track waited (a queued track, a
@@ -1188,13 +1561,9 @@ pub fn decode_playlist(
             // the join stays gapless.
             if let Some(prev) = asked_after.as_ref().filter(|_| lineup.generation(state) != pick.gen) {
                 match lineup.next_after(state, prev) {
-                    Some(fresh) if fresh.path == pick.path => pick = fresh,
+                    Some(fresh) if fresh.track == pick.track => pick = fresh,
                     Some(fresh) => {
-                        if let Some((rate, mode, layout)) = rate_change_for(state, &fresh.path, output_rate) {
-                            request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                                output_rate, eq, effects, crossfeed, rate, mode, layout, fresh);
-                            break;
-                        }
+                        rebuild_for!(fresh);
                         pick = fresh;
                         continue;
                     }
@@ -1265,39 +1634,33 @@ pub fn decode_playlist(
             None
         };
 
-        // --- Update track info ---
-        state.track_info_ready.store(false, Ordering::Relaxed);
-        state.sample_rate.store(sample_rate as u64, Ordering::Relaxed);
-        state.dsd_rate.store(if is_dsd { dsd_key.0 } else { 0 }, Ordering::Relaxed);
-        state.total_samples.store(total, Ordering::Relaxed);
-        // A track opened at a target (a resume, a reopen for a seek) reads
-        // the target from the start: the seek below drains the ring and then
-        // clocks the position it reached, and until then 0 showed 00:00 —
-        // for up to the drain's 250 ms with no stream open.
-        state.samples_played.store(
-            initial_seek.map_or(0, |t| (t.max(0.0) * output_rate as f64) as u64),
-            Ordering::Relaxed,
-        );
-        // Whatever is still queued belongs to the previous track; the clock
-        // starts counting this one only once that has played (see state.rs).
-        // A seek drains it all, so a track opened at a target has none.
-        state.clock_preroll.store(
-            if initial_seek.is_some() { 0 } else { ((ring_capacity - producer.slots()) / 2) as u64 },
-            Ordering::Relaxed,
-        );
+        // --- Track info: shown when this track's first frame PLAYS ---
+        // What is still queued belongs to the tracks before it (about 0.5 s:
+        // published now, the title, format and clock switched that early).
+        // A producer's first track and a track opened at a target (the ring
+        // drained) have nothing ahead and are shown at once — a target from
+        // the start: until the seek below had drained the ring and clocked
+        // it, 0 showed 00:00 for up to the drain's 250 ms with no stream open.
+        // Every later track is news to main, repeat-one passes included (the
+        // UI resets lyrics scroll and position for the restarted track).
         last_track = Some(pick.clone());
-        state.channels.store(src_channels, Ordering::Relaxed);
-        state.bits_per_sample.store(bits_per_sample as usize, Ordering::Relaxed);
         let rg_db = if rg_linear == 1.0 { 0.0 } else { 20.0 * rg_linear.log10() };
-        state.rg_gain_db.store(rg_db.to_bits(), Ordering::Relaxed);
-        state.track_info_ready.store(true, Ordering::Relaxed);
-
-        // Signal track transition (skip for the producer's first track — main
-        // thread already knows). Repeat-one passes signal too, so the UI
-        // resets lyrics scroll and position for the restarted track.
-        if !first_iteration {
-            state.signal_next_track(&pick);
-        }
+        let details = TrackDetails {
+            sample_rate: sample_rate as u64,
+            dsd_rate: if is_dsd { dsd_key.0 } else { 0 },
+            total_samples: total,
+            channels: src_channels,
+            bits_per_sample: bits_per_sample as usize,
+            rg_gain_db: rg_db,
+        };
+        let queued = if first_iteration || initial_seek.is_some() {
+            0
+        } else {
+            queued_frames(ring_capacity, producer.slots(), state.ring_layout().len())
+        };
+        let clock_from = initial_seek.map_or(0, |t| (t.max(0.0) * output_rate as f64) as u64);
+        state.queue_track_start(pick.clone(), details, !first_iteration && !reopen_shown, queued, clock_from);
+        reopen_shown = false;
         // Reset the DSP filters only where the audio actually jumps: the first
         // track of a producer (it follows a skip-back, a jump, a respawn) or
         // after a skip. A natural track change is continuous audio — resetting
@@ -1328,6 +1691,10 @@ pub fn decode_playlist(
         // Start time of the last decoded packet — where decoding resumes if a
         // seek fails after the ring has been drained.
         let mut decode_pos_secs = 0.0f64;
+        // The end of the last packet decoded: where the track is taken up
+        // again if its server goes away (`lost`).
+        let mut decoded_end_secs = opened_at;
+        let mut lost: Option<f64> = None;
         // Damaged packets: skipped, said once per track, and only a long run
         // of them (the stream is unreadable from here) ends the track.
         let mut bad_in_a_row = 0usize;
@@ -1343,7 +1710,7 @@ pub fn decode_playlist(
         let mut report_damage = |state: &PlayerState| {
             if !damage_reported {
                 damage_reported = true;
-                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = path.display_fallback();
                 if let Ok(mut n) = state.decode_notice.lock() {
                     *n = Some(format!("{name}: damaged audio skipped"));
                 }
@@ -1352,8 +1719,7 @@ pub fn decode_playlist(
         // Where playback is in a chained stream (concatenated Ogg).
         let mut links = Links::default();
         let chained_capable = path
-            .extension()
-            .and_then(|e| e.to_str())
+            .ext_hint()
             .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ogg" | "oga" | "opus"));
         let mut pending: Vec<f32> = Vec::with_capacity(chunk_size * channels * 2);
         if let Some(p) = carried_pending.take() {
@@ -1393,7 +1759,11 @@ pub fn decode_playlist(
             }
             // Check skip-next — flush buffer and advance to next track
             if state.take_skip_next() {
-                if ring_capacity - producer.slots() > 0 {
+                // This track is queued but not heard yet: `↑` goes one past
+                // the track you hear, the first queued after it (with only
+                // repeat passes of it queued, what follows this track).
+                reopen = state.pending_track_after_heard().map(|front| (front, None));
+                if reopen.is_some() || ring_capacity - producer.slots() > 0 {
                     state.reset_consumer_counter.store(true, Ordering::Release);
                     await_consumer_drain(state);
                 }
@@ -1404,6 +1774,21 @@ pub fn decode_playlist(
             // Handle seek. `initial_seek` is an absolute target carried in by a
             // reopen; relative requests made meanwhile stack on top of it.
             let rel = state.take_seek();
+            // A seek while this track is queued but not heard is the heard
+            // track's: reopen that at its target (past its end: the first
+            // queued track from its start).
+            if rel != 0.0 && initial_seek.is_none() {
+                if let Some(front) = state.pending_track() {
+                    reopen = match audible_seek_target(state, rel) {
+                        Some(t) => Some((audible_track(state, &last_track).unwrap_or(front), Some(t))),
+                        None => Some((front, None)),
+                    };
+                    state.reset_consumer_counter.store(true, Ordering::Release);
+                    await_consumer_drain(state);
+                    skipped = true;
+                    break;
+                }
+            }
             let seek_to = match initial_seek.take() {
                 Some(t) => {
                     reopened = true;
@@ -1413,37 +1798,51 @@ pub fn decode_playlist(
                 None => None,
             };
             if let Some(new_time) = seek_to {
+                let mut in_link = false;
                 // A chained stream's demuxer seeks within ONE link: bring the
                 // reader to the link that holds the target first. Before the
                 // current link, start over from the first; past it, skip
                 // through packets (no decoding) link by link.
                 if chained_capable {
                     if new_time < links.start_secs {
-                        if let Some((f, t, d)) = open_first_link(path, sample_rate) {
+                        if let Some((f, t, d)) = open_first_link(path, state, sample_rate) {
                             (format, track, decoder) = (f, t, d);
                             track_id = track.id;
                             links.start_secs = 0.0;
                             links.index = 0;
+                            links.end_secs = 0.0;
                         }
                     }
-                    while let Some(n) = track.num_frames {
-                        if new_time < links.start_secs + n as f64 / sample_rate as f64 {
+                    // Past damage too (as playing does), and through a link
+                    // with no length, measured by its packets as it goes.
+                    let mut bad = 0;
+                    loop {
+                        if new_time < links.start_secs + links.len_secs(&track, sample_rate) {
+                            in_link = true;
                             break;
                         }
                         match format.next_packet() {
-                            Ok(Some(_)) => {}
+                            Ok(Some(p)) => {
+                                bad = 0;
+                                if p.track_id == track_id {
+                                    links.read(&p, &track);
+                                }
+                            }
                             Err(symphonia::core::errors::Error::ResetRequired) => {
                                 if !enter_next_link(format.as_mut(), &mut track, &mut decoder, &mut links, sample_rate, state) {
                                     break;
                                 }
                                 track_id = track.id;
                             }
+                            Err(e) if skip_bad_packet(&e, bad) => bad += 1,
                             _ => break, // no further link: past the end, below
                         }
                     }
                 }
                 let track_len = state.total_secs();
-                if track_len > 0.0 && new_time >= track_len {
+                // Within a link found by the walk it is not past the end,
+                // though a link with no length is not in the total yet.
+                if !in_link && track_len > 0.0 && new_time >= track_len {
                     // Past the end: move on to the next track (draining and
                     // letting the seek fail with OutOfRange would drop a
                     // ring's worth of audio and leave the clock behind).
@@ -1466,7 +1865,6 @@ pub fn decode_playlist(
 
                 state.reset_consumer_counter.store(true, Ordering::Release);
                 await_consumer_drain(state);
-                state.clock_preroll.store(0, Ordering::Relaxed);
 
                 // 0.6 replaced the infallible From<f64> with a checked
                 // constructor; an unrepresentable target just skips the seek.
@@ -1474,11 +1872,11 @@ pub fn decode_playlist(
                 // demuxer has no view of earlier links): a target before the
                 // link starts lands on its start.
                 let link_time = (new_time - links.start_secs + priming_secs).max(0.0);
-                let landed = Time::try_from_secs_f64(link_time).and_then(|time| {
-                    format.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(track_id) }).ok()
-                });
+                let landed = Time::try_from_secs_f64(link_time)
+                    .map(|time| format.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(track_id) }));
+                let mut past_end = false;
                 let clock_at = match landed {
-                    Some(seeked) => {
+                    Some(Ok(seeked)) => {
                         // Codec state (MP3 bit reservoir, AAC/Vorbis overlap)
                         // belongs to the old position; symphonia requires a
                         // reset after a seek.
@@ -1493,20 +1891,50 @@ pub fn decode_playlist(
                             .map(|t| (links.start_secs + t.as_secs_f64() - priming_secs).max(0.0))
                             .unwrap_or(new_time)
                     }
+                    // The link's last moments: its timestamps can start below
+                    // zero (Vorbis: one block), so they end before its length
+                    // does. The next link's start is as near; carrying on from
+                    // here played the whole link again.
+                    Some(Err(symphonia::core::errors::Error::SeekError(SeekErrorKind::OutOfRange))) if chained_capable => {
+                        loop {
+                            match format.next_packet() {
+                                Ok(Some(_)) => {}
+                                Err(symphonia::core::errors::Error::ResetRequired)
+                                    if enter_next_link(format.as_mut(), &mut track, &mut decoder, &mut links, sample_rate, state) =>
+                                {
+                                    track_id = track.id;
+                                    settling = SETTLE_PACKETS;
+                                    break;
+                                }
+                                Ok(None) | Err(symphonia::core::errors::Error::ResetRequired) => {
+                                    past_end = true;
+                                    break;
+                                }
+                                Err(_) => break, // the read below meets it again
+                            }
+                        }
+                        links.start_secs
+                    }
                     // The seek failed after the ring was already drained: the
                     // decoder carries on from where it was, and so does the
                     // clock (not a ring's depth behind the audio).
-                    None => decode_pos_secs,
+                    _ => decode_pos_secs,
                 };
+                if past_end {
+                    skipped = true;
+                    break;
+                }
                 state
                     .samples_played
                     .store((clock_at * output_rate as f64) as u64, Ordering::Relaxed);
+                // Drawn now, not at the next idle frame (up to 250 ms later).
+                state.note_remote_change();
             }
 
             // Throttle when buffer is full
             let free = producer.slots();
             if free < ring_capacity / 4 {
-                thread::sleep(Duration::from_millis(20));
+                wait_for_room(state, 20);
                 continue;
             }
 
@@ -1575,10 +2003,21 @@ pub fn decode_playlist(
                     }
                     continue;
                 }
+                // The server went away mid-track: everything decoded plays
+                // out, then main starts the track again here once it is back.
+                Err(symphonia::core::errors::Error::IoError(e)) if crate::remote_reader::is_network_error(&e) => {
+                    // A quit, jump or `↑`: the loop's top takes it.
+                    if cancelled_by_user(state) {
+                        continue;
+                    }
+                    lost = Some(decoded_end_secs);
+                    break;
+                }
                 Err(_) => break,    // I/O error, or too much damage in a row
             };
 
             if packet.track_id != track_id { continue; }
+            links.read(&packet, &track);
             let packet_secs = track.time_base.and_then(|tb| tb.calc_time(packet.pts)).map(|t| t.as_secs_f64());
             if let Some(t) = packet_secs {
                 decode_pos_secs = (links.start_secs + t - priming_secs).max(0.0);
@@ -1588,6 +2027,10 @@ pub fn decode_playlist(
             let decoded = match decoder.decode(&packet) {
                 Ok(d) => {
                     bad_in_a_row = 0;
+                    // (Not from the packet's duration: a WAV packet's is 0.)
+                    if let Some(t) = packet_secs {
+                        decoded_end_secs = (links.start_secs + t - priming_secs).max(0.0) + d.frames() as f64 / sample_rate as f64;
+                    }
                     d
                 }
                 Err(_) => {
@@ -1692,6 +2135,19 @@ pub fn decode_playlist(
             }
         }
 
+        // A skip or seek aimed at the track you hear (see above): nothing of
+        // this track was heard, and what was queued is gone.
+        if let Some((a, t)) = reopen.take() {
+            crossfade_tail = None;
+            carry = None;
+            prev_track_skipped = true;
+            reopen_shown = t.is_some();
+            pick = a;
+            asked_after = None;
+            initial_seek = t;
+            continue;
+        }
+
         // What comes next: the same track (repeat-one), or main's answer
         // for the track after this one (see `Lineup`) — asked now, at the
         // end of the track's input, because the carry, the held tail and an
@@ -1706,12 +2162,13 @@ pub fn decode_playlist(
         // the end, a good one can give nothing but packets that fail. (A seek
         // during the track does not count: a track that played before it has
         // audio, and a broken one stays broken whatever is pressed.)
-        if !had_audio && !reopened && !skipped && !broke_for_skip {
+        if !had_audio && !reopened && !skipped && !broke_for_skip && lost.is_none() {
             state.report_skip_error(path, "no audio");
             state.mark_unplayable(path, true);
         }
-        let repeat_one = state.repeat_mode() == crate::state::RepeatMode::One && !skipped && (had_audio || reopened);
-        let next: Option<Pick> = if broke_for_skip || repeat_one {
+        heard_to_end = !skipped && (had_audio || reopened);
+        let repeat_one = state.repeat_mode() == crate::state::RepeatMode::One && heard_to_end;
+        let next: Option<Pick> = if broke_for_skip || repeat_one || lost.is_some() {
             None
         } else {
             lineup.next_after(state, &pick)
@@ -1767,13 +2224,17 @@ pub fn decode_playlist(
         if broke_for_skip {
             break; // Exit entire function
         }
+        // Held on a lost server: what was decoded is played out (the tail and
+        // the carried resampler after the loop), then main takes over.
+        if let Some(at) = lost {
+            state.set_server_lost(pick.clone(), at);
+            break;
+        }
 
-        // Repeat-one: replay the same track without a crossfade — so the tail
-        // that was held back for one is played out plain instead of lost.
+        // Repeat-one: the same track again, without a crossfade (the tail held
+        // back for one is played out plain in the wait for its start).
         if repeat_one {
-            if let Some(mut t) = crossfade_tail.take() {
-                push_held_tail(producer, state, &mut t);
-            }
+            repeat_pass = true;
             // The same track again, not an answer: nothing to ask again about
             // (the transition check still catches an edit that moved it).
             asked_after = None;
@@ -1782,100 +2243,15 @@ pub fn decode_playlist(
 
         match next {
             Some(next) => {
-                // Exclusive mode: the next track needs the stream at another rate.
-                if let Some((rate, mode, layout)) = rate_change_for(state, &next.path, output_rate) {
-                    request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                        output_rate, eq, effects, crossfeed, rate, mode, layout, next);
-                    break; // Exit decode_playlist for stream rebuild
-                }
+                rebuild_for!(next);
                 let finished = std::mem::replace(&mut pick, next);
                 // After a track that gave no audio, not asked again (see
                 // skip_track!).
                 asked_after = had_audio.then_some(finished);
             }
             None => {
-                // Last track: its decode is done but its audio is still
-                // playing. Stay until it has, so a seek in those seconds
-                // reaches this track instead of lingering until a respawned
-                // producer applies it to another one, and so a track queued
-                // meanwhile follows it.
-                if producer_should_unstick(state) {
-                    break;
-                }
-                // Until ~0.5 s is left the held crossfade tail and the carried
-                // resampler stay held, so a track queued meanwhile gets the
-                // join any next track gets: crossfaded, or gapless through the
-                // same resampler. Letting go of them at once gave it a fresh
-                // resampler's start-up dip and no crossfade. Past that point
-                // they are played out, and a later queue simply follows.
-                let hold_level = output_rate as usize; // ~0.5 s stereo, as the drain wait
-                let mut held = crossfade_tail.is_some() || carry.is_some();
-                // Edits are looked for against the generation the producer
-                // last knew of (its pick's), not the one when the wait began:
-                // a track queued between "nothing follows" and this point was
-                // already counted then, never seen, and followed only once the
-                // ring had run dry. An edit the answer already covered costs
-                // one more question, answered "nothing" again.
-                let mut seen_gen = pick.gen;
-                let mut reopen_last = false;
-                let next = loop {
-                    let down_to = if held { hold_level } else { 0 };
-                    match wait_out_final_tail(producer, state, ring_capacity, down_to, || lineup.generation(state) != seen_gen) {
-                        TailEnd::Done if held && !producer_should_unstick(state) => {
-                            if let Some(mut t) = crossfade_tail.take() {
-                                push_held_tail(producer, state, &mut t);
-                            }
-                            if let Some(c) = carry.take() {
-                                flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
-                            }
-                            held = false;
-                        }
-                        TailEnd::Done => {
-                            // An edit in the very last moment still counts.
-                            break if lineup.generation(state) != seen_gen && !producer_should_unstick(state) {
-                                lineup.next_after(state, &pick)
-                            } else {
-                                None
-                            };
-                        }
-                        TailEnd::Dropped => {
-                            crossfade_tail = None;
-                            carry = None;
-                            break None;
-                        }
-                        TailEnd::Reopen(target) => {
-                            // The held audio is pre-seek audio.
-                            crossfade_tail = None;
-                            carry = None;
-                            pick = last_track.clone().unwrap_or(pick);
-                            asked_after = None;
-                            initial_seek = Some(target);
-                            prev_track_skipped = true;
-                            reopen_last = true;
-                            break None;
-                        }
-                        TailEnd::Edited => {
-                            seen_gen = lineup.generation(state);
-                            if let Some(next) = lineup.next_after(state, &pick) {
-                                break Some(next);
-                            }
-                        }
-                    }
-                };
-                if reopen_last {
-                    continue; // at the seek target
-                }
-                match next {
-                    Some(next) => {
-                        if let Some((rate, mode, layout)) = rate_change_for(state, &next.path, output_rate) {
-                            request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                                output_rate, eq, effects, crossfeed, rate, mode, layout, next);
-                            break;
-                        }
-                        asked_after = Some(std::mem::replace(&mut pick, next));
-                    }
-                    None => break,
-                }
+                // Nothing follows: its audio plays out first (the loop's top).
+                nothing_follows = true;
             }
         }
     }
@@ -1895,7 +2271,7 @@ pub fn decode_playlist(
         }
     }
 
-    if !state.rate_change_needed.load(Ordering::Relaxed) {
+    if !state.rate_change_needed.load(Ordering::Relaxed) && !state.server_lost_pending() {
         state.producer_done.store(true, Ordering::Relaxed);
     }
 }
@@ -2099,27 +2475,35 @@ mod tests {
 #[cfg(test)]
 mod chain_tests {
     use super::*;
+    use crate::track::Track;
+    use std::fs::File;
+    use symphonia::core::formats::probe::Hint;
 
     /// The producer's lineup in tests: a fixed list, never edited.
-    struct FixedLineup(Vec<PathBuf>);
+    struct FixedLineup(Vec<Track>);
 
     impl FixedLineup {
-        fn start(list: &[PathBuf]) -> Pick {
-            Pick { index: 0, path: list[0].clone(), gen: 0 }
+        fn start<T: Clone + Into<Track>>(list: &[T]) -> Pick {
+            Pick { index: 0, track: list[0].clone().into(), gen: 0 }
+        }
+
+        fn of<T: Clone + Into<Track>>(list: &[T]) -> FixedLineup {
+            FixedLineup(list.iter().cloned().map(Into::into).collect())
         }
     }
 
     impl Lineup for FixedLineup {
-        fn next_after(&mut self, _: &PlayerState, after: &Pick) -> Option<Pick> {
-            let i = after.index + 1;
-            self.0.get(i).map(|p| Pick { index: i, path: p.clone(), gen: 0 })
+        /// Files found unplayable are passed over, as main does.
+        fn next_after(&mut self, state: &PlayerState, after: &Pick) -> Option<Pick> {
+            let i = (after.index + 1..self.0.len()).find(|&i| !state.is_unplayable(&self.0[i]))?;
+            Some(Pick { index: i, track: self.0[i].clone(), gen: 0 })
         }
 
         fn generation(&self, _: &PlayerState) -> u64 {
             0
         }
     }
-    use crate::state::RgMode;
+    use crate::state::{AfterPlayOut, RgMode};
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Instant;
@@ -2137,10 +2521,290 @@ mod chain_tests {
         state.exclusive.store(true, std::sync::atomic::Ordering::Relaxed);
         *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 352_800)], max: 352_800, ..Default::default() });
         state.set_stream_mode(crate::dsd::PlayMode::Dop);
-        assert_eq!(super::rate_change_for(&state, &path, 176_400), Some((176_400, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())));
+        assert_eq!(super::rate_change_for(&state, &path.clone().into(), 176_400), Some((176_400, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())));
         state.set_stream_mode(crate::dsd::PlayMode::Pcm);
-        assert_eq!(super::rate_change_for(&state, &path, 176_400), None, "same rate, same mode");
+        assert_eq!(super::rate_change_for(&state, &path.clone().into(), 176_400), None, "same rate, same mode");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A rate change after a short track: the producer asks for it the moment
+    /// that track's input ends, while the track is still pending (not heard).
+    /// The request must not stand in for the shown track: overwriting it, the
+    /// short track was never shown, or the rate-change handler restarted it.
+    #[test]
+    fn a_rate_change_request_leaves_the_pending_track_to_be_shown() {
+        let dir = std::env::temp_dir().join(format!("keet_rate_pending_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, rate: u32, secs: f32| {
+            let path = dir.join(name);
+            let s = sine(rate, secs, 440.0, 0.3);
+            write_wav(&path, rate, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+            path
+        };
+        let list = vec![mk("a.wav", 44_100, 1.0), mk("b.wav", 44_100, 0.5), mk("c.wav", 96_000, 0.5)];
+        let rate = 44_100u32;
+        let state = Arc::new(PlayerState::new());
+        state.exclusive.store(true, Ordering::Relaxed);
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], max: 96_000, ..Default::default() });
+        let cap = crate::state::ring_capacity(rate, 2);
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        state.output_rate.store(rate as u64, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let first = FixedLineup::start(&list);
+        *state.producer_pick.lock().unwrap() = Some(first.clone());
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        let st = Arc::clone(&state);
+        let lineup_list = list.clone();
+        let handle = thread::spawn(move || {
+            let (mut eq, mut fx, mut cf) = (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(rate as f32), crate::crossfeed::CrossfeedFilter::new());
+            decode_playlist(first, None, &mut FixedLineup::of(&lineup_list), &mut producer, &st, rate, true,
+                &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
+                0, &mut cf, &crate::crossfeed::builtin_presets());
+        });
+        // A paced consumer until the producer asks for the rate change.
+        let t0 = Instant::now();
+        while !state.rate_change_needed.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "no rate change asked for");
+            if state.take_drain_request() {
+                while consumer.pop().is_ok() {}
+            }
+            for _ in 0..441 {
+                let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
+                state.samples_played.fetch_add(1, Ordering::Relaxed);
+            }
+            state.promote_due();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = handle.join();
+        assert_eq!(state.rate_change_to.lock().unwrap().as_ref().map(|p| p.index), Some(2), "the rate change is for c");
+        assert_eq!(state.reported_pick().map(|p| p.index), Some(0), "a is still shown: b is pending, not overwritten");
+        assert_eq!(state.pending_track().map(|p| p.index), Some(1), "b is shown when it plays");
+        // Main takes `↑` from here on: b, queued at this rate, is the next.
+        state.next();
+        assert!(matches!(state.after_play_out(), AfterPlayOut::Play(p) if p.index == 1), "`↑` goes to b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What to press, once that many seconds have played.
+    type Press = (f64, fn(&PlayerState));
+
+    /// A producer on a 44.1 kHz track of `secs` with a 96 kHz one after it,
+    /// in exclusive mode, until it asks for the rate change.
+    fn until_rate_change(tag: &str, secs: f32, repeat: crate::state::RepeatMode, press: Option<Press>) -> Arc<PlayerState> {
+        let dir = std::env::temp_dir().join(format!("keet_rate_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |name: &str, rate: u32, secs: f32| {
+            let path = dir.join(name);
+            let s = if secs > 0.0 { sine(rate, secs, 440.0, 0.3) } else { Vec::new() };
+            write_wav(&path, rate, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+            path
+        };
+        let list = vec![mk("a.wav", 44_100, secs), mk("b.wav", 96_000, 0.5)];
+        let rate = 44_100u32;
+        let state = Arc::new(PlayerState::new());
+        state.exclusive.store(true, Ordering::Relaxed);
+        state.repeat_mode.store(repeat as u8, Ordering::Relaxed);
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], max: 96_000, ..Default::default() });
+        let cap = crate::state::ring_capacity(rate, 2);
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        state.output_rate.store(rate as u64, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        let (st, first, tracks) = (Arc::clone(&state), FixedLineup::start(&list), list.clone());
+        let handle = thread::spawn(move || {
+            let (mut eq, mut fx, mut cf) = (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(rate as f32), crate::crossfeed::CrossfeedFilter::new());
+            decode_playlist(first, None, &mut FixedLineup::of(&tracks), &mut producer, &st, rate, true,
+                &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
+                0, &mut cf, &crate::crossfeed::builtin_presets());
+        });
+        let t0 = Instant::now();
+        let (mut played, mut press) = (0usize, press);
+        while !state.rate_change_needed.load(Ordering::Relaxed) {
+            assert!(t0.elapsed() < Duration::from_secs(10), "no rate change asked for");
+            if let Some((_, key)) = press.take_if(|(at, _)| played as f64 >= *at * rate as f64) {
+                key(&state);
+            }
+            if state.take_drain_request() {
+                while consumer.pop().is_ok() {}
+            }
+            for _ in 0..441 {
+                let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
+                state.samples_played.fetch_add(1, Ordering::Relaxed);
+                played += 1;
+            }
+            state.promote_due();
+            thread::sleep(Duration::from_millis(10));
+        }
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(state.rate_change_to.lock().unwrap().as_ref().map(|p| p.index), Some(1), "the rate change is for b");
+        state
+    }
+
+    fn set_repeat(state: &PlayerState, mode: crate::state::RepeatMode) {
+        state.repeat_mode.store(mode as u8, Ordering::Relaxed);
+    }
+
+    /// Repeat-one before a rate change: the producer has ended, so main
+    /// replays the track heard.
+    #[test]
+    fn repeat_one_pressed_before_a_rate_change_repeats_the_track() {
+        use crate::state::RepeatMode;
+        let state = until_rate_change("late", 1.0, RepeatMode::Off, None);
+        assert!(!state.repeats_before_rate_change(), "repeat is off");
+        set_repeat(&state, RepeatMode::One);
+        assert!(state.repeats_before_rate_change());
+        // Off while the next pass waited to start, then on again.
+        let state = until_rate_change("back-on", 2.0, RepeatMode::One, Some((0.5, |s| set_repeat(s, RepeatMode::Off))));
+        set_repeat(&state, RepeatMode::One);
+        assert!(state.repeats_before_rate_change(), "the track was heard to its end");
+    }
+
+    /// `↑` leaves a repeated track whatever the next one's rate: replayed
+    /// whenever repeat-one was on, the track could not be left at all.
+    #[test]
+    fn next_leaves_a_repeated_track_for_one_at_another_rate() {
+        use crate::state::RepeatMode;
+        let state = until_rate_change("next-mid", 8.0, RepeatMode::One, Some((0.5, |s| s.next())));
+        assert!(!state.repeats_before_rate_change(), "pressed in the middle of it");
+        let state = until_rate_change("next-late", 2.0, RepeatMode::One, Some((0.5, |s| s.next())));
+        assert!(!state.repeats_before_rate_change(), "pressed with the next pass waiting to start");
+        let state = until_rate_change("next-after", 1.0, RepeatMode::Off, None);
+        set_repeat(&state, RepeatMode::One);
+        state.next();
+        assert!(!state.repeats_before_rate_change(), "pressed after the rate change was asked for");
+    }
+
+    /// A file with no audio is never repeated: it would be opened for ever.
+    #[test]
+    fn a_track_without_audio_is_not_repeated_before_a_rate_change() {
+        let state = until_rate_change("no-audio", 0.0, crate::state::RepeatMode::One, None);
+        assert!(!state.repeats_before_rate_change());
+    }
+
+    /// `↑` with a repeat pass queued before a rate change (a short track,
+    /// repeat-one switched off since) leaves the track: it played once more.
+    #[test]
+    fn next_before_a_rate_change_passes_over_a_queued_repeat() {
+        use crate::state::RepeatMode;
+        // Heard: the second pass. Queued: the third.
+        let state = until_rate_change("queued-pass", 1.0, RepeatMode::One, Some((1.6, |s| set_repeat(s, RepeatMode::Off))));
+        assert_eq!(state.pending_track().map(|p| p.index), Some(0), "a pass is queued");
+        state.next();
+        assert_eq!(state.after_play_out(), AfterPlayOut::Leave { again: false }, "on to the track at the other rate");
+    }
+
+    /// A rate change and the title on the screen: a track that ended keeps
+    /// its title while the output is reopened, so `↑` then is for the track
+    /// about to start. One that `↑` left makes way at once, and `↑` once more
+    /// is for the track after that.
+    #[test]
+    fn a_track_left_for_one_at_another_rate_makes_way_at_once() {
+        use crate::state::RepeatMode;
+        let ended = until_rate_change("ended", 1.0, RepeatMode::Off, None);
+        assert_eq!(ended.after_play_out(), AfterPlayOut::Switch, "heard to its end");
+        ended.next();
+        assert_eq!(ended.after_play_out(), AfterPlayOut::Leave { again: false }, "left in its last seconds");
+        let left = until_rate_change("left", 8.0, RepeatMode::Off, Some((0.5, |s| s.next())));
+        assert_eq!(left.after_play_out(), AfterPlayOut::Leave { again: false }, "left in the middle");
+        left.next();
+        assert_eq!(left.after_play_out(), AfterPlayOut::Leave { again: true }, "and the next one too");
+    }
+
+    /// The producer over `list` on an exclusive stream at `rate` in `mode`,
+    /// until it ends. With `next`, `↑` is pressed once it waits on a server.
+    /// The track a rate change is for (index, rate, mode), the frames that
+    /// reached the ring, and the state.
+    fn run_exclusive(list: &[Track], rate: u32, mode: crate::dsd::PlayMode, next: bool) -> (Option<(usize, u32, crate::dsd::PlayMode)>, usize, Arc<PlayerState>) {
+        let state = Arc::new(PlayerState::new());
+        state.exclusive.store(true, Ordering::Relaxed);
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() });
+        state.output_rate.store(rate as u64, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        state.set_stream_mode(mode);
+        let (handle, mut consumer) = spawn_on_output(list, &state, 1 << 18, rate, 0);
+        if next {
+            until_waiting(&state, &mut consumer);
+            state.next();
+        }
+        let (from, mut samples) = (Instant::now(), 0);
+        loop {
+            let finished = handle.is_finished();
+            if state.take_drain_request() {
+                while consumer.pop().is_ok() {}
+            }
+            while consumer.pop().is_ok() {
+                samples += 1;
+            }
+            if finished {
+                break;
+            }
+            assert!(from.elapsed() < Duration::from_secs(10), "the producer never ended");
+            thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().unwrap();
+        let change = state.rate_change_needed.load(Ordering::Relaxed).then(|| {
+            let to = state.rate_change_to.lock().unwrap().as_ref().unwrap().index;
+            (to, state.next_track_rate.load(Ordering::Relaxed), *state.next_track_mode.lock().unwrap())
+        });
+        (change, samples / 2, state)
+    }
+
+    fn half_second(tag: &str, rate: u32) -> Track {
+        let path = tmp_wav(&format!("half_{tag}_{rate}"));
+        let s = sine(rate, 0.5, 440.0, 0.3);
+        write_wav(&path, rate, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+        Track::Local(path)
+    }
+
+    fn broken_file(tag: &str, ext: &str) -> Track {
+        let path = tmp_wav(&format!("broken_{tag}")).with_extension(ext);
+        std::fs::write(&path, b"not audio at all").unwrap();
+        Track::Local(path)
+    }
+
+    /// A file that will not open has no rate to check the one after it by:
+    /// that one played at the old rate.
+    #[test]
+    fn the_track_after_a_broken_one_gets_its_own_rate() {
+        use crate::dsd::PlayMode;
+        let (a, broken, c) = (half_second("a", 44_100), broken_file("rate", "wav"), half_second("c", 96_000));
+        for (what, list, heard) in [("second", vec![a, broken.clone(), c.clone()], 22_050), ("first", vec![broken.clone(), c], 0)] {
+            let (change, frames, state) = run_exclusive(&list, 44_100, PlayMode::Pcm, false);
+            assert_eq!(change, Some((list.len() - 1, 96_000, PlayMode::Pcm)), "broken {what}");
+            assert_eq!(frames, heard, "broken {what}: nothing of the next one at the old rate");
+            assert!(state.is_unplayable(&broken));
+            // Main moves on with the rate change: told of the track as well,
+            // it would count it twice. (The producer's first is not told.)
+            assert_eq!(state.track_transition_count.load(Ordering::Relaxed), 0, "broken {what}");
+        }
+    }
+
+    /// The same with a DSD stream: PCM on it plays as noise at full level.
+    #[test]
+    fn pcm_after_a_broken_dsd_file_never_reaches_a_dsd_stream() {
+        use crate::dsd::PlayMode;
+        let list = [broken_file("dsd", "dsf"), half_second("pcm", 176_400)];
+        let (change, frames, _) = run_exclusive(&list, 176_400, PlayMode::Dop, false);
+        assert_eq!(frames, 0, "PCM frames on a DoP stream");
+        assert_eq!(change, Some((1, 176_400, PlayMode::Pcm)));
+    }
+
+    /// `↑` while a server's song opens (pressed during the clock change for
+    /// it): the one after it played at that song's rate.
+    #[test]
+    fn next_while_a_track_opens_gives_the_one_after_it_its_own_rate() {
+        use crate::dsd::PlayMode;
+        let (paths, _) = three_songs("nextrate");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 20));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let list = [remote[1].clone(), Track::Local(paths[2].clone())];
+        let (change, frames, state) = run_exclusive(&list, 96_000, PlayMode::Pcm, true);
+        assert_eq!(change, Some((1, 44_100, PlayMode::Pcm)));
+        assert_eq!(frames, 0, "nothing of it at the old rate");
+        assert!(!state.is_unplayable(&list[0]));
+        assert_eq!(state.track_transition_count.load(Ordering::Relaxed), 0, "main moves on with the rate change");
     }
 
     /// A producer started at `start_at` on a 6 s stereo WAV that holds +0.25
@@ -2169,7 +2833,7 @@ mod chain_tests {
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             let cf_presets = crate::crossfeed::builtin_presets();
             decode_playlist(
-                FixedLineup::start(&list), start_at, &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                FixedLineup::start(&list), start_at, &mut FixedLineup::of(&list), &mut producer, &st, rate, false,
                 &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
                 0, &mut cf_filter, &cf_presets,
             );
@@ -2210,7 +2874,7 @@ mod chain_tests {
             let (mut before, mut after) = (0usize, 0usize);
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(600) {
-                if cons_state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+                if cons_state.take_drain_request() {
                     while consumer.pop().is_ok() {}
                 }
                 for _ in 0..120 {
@@ -2240,6 +2904,149 @@ mod chain_tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
+    /// A seek's new position must be drawn when it lands, not at the next
+    /// idle frame (up to 250 ms later): the producer says so as it lands.
+    #[test]
+    fn a_landed_seek_asks_for_a_frame() {
+        let (state, mut consumer, handle, dir) = start_marked_producer(None);
+        let cons_state = Arc::clone(&state);
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_cb = Arc::clone(&stop);
+        let callback = thread::spawn(move || {
+            while !stop_cb.load(Ordering::Relaxed) {
+                if cons_state.take_drain_request() {
+                    while consumer.pop().is_ok() {}
+                }
+                for _ in 0..120 {
+                    let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
+                    cons_state.samples_played.fetch_add(1, Ordering::Relaxed);
+                }
+                thread::sleep(Duration::from_micros(2500));
+            }
+        });
+        thread::sleep(Duration::from_millis(200));
+        let _ = state.take_remote_change();
+        state.seek_to_offset(2.0);
+        let t0 = Instant::now();
+        while state.time_secs() < 2.0 && t0.elapsed() < Duration::from_secs(1) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let asked = state.take_remote_change();
+        stop.store(true, Ordering::Relaxed);
+        let _ = callback.join();
+        state.quit();
+        let _ = handle.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(state.time_secs() >= 2.0, "the seek landed");
+        assert!(asked, "a frame was asked for when it landed");
+    }
+
+    #[test]
+    fn repeat_one_pressed_during_the_last_tracks_tail_repeats_it() {
+        let run = run_player("repeat-late-last", &[("a", 3.0)], 0, vec![
+            (1.0, Edit::Repeat(crate::state::RepeatMode::One)),
+            (4.0, Edit::Repeat(crate::state::RepeatMode::Off)),
+        ]);
+        assert_eq!(run.played, ["a", "a"], "{run:?}");
+        assert_switches(&run, &[3.0]);
+    }
+
+    #[test]
+    fn repeat_one_pressed_after_the_next_track_opened_repeats_this_one() {
+        // a (3 s) is all in the ring at once and b waits open behind it:
+        // repeat-one pressed at 1 s applied from b. It is a's now (a twice),
+        // and off again at 4 s, in the second pass, lets b follow it.
+        let run = run_player("repeat-late", &[("a", 3.0), ("b", 3.0)], 0, vec![
+            (1.0, Edit::Repeat(crate::state::RepeatMode::One)),
+            (4.0, Edit::Repeat(crate::state::RepeatMode::Off)),
+        ]);
+        assert_eq!(run.played, ["a", "a", "b"], "{run:?}");
+        assert_switches(&run, &[3.0, 6.0]);
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    /// Shift+R goes off, all, one, off: repeat-one passed through in a song's
+    /// last seconds is no request to hear it again.
+    #[test]
+    fn repeat_one_passed_through_late_plays_the_next_song() {
+        use crate::state::RepeatMode::{Off, One};
+        let run = run_player("repeat-through", &[("a", 3.0), ("b", 1.0)], 0,
+            vec![(1.0, Edit::Repeat(One)), (1.5, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert_switches(&run, &[3.0]);
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    #[test]
+    fn repeat_one_passed_through_on_the_last_song_changes_nothing() {
+        use crate::state::RepeatMode::{Off, One};
+        let run = run_player("repeat-through-last", &[("a", 3.0)], 0,
+            vec![(1.0, Edit::Repeat(One)), (1.5, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a"], "{run:?}");
+        assert!((run.secs - 3.0).abs() < 0.01, "played once, to its end: {run:?}");
+        // And a track queued after that still follows it.
+        let run = run_player("repeat-through-queue", &[("b", 1.0), ("a", 3.0)], 1,
+            vec![(0.5, Edit::Repeat(One)), (1.0, Edit::Repeat(Off)), (1.5, Edit::Queue("b"))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    /// The pass after this one opens seconds ahead too: switched off before it
+    /// starts, it does not play.
+    #[test]
+    fn repeat_one_switched_off_ends_with_the_pass_heard() {
+        use crate::state::RepeatMode::{Off, One};
+        let run = run_player("repeat-off-late", &[("a", 3.0), ("b", 1.0)], 0,
+            vec![(f64::NEG_INFINITY, Edit::Repeat(One)), (4.0, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "a", "b"], "{run:?}");
+        assert_switches(&run, &[3.0, 6.0]);
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    #[test]
+    fn repeat_one_passed_through_keeps_the_crossfade() {
+        use crate::state::RepeatMode::{Off, One};
+        let setup = Setup { crossfade_secs: 1, ..Setup::default() };
+        let run = run_player_with("repeat-through-fade", &[("a", 4.0), ("b", 3.0)], 0,
+            vec![(1.0, Edit::Repeat(One)), (1.5, Edit::Repeat(Off))], setup);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert_switches(&run, &[3.0]);
+        assert!((run.secs - 6.0).abs() < 0.01, "b fades in under a's last second: {run:?}");
+    }
+
+    /// A repeat pass starts without a crossfade: the end held back for one is
+    /// heard plain, whole, before it.
+    #[test]
+    fn a_repeat_pass_plays_the_held_tail_first() {
+        use crate::state::RepeatMode::{Off, One};
+        let setup = Setup { crossfade_secs: 1, ..Setup::default() };
+        let run = run_player_with("repeat-fade", &[("a", 3.0)], 0,
+            vec![(1.0, Edit::Repeat(One)), (4.0, Edit::Repeat(Off))], setup);
+        assert_eq!(run.played, ["a", "a"], "{run:?}");
+        assert_switches(&run, &[3.0]);
+        assert!((run.secs - 6.0).abs() < 0.01, "both passes whole: {run:?}");
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    /// `↑` leaves a repeated song at any moment: in its last seconds, with
+    /// the next pass open already, it started the song again.
+    #[test]
+    fn next_late_in_a_repeated_song_moves_on() {
+        use crate::state::RepeatMode::{Off, One};
+        let run = run_player("repeat-skip", &[("a", 3.0), ("b", 1.0)], 0,
+            vec![(f64::NEG_INFINITY, Edit::Repeat(One)), (1.0, Edit::Skip), (1.2, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert_eq!(run.jumps, 0, "{run:?}");
+        // In its last half-second the next pass is queued already, not heard.
+        let run = run_player("repeat-skip-end", &[("a", 2.0), ("b", 2.0)], 0,
+            vec![(f64::NEG_INFINITY, Edit::Repeat(One)), (1.7, Edit::Skip), (1.9, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        // Short songs: two passes queued ahead of the one heard.
+        let run = run_player("repeat-skip-short", &[("a", 0.5), ("b", 2.0)], 0,
+            vec![(f64::NEG_INFINITY, Edit::Repeat(One)), (0.7, Edit::Skip), (0.9, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "a", "b"], "{run:?}");
+    }
+
     /// A resume whose track will not open: the saved position was that
     /// track's, and the next one starts at its own beginning (it started at
     /// the broken track's position, or was skipped whole when shorter).
@@ -2266,14 +3073,14 @@ mod chain_tests {
             let mut fx_chain = crate::effects::EffectsChain::new(rate as f32);
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             decode_playlist(
-                FixedLineup::start(&list), Some(3.0), &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                FixedLineup::start(&list), Some(3.0), &mut FixedLineup::of(&list), &mut producer, &st, rate, false,
                 &mut eq_chain, &crate::eq::builtin_presets(), &mut fx_chain, &crate::effects::builtin_presets(),
                 0, &mut cf_filter, &crate::crossfeed::builtin_presets(),
             );
         });
         let t0 = Instant::now();
         let first = loop {
-            if state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+            if state.take_drain_request() {
                 while consumer.pop().is_ok() {}
             }
             if let Ok(v) = consumer.pop() { break v }
@@ -2395,6 +3202,15 @@ mod chain_tests {
         paths: &[PathBuf], output_rate: u32, rg: RgMode, crossfade_secs: u32, hq: bool,
         eq_preset: Option<usize>,
     ) -> (Vec<f32>, Arc<PlayerState>) {
+        let tracks: Vec<Track> = paths.iter().cloned().map(Into::into).collect();
+        run_tracks_state(&tracks, output_rate, rg, crossfade_secs, hq, eq_preset)
+    }
+
+    /// `run_chain_state` for any tracks, server songs included.
+    fn run_tracks_state(
+        paths: &[Track], output_rate: u32, rg: RgMode, crossfade_secs: u32, hq: bool,
+        eq_preset: Option<usize>,
+    ) -> (Vec<f32>, Arc<PlayerState>) {
         let state = Arc::new(PlayerState::new());
         let cap = 1 << 16;
         state.ring_capacity.store(cap, Ordering::Relaxed);
@@ -2421,7 +3237,7 @@ mod chain_tests {
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             let cf_presets = crate::crossfeed::builtin_presets();
             decode_playlist(
-                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, output_rate, hq,
+                FixedLineup::start(&list), None, &mut FixedLineup::of(&list), &mut producer, &st, output_rate, hq,
                 &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
                 crossfade_secs, &mut cf_filter, &cf_presets,
             );
@@ -2496,6 +3312,19 @@ mod chain_tests {
         let got = run_chain_dop(&[path], Some(1), 3, -20);
         assert_eq!(got.len(), want.len(), "every frame, nothing added or lost");
         assert!(got.iter().zip(&want).all(|(a, b)| a.to_bits() == b.to_bits()), "bit for bit");
+    }
+
+    #[test]
+    fn a_skip_starts_the_dsd_converter_afresh() {
+        // The converter carries across a natural join only: after a skip its
+        // filters held the end of audio that was thrown away (a click at the
+        // start, as EQ and effects are reset there for the same reason).
+        let key = (2_822_400, 2);
+        assert!(super::dsd_carry_fits(key, key, true, false, false), "a natural join");
+        assert!(!super::dsd_carry_fits(key, key, true, false, true), "after a skip");
+        assert!(!super::dsd_carry_fits(key, (5_644_800, 2), true, false, false), "another rate");
+        assert!(!super::dsd_carry_fits(key, key, true, true, false), "payload");
+        assert!(!super::dsd_carry_fits(key, key, false, false, false), "not DSD");
     }
 
     /// Converted DSD is gapless too: the converter's filters carry across the
@@ -2584,10 +3413,10 @@ mod chain_tests {
         state.device_channels.store(8, std::sync::atomic::Ordering::Relaxed);
         state.set_ring(&crate::channels::DeviceOrder::Wave.positions(6));
         // Shared mode too: an 8-channel device in shared mode is just as wide.
-        assert_eq!(super::rate_change_for(&state, &stereo, 48_000).map(|c| c.2.len()), Some(2));
-        assert_eq!(super::rate_change_for(&state, &six, 48_000), None, "same layout, same rate");
+        assert_eq!(super::rate_change_for(&state, &stereo.clone().into(), 48_000).map(|c| c.2.len()), Some(2));
+        assert_eq!(super::rate_change_for(&state, &six.clone().into(), 48_000), None, "same layout, same rate");
         state.set_ring(&crate::channels::STEREO);
-        assert_eq!(super::rate_change_for(&state, &six, 48_000).map(|c| c.2.len()), Some(6));
+        assert_eq!(super::rate_change_for(&state, &six.clone().into(), 48_000).map(|c| c.2.len()), Some(6));
     }
 
     // ---- analysis ----------------------------------------------------------
@@ -2835,7 +3664,7 @@ mod chain_tests {
                 crate::crossfeed::CrossfeedFilter::new(),
             );
             decode_playlist(
-                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, 44100, false,
+                FixedLineup::start(&list), None, &mut FixedLineup::of(&list), &mut producer, &st, 44100, false,
                 &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
                 0, &mut cf, &crate::crossfeed::builtin_presets(),
             );
@@ -3032,17 +3861,18 @@ mod chain_tests {
             let mut cf_filter = crate::crossfeed::CrossfeedFilter::new();
             let cf_presets = crate::crossfeed::builtin_presets();
             decode_playlist(
-                FixedLineup::start(&list), None, &mut FixedLineup(list.clone()), &mut producer, &st, rate, false,
+                FixedLineup::start(&list), None, &mut FixedLineup::of(&list), &mut producer, &st, rate, false,
                 &mut eq_chain, &eq_presets, &mut fx_chain, &fx_presets,
                 0, &mut cf_filter, &cf_presets,
             );
         });
         let mut out = Vec::new();
         let mut next_seek = 0;
-        let start = Instant::now();
-        let deadline = start + Duration::from_secs(30);
+        let mut last = Instant::now();
+        let deadline = last + Duration::from_secs(30);
+        let mut due = 0.0;
         loop {
-            if state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+            if state.take_drain_request() {
                 while consumer.pop().is_ok() {}
             }
             let played_frames = out.len() / 2;
@@ -3050,11 +3880,16 @@ mod chain_tests {
                 state.seek(seeks[next_seek].1);
                 next_seek += 1;
             }
-            let due = (start.elapsed().as_secs_f64() * rate as f64 * SPEEDUP) as usize;
-            let mut frames = due.saturating_sub(played_frames);
-            // Never play past the next seek point in one go: after a stall
-            // (a loaded CI runner) the catch-up ran straight through it, and
-            // the seek went in late — past the end of the track it was for.
+            // What a pass plays, and time lost to a stall (a loaded CI runner)
+            // is lost, as at a real callback. Made up for in one go, it went
+            // straight through the next seek point, or played a second of
+            // the audio a seek just made was about to drop.
+            let now = Instant::now();
+            due += (now - last).min(Duration::from_millis(20)).as_secs_f64() * rate as f64 * SPEEDUP;
+            last = now;
+            let mut frames = due as usize;
+            due -= frames as f64;
+            // Never past the next seek point, so each goes in on time.
             if let Some(&(at, _)) = seeks.get(next_seek) {
                 // Rounded UP, as the trigger above compares: rounded down,
                 // 0.7 s at 44.1 kHz (30869.999… frames) capped play one frame
@@ -3120,6 +3955,59 @@ mod chain_tests {
         // when the harness applies the drain varies under load.
         let t = secs(&out, 44100);
         assert!((14.0..16.0).contains(&t), "expected 5 s + the last ~10 s, got {t:.2} s");
+    }
+
+    /// A link's timestamps can start below zero (Vorbis: one block), so the
+    /// demuxer refuses a seek to its last ~20 ms though its length covers
+    /// them. The refusal was ignored and the whole link played again, the
+    /// clock elsewhere: here 1 s, in a radio rip a song.
+    #[test]
+    fn a_seek_to_the_last_moments_of_a_link_lands_there() {
+        let one = std::fs::read(fixture("chained.ogg")).unwrap();
+        let path = std::env::temp_dir().join(format!("keet_linkend_{}.ogg", std::process::id()));
+        std::fs::write(&path, one.repeat(2)).unwrap();
+        let after = tmp_wav("linkend");
+        let tone = sine(44100, 1.0, 300.0, 0.3);
+        write_wav(&after, 44100, 2, WavFmt::F32, &interleave(&[tone.clone(), tone]));
+        // Four links of just over 1 s each, then a file of exactly 1 s.
+        let list = [Track::Local(path.clone()), Track::Local(after.clone())];
+        for target in [0.97, 0.99, 1.0, 1.99, 2.0, 2.5, 3.0, 3.99] {
+            let (out, _) = run_from(&list, 0, Some(target));
+            let landed = 5.0 - secs(&out, 44100);
+            assert!((landed - target).abs() < 0.06, "asked for {target:.2} s, it played from {landed:.2} s");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&after);
+    }
+
+    #[test]
+    fn a_seek_past_a_damaged_link_lands_where_it_was_asked() {
+        // Three copies of the two-link fixture, the second link's audio and
+        // last page damaged (15 bytes each: crc mismatch, and no length).
+        // Played through, the file goes on past the damage; a seek past it
+        // ended the track. Targets are output time, as the clock counts it.
+        let mut bytes = std::fs::read(fixture("chained.ogg")).unwrap().repeat(3);
+        for page in [10_809usize, 14_999] {
+            let body = page + 27 + bytes[page + 26] as usize;
+            for b in &mut bytes[body + 40..body + 55] {
+                *b ^= 0x5a;
+            }
+        }
+        let path = std::env::temp_dir().join(format!("keet_damaged_link_{}.ogg", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let after = tmp_wav("damaged_link_after");
+        let tone = sine(44100, 1.0, 300.0, 0.3);
+        write_wav(&after, 44100, 2, WavFmt::F32, &interleave(&[tone.clone(), tone]));
+        let list = [Track::Local(path.clone()), Track::Local(after.clone())];
+        let whole = secs(&run_from(&list, 0, None).0, 44100);
+        assert!(whole > 4.5, "played through, the file goes on past the damage: {whole:.2} s");
+        for target in [0.5, 1.5, 2.5, 3.5] {
+            let (out, _) = run_from(&list, 0, Some(target));
+            let landed = whole - secs(&out, 44100);
+            assert!((landed - target).abs() < 0.06, "asked for {target:.2} s, it played from {landed:.2} s ({whole:.2} s in all)");
+        }
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&after);
     }
 
     #[test]
@@ -3380,6 +4268,582 @@ mod chain_tests {
         assert_output_stage_is_identity(&out);
     }
 
+    /// `files` served by a fake Subsonic server (ranges honoured), each the
+    /// song of its index; the catalogue holds them as server 0's songs. Hold
+    /// the returned guard for as long as the tracks are played.
+    fn serve_songs(files: &[PathBuf]) -> (std::sync::MutexGuard<'static, ()>, crate::fake_http::FakeServer, Vec<Track>) {
+        serve_songs_with(files, Arc::new(ServerCtl::default()))
+    }
+
+    /// What a test does to the fake server: down answers every request with
+    /// 503; `cut` stops song `id`'s bodies at byte `bytes` and takes the
+    /// server down when asked to go on from there; `stall` makes song
+    /// `id`'s bodies go silent at byte `bytes` (those asked from before it).
+    #[derive(Default)]
+    struct ServerCtl {
+        down: std::sync::atomic::AtomicBool,
+        cut: std::sync::Mutex<Option<(usize, usize)>>,
+        stall: std::sync::Mutex<Option<(usize, usize)>>,
+    }
+
+    fn serve_songs_with(files: &[PathBuf], ctl: Arc<ServerCtl>) -> (std::sync::MutexGuard<'static, ()>, crate::fake_http::FakeServer, Vec<Track>) {
+        use crate::fake_http::{FakeServer, Req, Resp};
+        let guard = crate::catalog::test_lock();
+        let bodies: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        let fake = FakeServer::start(move |r: &Req| {
+            if ctl.down.load(Ordering::SeqCst) {
+                return Resp::status(503);
+            }
+            let id = r.query.get("id").and_then(|id| id.parse::<usize>().ok());
+            let Some(body) = id.and_then(|i| bodies.get(i)) else {
+                return Resp::status(404);
+            };
+            let mut resp = match r.range {
+                Some((a, _)) => Resp { status: 206, body: body[a as usize..].to_vec(), ..Default::default() },
+                None => Resp::ok(body.clone()),
+            };
+            resp.headers.push(("Accept-Ranges".into(), "bytes".into()));
+            // Every body that reaches byte `bytes` stops there; asked to go
+            // on from there, the server is gone.
+            let cut = *ctl.cut.lock().unwrap();
+            if let Some((_, bytes)) = cut.filter(|(i, _)| Some(*i) == id) {
+                let from = r.range.map_or(0, |(a, _)| a as usize);
+                if from == bytes {
+                    ctl.down.store(true, Ordering::SeqCst);
+                    return Resp::status(503);
+                }
+                if from < bytes {
+                    resp.close_after = Some(bytes - from);
+                }
+            }
+            // Every body of the song that runs through byte `bytes` goes
+            // silent there (one asked from past it, a probe's look at the
+            // file's end, is answered).
+            let stall = *ctl.stall.lock().unwrap();
+            if let Some((_, bytes)) = stall.filter(|(i, _)| Some(*i) == id) {
+                let from = r.range.map_or(0, |(a, _)| a as usize);
+                if from <= bytes {
+                    resp.stall_after = Some(bytes - from);
+                }
+            }
+            resp
+        });
+        let config = crate::config::ServerConfig { name: "home".into(), url: fake.url(), user: "u".into(), password: "p".into() };
+        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&config)]);
+        let songs: Vec<crate::subsonic::Song> = files
+            .iter()
+            .enumerate()
+            .map(|(i, f)| crate::subsonic::Song {
+                id: i.to_string().into(),
+                suffix: f.extension().unwrap().to_string_lossy().into(),
+                ..Default::default()
+            })
+            .collect();
+        let tracks = songs.iter().map(|s| crate::catalog::track_of(crate::track::ServerId(0), s)).collect();
+        crate::catalog::add_songs(crate::track::ServerId(0), songs);
+        (guard, fake, tracks)
+    }
+
+    #[test]
+    fn a_remote_flac_plays_bit_identical_to_the_file() {
+        let path = fixture("hires_24_96.flac");
+        let local = run_chain(std::slice::from_ref(&path), 96_000, RgMode::Off);
+        let (_guard, _server, tracks) = serve_songs(std::slice::from_ref(&path));
+        let (remote, _) = run_tracks_state(&tracks, 96_000, RgMode::Off, 0, false, None);
+        assert_eq!(remote.len(), local.len(), "sample count changed");
+        assert!(remote.iter().zip(&local).all(|(a, b)| a.to_bits() == b.to_bits()), "a sample changed");
+    }
+
+    #[test]
+    fn a_remote_and_a_local_track_join_gaplessly() {
+        // As `split_vs_whole`, the second half from the server.
+        let full = sine(44100, 2.0, 441.0, 0.5);
+        let (h1, h2) = full.split_at(44100 + 123);
+        let (a, b, w) = (tmp_wav("remote_join_a"), tmp_wav("remote_join_b"), tmp_wav("remote_join_w"));
+        write_wav(&a, 44100, 2, WavFmt::F32, &interleave(&[h1.to_vec(), h1.to_vec()]));
+        write_wav(&b, 44100, 2, WavFmt::F32, &interleave(&[h2.to_vec(), h2.to_vec()]));
+        write_wav(&w, 44100, 2, WavFmt::F32, &interleave(&[full.clone(), full.clone()]));
+        let whole = run_chain_with(&[w], 48000, RgMode::Off, 0, false, None);
+        let (_guard, _server, tracks) = serve_songs(&[b]);
+        let (split, _) = run_tracks_state(&[Track::Local(a), tracks[0].clone()], 48000, RgMode::Off, 0, false, None);
+        assert_eq!(split.len(), whole.len(), "split playback is a different length");
+        let err = max_abs_diff(&split, &whole);
+        assert!(err < 1e-4, "split differs from whole by {err} at the join");
+    }
+
+    /// The producer from `start` (at `start_at`) over `list`, the ring read
+    /// as fast as it fills, until it returns: done, or holding on a lost
+    /// server. Its output and state.
+    fn run_from(list: &[Track], start: usize, start_at: Option<f64>) -> (Vec<f32>, Arc<PlayerState>) {
+        let state = Arc::new(PlayerState::new());
+        let cap = 1 << 16;
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        let (st, tracks) = (Arc::clone(&state), list.to_vec());
+        let handle = thread::spawn(move || {
+            let (mut eq, mut fx, mut cf) =
+                (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(44100.0), crate::crossfeed::CrossfeedFilter::new());
+            let first = Pick { index: start, track: tracks[start].clone(), gen: 0 };
+            decode_playlist(
+                first, start_at, &mut FixedLineup::of(&tracks), &mut producer, &st, 44100, false,
+                &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
+                0, &mut cf, &crate::crossfeed::builtin_presets(),
+            );
+        });
+        let mut out = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let finished = handle.is_finished();
+            while let Ok(s) = consumer.pop() {
+                out.push(s);
+            }
+            if finished {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the producer never returned");
+            thread::sleep(Duration::from_millis(1));
+        }
+        handle.join().unwrap();
+        (out, state)
+    }
+
+    fn three_songs(tag: &str) -> (Vec<PathBuf>, Vec<Vec<f32>>) {
+        let tones: Vec<Vec<f32>> = [(1.0, 300.0), (2.0, 450.0), (1.0, 600.0)].iter().map(|(len, hz)| sine(44100, *len, *hz, 0.3)).collect();
+        let paths = tones.iter().enumerate().map(|(i, t)| {
+            let p = tmp_wav(&format!("hold_{tag}_{i}"));
+            write_wav(&p, 44100, 2, WavFmt::F32, &interleave(&[t.clone(), t.clone()]));
+            p
+        }).collect();
+        (paths, tones)
+    }
+
+    #[test]
+    fn a_lost_server_holds_on_the_track_and_resumes_where_it_stopped() {
+        let (paths, tones) = three_songs("mid");
+        let ctl = Arc::new(ServerCtl::default());
+        // Song 1 (2 s) stops 40% in and the server goes down.
+        let bytes = std::fs::metadata(&paths[1]).unwrap().len() as usize;
+        *ctl.cut.lock().unwrap() = Some((1, bytes * 2 / 5));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let list = vec![Track::Local(paths[0].clone()), remote[1].clone(), Track::Local(paths[2].clone())];
+        let (before, state) = run_from(&list, 0, None);
+        let (pick, at) = state.take_server_lost().expect("held on the lost song");
+        assert_eq!((pick.index, &pick.track), (1, &list[1]));
+        assert!((at - 0.8).abs() < 0.5, "held at {at} s, the cut was at 0.8 s");
+        assert!(!state.producer_done.load(Ordering::Relaxed), "a hold is not the end of the list");
+        assert!(!state.is_unplayable(&list[1]), "a lost server is not a broken song");
+        assert!(state.decode_error.lock().unwrap().is_none(), "nor a skip");
+        // The server is back: the producer starts again where it stopped.
+        *ctl.cut.lock().unwrap() = None;
+        ctl.down.store(false, Ordering::SeqCst);
+        let (after, state) = run_from(&list, pick.index, Some(at));
+        assert!(state.take_server_lost().is_none());
+        let heard = (before.len() + after.len()) / 2;
+        let whole: usize = tones.iter().map(Vec::len).sum();
+        assert!(heard.abs_diff(whole) < 44100 / 2, "{heard} frames played, {whole} in the songs");
+        // A coarse seek lands up to a packet early: that much is heard twice.
+        let rest = after.len() / 2 - 44100;
+        let expected = 44100 * 2 - (at * 44100.0) as usize;
+        assert!(rest.abs_diff(expected) < 44100 / 20, "the rest of song 1 ({rest} frames, {expected} expected), then song 2");
+    }
+
+    #[test]
+    fn server_lost_at_the_next_track_holds_after_the_current_one() {
+        let (paths, tones) = three_songs("next");
+        let ctl = Arc::new(ServerCtl::default());
+        ctl.down.store(true, Ordering::SeqCst);
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let list = vec![Track::Local(paths[0].clone()), remote[1].clone()];
+        let (out, state) = run_from(&list, 0, None);
+        assert_eq!(out.len() / 2, tones[0].len(), "the local song plays to its end");
+        assert_eq!(state.take_server_lost().map(|(p, at)| (p.index, at)), Some((1, 0.0)));
+        assert_eq!(state.track_transition_count.load(Ordering::Acquire), 0, "the screen stays on the song that played");
+        assert!(!state.is_unplayable(&list[1]));
+    }
+
+    #[test]
+    fn quit_while_server_stalls_does_not_hang_the_join() {
+        let (paths, _) = three_songs("stall");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 100_000));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(1 << 16);
+        let (st, track) = (Arc::clone(&state), remote[1].clone());
+        let handle = thread::spawn(move || {
+            let (mut eq, mut fx, mut cf) =
+                (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(44100.0), crate::crossfeed::CrossfeedFilter::new());
+            decode_playlist(
+                Pick { index: 0, track: track.clone(), gen: 0 }, None, &mut FixedLineup::of(&[track]), &mut producer, &st, 44100, false,
+                &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
+                0, &mut cf, &crate::crossfeed::builtin_presets(),
+            );
+        });
+        // Until the stall: the reader is waiting on the server.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !state.net_waiting.load(Ordering::Relaxed) {
+            while consumer.pop().is_ok() {}
+            assert!(Instant::now() < deadline, "never waited on the server");
+            thread::sleep(Duration::from_millis(5));
+        }
+        let asked = Instant::now();
+        state.quit();
+        while !handle.is_finished() {
+            assert!(asked.elapsed() < Duration::from_secs(1), "the producer did not let go");
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+    }
+
+    /// The producer on `list` from its first track, unpaced; its ring's other end.
+    fn spawn_on(list: &[Track], state: &Arc<PlayerState>) -> (thread::JoinHandle<()>, rtrb::Consumer<f32>) {
+        spawn_on_ring(list, state, 1 << 16)
+    }
+
+    fn spawn_on_ring(list: &[Track], state: &Arc<PlayerState>, cap: usize) -> (thread::JoinHandle<()>, rtrb::Consumer<f32>) {
+        spawn_on_output(list, state, cap, 44100, 0)
+    }
+
+    fn spawn_on_output(list: &[Track], state: &Arc<PlayerState>, cap: usize, out_rate: u32, crossfade_secs: u32) -> (thread::JoinHandle<()>, rtrb::Consumer<f32>) {
+        let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
+        state.ring_capacity.store(cap, Ordering::Relaxed);
+        let (st, tracks) = (Arc::clone(state), list.to_vec());
+        let handle = thread::spawn(move || {
+            let (mut eq, mut fx, mut cf) =
+                (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(out_rate as f32), crate::crossfeed::CrossfeedFilter::new());
+            decode_playlist(
+                Pick { index: 0, track: tracks[0].clone(), gen: 0 }, None, &mut FixedLineup::of(&tracks), &mut producer, &st, out_rate, false,
+                &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
+                crossfade_secs, &mut cf, &crate::crossfeed::builtin_presets(),
+            );
+        });
+        (handle, consumer)
+    }
+
+    /// Drain `consumer` until the reader has waited on the server for 300 ms
+    /// on end (the stall, not a moment's wait for the first bytes).
+    fn until_waiting(state: &PlayerState, consumer: &mut rtrb::Consumer<f32>) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut since = None;
+        loop {
+            while consumer.pop().is_ok() {}
+            since = if state.net_waiting.load(Ordering::Relaxed) { since.or(Some(Instant::now())) } else { None };
+            if since.is_some_and(|t| t.elapsed() > Duration::from_millis(300)) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never waited on the server");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Buffering holds the output, so the ring plays nothing down. A producer
+    /// that waits for it to (half-second songs, queued ~1 s ahead; a ring too
+    /// small for `BUFFER_RESUME_SECS`) has given all it can: the output starts
+    /// then, not half a second later.
+    #[test]
+    fn buffering_ends_once_the_ring_takes_no_more() {
+        let song = |tag: &str, secs: f32| {
+            let p = tmp_wav(&format!("buffered_{tag}"));
+            let s = sine(44100, secs, 440.0, 0.3);
+            write_wav(&p, 44100, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+            Track::Local(p)
+        };
+        let short: Vec<Track> = (0..6).map(|i| song(&format!("short{i}"), 0.5)).collect();
+        let whole = crate::state::ring_capacity(44100, 2);
+        for (what, list, cap) in [("short songs", short, whole), ("a small ring", vec![song("long", 6.0)], 44100 * 2 * 2)] {
+            let state = Arc::new(PlayerState::new());
+            let (handle, consumer) = spawn_on_ring(&list, &state, cap);
+            let mut buffering = crate::player::Buffering::default();
+            let from = Instant::now();
+            assert!(buffering.update(0.0, true, false, from), "the server was slow");
+            let mut secs = 0.0;
+            while buffering.update(secs, state.net_waiting.load(Ordering::Relaxed), state.ring_fed.load(Ordering::Relaxed), Instant::now()) {
+                thread::sleep(Duration::from_millis(1));
+                secs = consumer.slots() as f64 / (44100 * 2) as f64;
+            }
+            let took = from.elapsed();
+            state.quit();
+            handle.join().unwrap();
+            assert!(took < Duration::from_millis(400), "{what}: held {took:?} with {secs:.2} s queued");
+            assert!(secs >= 0.5, "{what}: started with only {secs:.2} s");
+        }
+    }
+
+    #[test]
+    fn a_jump_while_a_track_opens_is_no_lost_server() {
+        let (paths, _) = three_songs("jumpopen");
+        let ctl = Arc::new(ServerCtl::default());
+        // The probe's first read stalls.
+        *ctl.stall.lock().unwrap() = Some((1, 20));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let (handle, mut consumer) = spawn_on(&[remote[1].clone()], &state);
+        until_waiting(&state, &mut consumer);
+        let asked = Instant::now();
+        state.jump_to_track.store(0, Ordering::Relaxed);
+        while !handle.is_finished() {
+            assert!(asked.elapsed() < Duration::from_secs(1), "the producer did not let go");
+            thread::sleep(Duration::from_millis(5));
+        }
+        handle.join().unwrap();
+        assert!(!state.server_lost_pending(), "a jump is no lost server: main would join the next producer");
+    }
+
+    #[test]
+    fn n_while_the_server_stalls_moves_on() {
+        let (paths, _) = three_songs("nstall");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 100_000));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let (handle, mut consumer) = spawn_on(&[remote[1].clone(), Track::Local(paths[2].clone())], &state);
+        until_waiting(&state, &mut consumer);
+        let before = state.track_transition_count.load(Ordering::Acquire);
+        let asked = Instant::now();
+        state.skip_next.store(true, Ordering::Relaxed);
+        while state.track_transition_count.load(Ordering::Acquire) == before {
+            while consumer.pop().is_ok() {}
+            assert!(asked.elapsed() < Duration::from_secs(2), "n did not move on while the server was silent (finished {}, done {}, lost {}, err {:?})",
+                handle.is_finished(), state.producer_done.load(Ordering::Relaxed), state.server_lost_pending(), state.decode_error.lock().unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.server_lost_pending(), "n is no lost server");
+        state.quit();
+        while consumer.pop().is_ok() || !handle.is_finished() {}
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn n_while_a_track_opens_moves_on() {
+        let (paths, _) = three_songs("nopen");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 20));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let (handle, mut consumer) = spawn_on(&[remote[1].clone(), Track::Local(paths[2].clone())], &state);
+        until_waiting(&state, &mut consumer);
+        let before = state.track_transition_count.load(Ordering::Acquire);
+        let asked = Instant::now();
+        state.skip_next.store(true, Ordering::Relaxed);
+        while state.track_transition_count.load(Ordering::Acquire) == before {
+            while consumer.pop().is_ok() {}
+            assert!(asked.elapsed() < Duration::from_secs(2), "n did not move on while the server was silent (finished {}, done {}, lost {}, err {:?})",
+                handle.is_finished(), state.producer_done.load(Ordering::Relaxed), state.server_lost_pending(), state.decode_error.lock().unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!state.server_lost_pending(), "n is no lost server");
+        state.quit();
+        while consumer.pop().is_ok() || !handle.is_finished() {}
+        handle.join().unwrap();
+    }
+
+    /// The next track's number, once one is shown (within 5 s): what main does
+    /// each pass, with a callback that plays everything at once. What played
+    /// since the last drain is left in `out`.
+    fn next_shown(state: &PlayerState, consumer: &mut rtrb::Consumer<f32>, out: &mut Vec<f32>) -> usize {
+        let before = state.track_transition_count.load(Ordering::Acquire);
+        let asked = Instant::now();
+        loop {
+            if state.take_drain_request() {
+                while consumer.pop().is_ok() {}
+                out.clear();
+            }
+            let had = out.len();
+            while let Ok(s) = consumer.pop() {
+                out.push(s);
+            }
+            state.samples_played.fetch_add(((out.len() - had) / 2) as u64, Ordering::Relaxed);
+            state.promote_due();
+            if state.track_transition_count.load(Ordering::Acquire) != before {
+                return state.reported_pick().expect("a transition reports its track").index;
+            }
+            assert!(asked.elapsed() < Duration::from_secs(5), "no track was shown");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    fn let_go(state: &PlayerState, mut consumer: rtrb::Consumer<f32>, handle: thread::JoinHandle<()>) {
+        state.quit();
+        while consumer.pop().is_ok() || !handle.is_finished() {}
+        handle.join().unwrap();
+    }
+
+    /// Next, pressed while a slow server opens the track after the one you
+    /// hear, plays that track: it was passed over for the one after it.
+    #[test]
+    fn next_while_the_following_track_opens_plays_it() {
+        let (paths, _) = three_songs("nextopen");
+        let len = std::fs::metadata(&paths[1]).unwrap().len() as usize;
+        // Waiting for its first byte, inside its header, and where the probe
+        // looks for tags at its end: symphonia swallows a failed read while it
+        // looks for the format, and the song was taken for a broken file.
+        for at in [0, 20, len - 160] {
+            let ctl = Arc::new(ServerCtl::default());
+            *ctl.stall.lock().unwrap() = Some((1, at));
+            let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+            let state = Arc::new(PlayerState::new());
+            let list = [Track::Local(paths[0].clone()), remote[1].clone(), Track::Local(paths[2].clone())];
+            let (handle, mut consumer) = spawn_on(&list, &state);
+            until_waiting(&state, &mut consumer);
+            *ctl.stall.lock().unwrap() = None;
+            state.next();
+            let shown = next_shown(&state, &mut consumer, &mut Vec::new());
+            assert!(!state.is_unplayable(&list[1]), "stalled at {at}: a good song marked broken");
+            assert_eq!(shown, 1, "stalled at {at}: the track that was opening plays");
+            let_go(&state, consumer, handle);
+        }
+    }
+
+    /// A seek pressed before it was for the track you were hearing.
+    #[test]
+    fn next_while_a_track_opens_forgets_a_seek_for_the_last_one() {
+        let (paths, tones) = three_songs("nextseek");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 20));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let list = [Track::Local(paths[0].clone()), remote[1].clone(), Track::Local(paths[2].clone())];
+        let (handle, mut consumer) = spawn_on(&list, &state);
+        until_waiting(&state, &mut consumer);
+        *ctl.stall.lock().unwrap() = None;
+        state.seek_to_offset(1.0);
+        state.next();
+        let mut out = Vec::new();
+        assert_eq!(next_shown(&state, &mut consumer, &mut out), 1);
+        assert_eq!(next_shown(&state, &mut consumer, &mut out), 2);
+        assert!(out.len() / 2 >= tones[1].len(), "it plays from its start: {} of {} frames", out.len() / 2, tones[1].len());
+        let_go(&state, consumer, handle);
+    }
+
+    /// A server that goes away while a song's format is looked for is a lost
+    /// server (held, tried again), never a broken song.
+    #[test]
+    fn a_server_lost_during_the_probe_is_no_broken_song() {
+        let (paths, _) = three_songs("probelost");
+        // Before the format is found, and inside its header.
+        for at in [1, 20] {
+            let ctl = Arc::new(ServerCtl::default());
+            *ctl.cut.lock().unwrap() = Some((1, at));
+            let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+            let list = vec![Track::Local(paths[0].clone()), remote[1].clone(), Track::Local(paths[2].clone())];
+            let (_, state) = run_from(&list, 0, None);
+            assert!(!state.is_unplayable(&list[1]), "cut at {at}: a lost server is not a broken song");
+            assert_eq!(state.take_server_lost().map(|(p, at)| (p.index, at)), Some((1, 0.0)), "cut at {at}");
+        }
+    }
+
+    /// And pressed again while it still opens, it moves past it: a track the
+    /// server never sends must not hold you.
+    #[test]
+    fn next_twice_moves_past_a_track_that_does_not_open() {
+        let (paths, _) = three_songs("nexttwice");
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((1, 20));
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let list = [Track::Local(paths[0].clone()), remote[1].clone(), Track::Local(paths[2].clone())];
+        let (handle, mut consumer) = spawn_on(&list, &state);
+        until_waiting(&state, &mut consumer);
+        state.next();
+        // Taken, and the track asked for again.
+        while state.skip_next.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(state.track_transition_count.load(Ordering::Acquire), 0, "still opening");
+        state.next();
+        assert_eq!(next_shown(&state, &mut consumer, &mut Vec::new()), 2);
+        let_go(&state, consumer, handle);
+    }
+
+    /// A seek in a track's last seconds reopens it, unannounced (it is the one
+    /// shown). Left before it opens, or gone from the disk, the track that
+    /// plays instead is news: it played under the old title.
+    #[test]
+    fn the_track_after_a_reopened_one_is_announced() {
+        for gone in [false, true] {
+            let (paths, _) = three_songs("reopened");
+            let ctl = Arc::new(ServerCtl::default());
+            let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+            let first = if gone { Track::Local(paths[0].clone()) } else { remote[0].clone() };
+            let state = Arc::new(PlayerState::new());
+            // The whole of it is queued, and the next track waits open.
+            let (handle, mut consumer) = spawn_on_ring(&[first, Track::Local(paths[2].clone())], &state, 1 << 18);
+            let from = Instant::now();
+            while !state.ring_fed.load(Ordering::Relaxed) {
+                assert!(from.elapsed() < Duration::from_secs(5), "never waited for the ring");
+                thread::sleep(Duration::from_millis(1));
+            }
+            if gone {
+                std::fs::remove_file(&paths[0]).unwrap();
+            } else {
+                *ctl.stall.lock().unwrap() = Some((0, 20));
+            }
+            state.seek_to_offset(-5.0);
+            while state.seek_request.load(Ordering::Relaxed) != 0 {
+                thread::sleep(Duration::from_millis(1));
+            }
+            if !gone {
+                until_waiting(&state, &mut consumer);
+                state.next();
+            }
+            assert_eq!(next_shown(&state, &mut consumer, &mut Vec::new()), 1, "gone: {gone}");
+            let_go(&state, consumer, handle);
+        }
+    }
+
+    /// What the track left behind held back (its crossfade tail, the carried
+    /// resampler's input) goes with it: the next one starts clean.
+    #[test]
+    fn next_while_a_track_opens_drops_what_the_last_one_held() {
+        for (what, out_rate, crossfade_secs) in [("crossfade tail", 44100, 1), ("resampler", 48000, 0)] {
+            let (paths, _) = three_songs("nextclean");
+            let ctl = Arc::new(ServerCtl::default());
+            let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+            let first_of = |list: &[Track], stalled: bool| {
+                *ctl.stall.lock().unwrap() = stalled.then_some((1, 20));
+                let state = Arc::new(PlayerState::new());
+                let (handle, mut consumer) = spawn_on_output(list, &state, 1 << 16, out_rate, crossfade_secs);
+                let mut out = Vec::new();
+                if stalled {
+                    until_waiting(&state, &mut consumer);
+                    *ctl.stall.lock().unwrap() = None;
+                    state.next();
+                    assert_eq!(next_shown(&state, &mut consumer, &mut out), 1, "{what}");
+                }
+                let from = Instant::now();
+                while out.len() < 30_000 {
+                    assert!(from.elapsed() < Duration::from_secs(5), "{what}: no audio");
+                    while let Ok(s) = consumer.pop() {
+                        out.push(s);
+                    }
+                }
+                let_go(&state, consumer, handle);
+                out.truncate(30_000);
+                out
+            };
+            let song = remote[1].clone();
+            let alone = first_of(&[song.clone(), Track::Local(paths[2].clone())], false);
+            let after = first_of(&[Track::Local(paths[0].clone()), song, Track::Local(paths[2].clone())], true);
+            let err = max_abs_diff(&after, &alone);
+            assert!(err < 1e-6, "{what}: the last track is still heard under the next one ({err})");
+        }
+    }
+
+    #[test]
+    fn a_missing_song_is_still_a_skip() {
+        let (paths, tones) = three_songs("gone");
+        let (_guard, _server, _) = serve_songs(&paths[..1]);
+        let gone = crate::catalog::track_of(crate::track::ServerId(0), &crate::subsonic::Song { id: "7".into(), suffix: "wav".into(), ..Default::default() });
+        let list = vec![gone.clone(), Track::Local(paths[2].clone())];
+        let (out, state) = run_from(&list, 0, None);
+        assert!(state.take_server_lost().is_none(), "a 404 is the song's absence, not the server's");
+        assert!(state.is_unplayable(&gone));
+        assert!(state.decode_error.lock().unwrap().is_some(), "said as a skip");
+        assert_eq!(out.len() / 2, tones[2].len(), "the next song plays");
+    }
+
     #[test]
     fn the_bit_perfect_checks_notice_a_change() {
         // Negative control: the identity check must fail for any real change.
@@ -3396,6 +4860,11 @@ mod chain_tests {
         /// A reorder that moves the track to the end, as the auto-sort does
         /// with an untagged file.
         MoveToEnd(&'static str),
+        /// The repeat mode set (repeat-one passes, then off to end the run).
+        Repeat(crate::state::RepeatMode),
+        /// `↑`, and a seek by this many seconds, as the keys send them.
+        Skip,
+        Seek(f64),
     }
 
     /// A `run_player` track's name: its file is player-<tag>-<name>_<pid>.wav.
@@ -3405,9 +4874,24 @@ mod chain_tests {
     }
 
     /// An edit through the functions the keys call.
-    fn apply_edit(state: &PlayerState, ui: &mut crate::state::UiState, playlist: &mut Vec<PathBuf>, edit: Edit) {
-        let (Edit::Queue(n) | Edit::Remove(n) | Edit::MoveToEnd(n)) = edit;
-        let i = playlist.iter().position(|p| name_of(p) == n).expect("a track by that name");
+    fn apply_edit(state: &PlayerState, ui: &mut crate::state::UiState, playlist: &mut Vec<crate::track::Track>, edit: Edit) {
+        let n = match edit {
+            Edit::Repeat(mode) => {
+                ui.repeat_mode = mode;
+                state.repeat_mode.store(mode as u8, Ordering::Relaxed);
+                return;
+            }
+            Edit::Skip => {
+                state.next();
+                return;
+            }
+            Edit::Seek(by) => {
+                state.seek_to_offset(by);
+                return;
+            }
+            Edit::Queue(n) | Edit::Remove(n) | Edit::MoveToEnd(n) => n,
+        };
+        let i = playlist.iter().position(|p| name_of(p.local_path().unwrap()) == n).expect("a track by that name");
         match edit {
             Edit::Queue(_) => {
                 ui.cursor = i;
@@ -3416,6 +4900,7 @@ mod chain_tests {
             Edit::Remove(_) => {
                 assert!(crate::ui::remove_indices(state, ui, playlist, &[i]));
             }
+            Edit::Repeat(_) | Edit::Skip | Edit::Seek(_) => unreachable!(),
             Edit::MoveToEnd(_) => {
                 let old = playlist.clone();
                 let playing = playlist[ui.current].clone();
@@ -3439,6 +4924,10 @@ mod chain_tests {
         /// The left channel as played (skipped in Debug: long).
         left: Vec<f32>,
         gap_secs: f64,
+        /// The output rate, and the frames played when each reported track was
+        /// shown (`promote_due`): where its title appeared.
+        rate: u32,
+        switched_at: Vec<usize>,
     }
 
     impl std::fmt::Debug for PlayerRun {
@@ -3448,6 +4937,7 @@ mod chain_tests {
                 .field("jumps", &self.jumps)
                 .field("secs", &self.secs)
                 .field("gap_secs", &self.gap_secs)
+                .field("switched_at", &self.switched_at)
                 .finish()
         }
     }
@@ -3517,7 +5007,7 @@ mod chain_tests {
                 path
             })
             .collect();
-        let mut playlist = paths.clone();
+        let mut playlist: Vec<crate::track::Track> = paths.iter().cloned().map(Into::into).collect();
         let mut ui = crate::state::UiState::new(Vec::new(), crate::metadata::MetadataCache::new(playlist.len()));
         ui.current = start;
 
@@ -3526,7 +5016,7 @@ mod chain_tests {
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.output_rate.store(rate as u64, Ordering::Relaxed);
         state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
-        let first = Pick { index: start, path: playlist[start].clone(), gen: ui.playlist_gen };
+        let first = Pick { index: start, track: playlist[start].clone(), gen: ui.playlist_gen };
         *state.producer_pick.lock().unwrap() = Some(first.clone());
         while edits.first().is_some_and(|(at, _)| *at == f64::NEG_INFINITY) {
             let (_, edit) = edits.remove(0);
@@ -3547,7 +5037,7 @@ mod chain_tests {
             );
         });
 
-        let mut run = PlayerRun { played: vec![name_of(&playlist[start])], ..Default::default() };
+        let mut run = PlayerRun { played: vec![name_of(playlist[start].local_path().unwrap())], rate, ..Default::default() };
         let mut transitions = 0;
         let (mut played, mut silent, mut starved) = (0usize, 0usize, 0usize);
         let mut begin = Instant::now();
@@ -3565,15 +5055,18 @@ mod chain_tests {
                 let (_, edit) = edits.remove(0);
                 apply_edit(&state, &mut ui, &mut playlist, edit);
             }
+            // As the player's loop does: a track is shown once its audio plays.
+            state.promote_due();
             let count = state.track_transition_count.load(Ordering::Acquire);
             if count != transitions {
                 transitions = count;
+                run.switched_at.push(played);
                 let pick = state.reported_pick().expect("a transition reports its track");
                 let after_unplayable = state.shown_track_unplayable.swap(false, Ordering::AcqRel);
                 match crate::ui::resolve_report(&state, &ui, &playlist, &pick, after_unplayable) {
                     crate::ui::Move::Advance(i) => {
                         crate::ui::advance_to(&mut ui, &state, i);
-                        run.played.push(name_of(&playlist[i]));
+                        run.played.push(name_of(playlist[i].local_path().unwrap()));
                     }
                     crate::ui::Move::Jump(_) => {
                         run.jumps += 1;
@@ -3584,7 +5077,7 @@ mod chain_tests {
             }
 
             // The audio callback, paced, counting silence while starved.
-            if state.reset_consumer_counter.swap(false, Ordering::AcqRel) {
+            if state.take_drain_request() {
                 while consumer.pop().is_ok() {}
             }
             // ...and, with an edit due right after the producer's first answer,
@@ -3630,6 +5123,85 @@ mod chain_tests {
         run.secs = played as f64 / rate as f64;
         run.gap_secs = silent as f64 / rate as f64;
         run
+    }
+
+    /// Each switch in `run` against the seconds where its track's audio starts.
+    fn assert_switches(run: &PlayerRun, starts: &[f64]) {
+        assert_eq!(run.switched_at.len(), starts.len(), "{run:?}");
+        let rate = run.rate as f64;
+        for (got, secs) in run.switched_at.iter().zip(starts) {
+            let want = (secs * rate) as usize;
+            assert!(got.abs_diff(want) <= (rate * 0.05) as usize,
+                "a title appeared at {:.3} s, its track starts at {secs} s: {run:?}", *got as f64 / rate);
+        }
+    }
+
+    #[test]
+    fn each_title_appears_when_its_track_starts() {
+        // The producer opens a track with ~0.5 s of the last still queued:
+        // shown then, every title came early, and half-second tracks were
+        // never on screen while they played.
+        let run = run_player("on-time", &[("a", 0.5), ("b", 0.5), ("c", 2.0), ("d", 0.5), ("e", 2.0), ("f", 0.5)], 0, vec![]);
+        assert_eq!(run.played, ["a", "b", "c", "d", "e", "f"], "every title shown once: {run:?}");
+        assert_switches(&run, &[0.5, 1.0, 3.0, 3.5, 5.5]);
+        assert!(run.gap_secs < 0.005, "gapless: {run:?}");
+    }
+
+    #[test]
+    fn repeat_one_announces_each_pass_on_time() {
+        use crate::state::RepeatMode;
+        let run = run_player("repeat-on-time", &[("a", 1.0)], 0,
+            // Off midway between two decisions (each pass is decided ~0.5 s
+            // before it plays): passes 1–4 play.
+            vec![(f64::NEG_INFINITY, Edit::Repeat(RepeatMode::One)), (3.0, Edit::Repeat(RepeatMode::Off))]);
+        assert_eq!(run.played, ["a", "a", "a", "a"], "{run:?}");
+        assert_switches(&run, &[1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn crossfade_switches_at_the_overlap() {
+        // With a 1 s crossfade the second track enters under the first's last
+        // second: its title appears there, as its clock always started.
+        let setup = Setup { crossfade_secs: 1, ..Setup::default() };
+        let run = run_player_with("xfade-on-time", &[("a", 3.0), ("b", 3.0)], 0, vec![], setup);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert_switches(&run, &[2.0]);
+    }
+
+    #[test]
+    fn a_skip_moves_one_past_the_audible_track() {
+        // Half-second tracks: with b playing, the producer is already past c.
+        // `↑` skipped from where the producer was, two or three tracks on.
+        let run = run_player("skip-audible", &[("a", 0.5), ("b", 0.5), ("c", 0.5), ("d", 0.5), ("e", 0.5), ("f", 0.5)], 0,
+            vec![(0.6, Edit::Skip)]);
+        assert_eq!(run.played, ["a", "b", "c", "d", "e", "f"], "b was playing: c comes next, nothing passed over: {run:?}");
+        assert_eq!(run.jumps, 0, "{run:?}");
+    }
+
+    #[test]
+    fn a_seek_in_the_last_half_second_stays_on_the_audible_track() {
+        // At 2.8 s of a, b is open and queued: a seek back 1 s is a's, which
+        // plays again from 1.8 s (not b from 1.8 s), not announced as new.
+        let run = run_player("seek-audible", &[("a", 3.0), ("b", 3.0)], 0, vec![(2.8, Edit::Seek(-1.0))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert!((run.secs - 7.0).abs() < 0.1, "2.8 s, a again from 1.8 s, then all of b: {run:?}");
+        assert_switches(&run, &[4.0]);
+    }
+
+    #[test]
+    fn a_seek_past_the_audible_tracks_end_is_a_skip() {
+        let run = run_player("seek-past-audible", &[("a", 3.0), ("b", 3.0)], 0, vec![(2.8, Edit::Seek(5.0))]);
+        assert_eq!(run.played, ["a", "b"], "{run:?}");
+        assert!((run.secs - 5.8).abs() < 0.1, "2.8 s of a, then all of b from its start: {run:?}");
+    }
+
+    #[test]
+    fn a_wide_ring_counts_queued_frames_by_its_width() {
+        // 0.5 s queued in a 5.1 ring at 48 kHz: 24,000 frames, not the
+        // 72,000 a stereo count made of it (the clock started 1.5 s late).
+        let cap = 6 * 96_000;
+        assert_eq!(super::queued_frames(cap, cap - 6 * 24_000, 6), 24_000);
+        assert_eq!(super::queued_frames(cap, cap, 2), 0);
     }
 
     #[test]
