@@ -17,6 +17,8 @@ pub struct Options {
     pub help: bool,
     /// `--version`: print the version and exit.
     pub version: bool,
+    /// `--whats-new`: print what changed in each version and exit.
+    pub whats_new: bool,
     /// `--list-servers`: print the configured servers and their playlists, and exit.
     pub list_servers: bool,
     /// `--list-devices` (with `--verbose`): print the output devices and exit.
@@ -53,6 +55,7 @@ impl Default for Options {
         Self {
             help: false,
             version: false,
+            whats_new: false,
             list_devices: false,
             list_servers: false,
             verbose: false,
@@ -81,19 +84,20 @@ const MAX_CROSSFADE_SECS: u32 = 30;
 
 /// Parse `args` (including the program name at index 0). Sequential: an
 /// option's value is consumed with it and never read as a flag itself.
-/// `--help`, `--version`, `--list-devices` and `--list-servers` win wherever they appear,
+/// `--help`, `--version`, `--whats-new`, `--list-devices` and `--list-servers` win wherever they appear,
 /// mistakes and all.
 pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let rest = args.get(1..).unwrap_or_default();
     let mut o = Options {
         help: rest.iter().any(|a| a == "--help" || a == "-h"),
         version: rest.iter().any(|a| a == "--version" || a == "-V"),
+        whats_new: rest.iter().any(|a| a == "--whats-new"),
         list_devices: rest.iter().any(|a| a == "--list-devices"),
         list_servers: rest.iter().any(|a| a == "--list-servers"),
         verbose: rest.iter().any(|a| a == "--verbose"),
         ..Options::default()
     };
-    if o.help || o.version || o.list_devices || o.list_servers {
+    if o.help || o.version || o.whats_new || o.list_devices || o.list_servers {
         return Ok(o);
     }
 
@@ -170,6 +174,7 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
         ("y", "Lyrics"),
         ("g", "Guitar tab"),
         ("?", "This list"),
+        ("n", "What's new in each version"),
         ("z", "Shuffle on / off"),
         ("Shift+R", "Repeat (off → all → one)"),
         ("s", "Save the playlist as M3U"),
@@ -269,6 +274,7 @@ pub fn print_help() {
     println!("      --list-servers     List the servers in config.json and their playlists, and exit");
     println!("  -h, --help             Show this help");
     println!("  -V, --version          Show the version");
+    println!("      --whats-new        Show what changed in each version");
     println!();
     println!("\x1B[1mFORMATS\x1B[0m  MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF, DSF/DFF (DSD)");
     println!();

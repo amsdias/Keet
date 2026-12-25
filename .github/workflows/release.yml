@@ -32,6 +32,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+      # The release's text is this version's part of CHANGELOG.md, which Keet
+      # also shows after an update: no tag without it.
+      - name: Check the release notes
+        if: runner.os == 'Linux'
+        run: grep -qxF "## ${GITHUB_REF_NAME#v}" CHANGELOG.md
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
         with:
@@ -166,9 +172,24 @@ jobs:
           path: dist
           merge-multiple: true
 
+      # For the notes only: nothing from the repository is run here.
+      - name: Check out CHANGELOG.md
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: src
+          sparse-checkout: CHANGELOG.md
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Take this version's notes
+        run: |
+          awk -v h="## ${GITHUB_REF_NAME#v}" '/^## /{on = $0 == h; next} on' src/CHANGELOG.md > notes.md
+          grep -q . notes.md
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
         with:
+          body_path: notes.md
           files: |
             dist/*.tar.gz
             dist/*.zip

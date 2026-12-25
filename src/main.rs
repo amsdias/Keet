@@ -59,6 +59,7 @@ mod playlist_panel;
 mod lyrics_panel;
 mod tab_panel;
 mod welcome;
+mod whats_new;
 mod track;
 mod subsonic;
 mod remote_reader;
@@ -1237,6 +1238,7 @@ fn build_resume_state(
         eq_freqs: Some(eq_bands.iter().map(|b| b.freq).collect()),
         eq_qs: Some(eq_bands.iter().map(|b| b.q).collect()),
         eq_preamp: Some(player_state.eq_preamp_db()),
+        notes_seen: Some(whats_new::latest().to_string()),
     }
 }
 
@@ -1557,6 +1559,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         println!("keet {}", cli::VERSION);
         return Ok(());
     }
+    if opts.whats_new {
+        whats_new::print();
+        return Ok(());
+    }
     if opts.list_devices {
         let host = cpal::default_host();
         audio::list_output_devices(&host, opts.verbose);
@@ -1821,6 +1827,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(note) = dop_notice(opts.dop, exclusive) {
         ui.queue_notice(note, std::time::Duration::from_secs(8));
+    }
+    // Read here whatever is played: an update is news with a folder given too.
+    if let Some(note) = whats_new::notice(load_state().as_ref()) {
+        ui.queue_notice(note, Duration::from_secs(10));
     }
     state.repeat_mode.store(repeat_mode as u8, Ordering::Relaxed);
 
@@ -2147,6 +2157,14 @@ mod main_tests {
         assert_eq!(saved_session(199.6, 200.0, 0).position_secs, 0.0, "rounded to 200 when read back");
         assert_eq!(saved_session(120.0, 200.0, 0).position_secs, 120.0);
         assert_eq!(saved_session(120.0, 0.0, 0).position_secs, 120.0, "a length not known");
+    }
+
+    /// The line about an update shows once: the session it saves has them.
+    #[test]
+    fn a_saved_session_has_seen_this_versions_notes() {
+        let rs = saved_session(1.0, 200.0, 0);
+        assert_eq!(rs.notes_seen.as_deref(), Some(whats_new::latest()));
+        assert_eq!(whats_new::notice(Some(&rs)), None);
     }
 
     #[test]

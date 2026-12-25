@@ -64,6 +64,10 @@ pub struct ResumeState {
     /// Flat pre-filter gain (dB) carried by the active preset (AutoEq preamp).
     #[serde(default)]
     pub eq_preamp: Option<f32>,
+    /// The newest version whose notes this Keet had (`whats_new::latest`);
+    /// missing before 2.4.1.
+    #[serde(default)]
+    pub notes_seen: Option<String>,
 }
 
 fn state_file_path() -> Option<PathBuf> {

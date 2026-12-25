@@ -1822,11 +1822,18 @@ pub enum ViewMode {
     Eq,
     /// Every key, by view (`?`).
     Help,
+    /// What changed in each version (`n`).
+    News,
     /// The guitar tab (`g`).
     Tab,
 }
 
 impl ViewMode {
+    /// A dialog over the view in `UiState::help_return`, and closed to it.
+    pub fn is_over(self) -> bool {
+        matches!(self, ViewMode::Help | ViewMode::News)
+    }
+
     /// A panel (floating, or docked), as opposed to the player or a dialog.
     pub fn is_panel(self) -> bool {
         matches!(self, ViewMode::Playlist | ViewMode::Lyrics | ViewMode::Tab)
@@ -2000,8 +2007,11 @@ pub struct UiState {
     pub lyrics_source: Option<crate::lyrics::LyricsSource>,
     /// The window is below ui::MIN_WINDOW and shows the too-small screen.
     pub too_small: bool,
-    /// The view the key list (`?`) was opened from, and closes back to.
+    /// The view the key list (`?`) or the notes (`n`) were opened from, and
+    /// close back to.
     pub help_return: ViewMode,
+    /// The first row of the notes (`n`) shown.
+    pub news_scroll: usize,
     /// The view the EQ editor (`e`) was opened from, and closes back to.
     pub eq_return: ViewMode,
     /// A first Esc in the player view asked "press Esc again to quit" and
@@ -2321,6 +2331,7 @@ impl UiState {
             esc_quit_until: None,
             dsd_notes_shown: Vec::new(),
             help_return: ViewMode::Player,
+            news_scroll: 0,
             eq_return: ViewMode::Player,
             device_name: String::new(),
             hq_resampler: false,

@@ -1139,7 +1139,7 @@ fn draw_eq(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let state = cx.state;
     // The keys are the unit's only while it is the EQ being edited: opened
     // over a floating panel (in Classic, then `t`), the dialog is.
-    let editing = cx.ui.focus == ViewMode::Eq || (cx.ui.focus == ViewMode::Help && cx.ui.help_return == ViewMode::Eq);
+    let editing = cx.ui.focus == ViewMode::Eq || (cx.ui.focus.is_over() && cx.ui.help_return == ViewMode::Eq);
     let focused = editing && crate::ui::eq_returns_to_stack(cx.ui);
     let name = if state.is_eq_custom() { "CUSTOM".to_string() } else { cx.eq_preset.name.to_uppercase() };
     let (border, title) = if focused { (p.accent, p.accent.patch(p.bold)) } else { (p.fg, p.dim) };

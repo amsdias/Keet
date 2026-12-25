@@ -23,6 +23,7 @@ include = [
     "/assets/eq/**",
     "/assets/icon.ico",
     "/README.md",
+    "/CHANGELOG.md",
     "/LICENSE",
     "/THIRD_PARTY_LICENSES",
     "/Cargo.lock",

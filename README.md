@@ -71,6 +71,8 @@ sudo apt install pkg-config libasound2-dev libdbus-1-dev libssl-dev
 
 Every package installs the same `keet` command. The packages are named `keet-player` where `keet` is already taken by an unrelated chat app. Ready-made binaries for every platform are also on the [releases page](https://github.com/amsdias/Keet/releases).
 
+After an update, Keet says so on its status line: `N` shows what's new. The same notes are in [CHANGELOG.md](CHANGELOG.md).
+
 **From a clone of this repository:**
 
 ```bash
@@ -227,6 +229,7 @@ Some ASIO drivers mix Windows sounds in with the ASIO stream (Focusrite's does),
 | `+` / `=` | Volume up (5%) |
 | `-` | Volume down (5%) |
 | `?` | Every key, by view (also closes it; so does `Esc`) |
+| `N` | What's new in each version (`↑` `↓` scroll) |
 | `Q` | Quit (`Esc` asks first; a second `Esc` within 2 s quits) |
 
 ### Library View Controls
@@ -723,6 +726,7 @@ Options:
   --theme <name>    UI theme: classic (default), minimal, hifi
   --help, -h        Show the help (options and keys)
   --version, -V     Show the version
+  --whats-new       Show what changed in each version
 ```
 
 Multiple files, folders, and M3U playlists can be passed as arguments. Duplicates are removed automatically. Running `keet` with no arguments resumes the last session; on the very first run it opens a welcome screen that asks for a folder (its animation is inspired by [nebula](https://github.com/agentSystemLabs/nebula)'s splash screen).

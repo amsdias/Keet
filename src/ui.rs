@@ -356,6 +356,18 @@ fn draw_frame(f: &mut Frame, cx: &mut Ctx) {
         // for any of it lays out nothing at all.)
         tui::draw_lines(f.buffer_mut(), inner, lines.get(1..).unwrap_or_default());
     }
+    if cx.ui.view_mode == ViewMode::News {
+        let area = f.area();
+        let (w, h) = (area.width.saturating_sub(4).min(90), area.height.saturating_sub(2));
+        let inner = dialog(f, &mut cx.ui.hits, w, h, "What's new · ↑↓ scroll · n or Esc closes", p);
+        // Two columns for the scrollbar and a gap before it.
+        let text = Rect { width: inner.width.saturating_sub(2), ..inner };
+        let lines = crate::whats_new::lines(text.width as usize, p);
+        let first = cx.ui.news_scroll.min(lines.len().saturating_sub(text.height as usize));
+        cx.ui.news_scroll = first;
+        tui::draw_lines(f.buffer_mut(), text, &lines[first..]);
+        tui::scrollbar(f, inner, lines.len(), first, p.accent, p.rule);
+    }
     if let InputMode::OpenPath(field) = &cx.ui.input_mode {
         let field = field.clone();
         let error = cx.ui.open_error.clone();
@@ -456,7 +468,7 @@ pub(crate) fn overlay_open(ui: &UiState) -> bool {
     let floating_panel = ui.view_mode.is_panel() && !ui.docked_shown.contains(&ui.view_mode);
     ui.input_mode.is_overlay()
         || floating_panel
-        || ui.view_mode == ViewMode::Help
+        || ui.view_mode.is_over()
         || (ui.view_mode == ViewMode::Eq && !(ui.eq_in_stack && eq_returns_to_stack(ui)))
         || ui.tree_pending_remove.is_some()
         || ui.save_defaults_asked
@@ -1084,11 +1096,17 @@ fn fit_eq_screen(body: Vec<Line<'static>>, footer: Line<'static>, term_w: usize,
 /// How long a first Esc in the player waits for the second that quits.
 const ESC_QUIT_WINDOW: Duration = Duration::from_secs(2);
 
-/// Open the key list, or close it back to the view it was opened from.
+/// The key list (`?`).
+fn toggle_help(ui: &mut UiState) {
+    toggle_over(ui, ViewMode::Help);
+}
+
+/// Open the key list or the notes (`over`), or close it back to the view it
+/// was opened from; one takes the other's place.
 /// Opening it answers a pending "remove …? [y/n]" prompt with no — left
 /// armed, a `y` long after the prompt has gone would remove a whole artist.
-fn toggle_help(ui: &mut UiState) {
-    if ui.view_mode == ViewMode::Help {
+fn toggle_over(ui: &mut UiState, over: ViewMode) {
+    if ui.view_mode == over {
         ui.view_mode = ui.help_return;
     } else {
         if let Some((label, _)) = ui.tree_pending_remove.take() {
@@ -1097,8 +1115,9 @@ fn toggle_help(ui: &mut UiState) {
         if std::mem::take(&mut ui.save_defaults_asked) {
             ui.set_status("Settings not saved".to_string());
         }
-        ui.help_return = ui.view_mode;
-        ui.view_mode = ViewMode::Help;
+        ui.help_return = under_help(ui);
+        ui.view_mode = over;
+        ui.news_scroll = 0;
     }
     // No forced repaint: a dialog, so `Player::repaint_screen` repaints when
     // an image is involved (`overlay_change_repaints`), like the others.
@@ -1346,9 +1365,28 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                 toggle_help(ui);
                 continue;
             }
-            if ui.view_mode == ViewMode::Help && matches!(k, KeyEvent { code: KeyCode::Esc, .. }) {
-                toggle_help(ui);
+            if matches!(k, KeyEvent { code: KeyCode::Char('n'), .. }) {
+                toggle_over(ui, ViewMode::News);
                 continue;
+            }
+            if ui.view_mode.is_over() && matches!(k, KeyEvent { code: KeyCode::Esc, .. }) {
+                ui.view_mode = ui.help_return;
+                continue;
+            }
+            if ui.view_mode == ViewMode::News {
+                let rows = match k.code {
+                    KeyCode::Up => -1,
+                    KeyCode::Down => 1,
+                    KeyCode::PageUp => -10,
+                    KeyCode::PageDown => 10,
+                    KeyCode::Home => isize::MIN,
+                    KeyCode::End => isize::MAX, // the draw stops it at the last page
+                    _ => 0,
+                };
+                if rows != 0 {
+                    ui.news_scroll = ui.news_scroll.saturating_add_signed(rows);
+                    continue;
+                }
             }
 
             // EQ editor keys: arrows select/adjust bands; t / , . / < > edit the
@@ -2188,6 +2226,10 @@ fn mouse(state: &PlayerState, ui: &mut UiState, playlist: &[crate::track::Track]
         }
         K::ScrollUp | K::ScrollDown => {
             let down = matches!(m.kind, K::ScrollDown);
+            if ui.view_mode == ViewMode::News {
+                ui.news_scroll = ui.news_scroll.saturating_add_signed(if down { WHEEL_ROWS as isize } else { -(WHEEL_ROWS as isize) });
+                return;
+            }
             // What is under the pointer scrolls, not what has the keys: a
             // pane's rows, else the panel (docked, or the floating one).
             #[derive(PartialEq)]
@@ -2367,9 +2409,9 @@ fn cursor_to_playing(ui: &mut UiState) {
     };
 }
 
-/// The view the key list floats over (the EQ editor, perhaps).
+/// The view the key list or the notes float over (the EQ editor, perhaps).
 fn under_help(ui: &UiState) -> ViewMode {
-    if ui.view_mode == ViewMode::Help { ui.help_return } else { ui.view_mode }
+    if ui.view_mode.is_over() { ui.help_return } else { ui.view_mode }
 }
 
 /// The key that opens a view and, pressed in it, hands the keys back.
@@ -2410,8 +2452,8 @@ fn close_dialog(ui: &mut UiState) {
     } else if decline(ui) {
     } else if ui.input_mode.is_overlay() {
         set_input_mode(ui, InputMode::Normal);
-    } else if ui.view_mode == ViewMode::Help {
-        toggle_help(ui);
+    } else if ui.view_mode.is_over() {
+        ui.view_mode = ui.help_return;
     } else if ui.view_mode == ViewMode::Eq {
         ui.view_mode = ui.eq_return;
     } else if ui.view_mode.is_panel() {
@@ -4784,7 +4826,7 @@ mod ui_tests {
                     }
                 }
                 state.viz_fullscreen.store(false, Ordering::Relaxed);
-                for view in [ViewMode::Playlist, ViewMode::Lyrics, ViewMode::Tab, ViewMode::Eq, ViewMode::Help] {
+                for view in [ViewMode::Playlist, ViewMode::Lyrics, ViewMode::Tab, ViewMode::Eq, ViewMode::Help, ViewMode::News] {
                     ui.view_mode = view;
                     draw(&mut ui, w, h, &format!("{kind:?} {view:?}"));
                 }
@@ -7287,6 +7329,55 @@ mod ui_tests {
     }
 
     #[test]
+    fn whats_new_opens_scrolls_and_closes_over_any_view() {
+        use event::{MouseButton, MouseEventKind as K};
+        let state = PlayerState::new();
+        let mut playlist = vec![p("/a.flac")];
+        let mut ui = test_ui(1);
+        let top = |ui: &mut UiState| {
+            let rows = tui::testing::rows(&frame(&state, ui, &[p("/a.flac")], 80, 24));
+            assert!(rows.iter().any(|r| r.contains("What's new")), "{rows:#?}");
+            rows[2..5].join("\n")
+        };
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('l'), KeyCode::Char('n')]);
+        assert_eq!(ui.view_mode, ViewMode::News);
+        assert!(overlay_open(&ui), "an overlay: the image rule applies");
+        let newest = top(&mut ui);
+        assert!(newest.contains(crate::whats_new::latest()), "{newest}");
+        // The arrows scroll it, and skip no song.
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Down, KeyCode::Down]);
+        assert!(!state.take_skip_next() && !state.take_skip_prev());
+        let lower = top(&mut ui);
+        assert_ne!(lower, newest);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Up, KeyCode::Up, KeyCode::Up]);
+        assert_eq!(top(&mut ui), newest);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::End]);
+        let end = top(&mut ui);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::PageDown]);
+        assert_eq!(top(&mut ui), end, "it stops at the end");
+        press(&state, &mut ui, &mut playlist, &[KeyCode::PageUp]);
+        assert_ne!(top(&mut ui), end);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Home]);
+        assert_eq!(top(&mut ui), newest);
+        mouse(&state, &mut ui, &playlist, click(K::ScrollDown, 40, 10));
+        assert_ne!(top(&mut ui), newest, "the wheel too");
+        // The key list and back: each closes to the playlist, not to the other.
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('?')]);
+        assert_eq!(ui.view_mode, ViewMode::Help);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('n')]);
+        assert_eq!(top(&mut ui), newest, "opened again: from the top");
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('n')]);
+        assert_eq!(ui.view_mode, ViewMode::Playlist);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('n'), KeyCode::Esc]);
+        assert_eq!(ui.view_mode, ViewMode::Playlist, "Esc closes the notes, not the playlist");
+        assert!(!quit_armed(&ui));
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('n')]);
+        top(&mut ui);
+        mouse(&state, &mut ui, &playlist, click(K::Down(MouseButton::Left), 0, 0));
+        assert_eq!(ui.view_mode, ViewMode::Playlist, "a click outside");
+    }
+
+    #[test]
     fn removing_tracks_above_the_cursor_keeps_it_on_its_track() {
         let state = PlayerState::new();
         let mut playlist: Vec<Track> = (0..60).map(|i| p(&format!("/{i:02}.flac"))).collect();
@@ -7873,7 +7964,7 @@ mod ui_tests {
     #[test]
     fn the_tree_refreshes_under_the_key_list_and_the_eq_editor() {
         let playlist: Vec<Track> = (0..4).map(|i| p(&format!("/A{i}/t.flac"))).collect();
-        for (over, back) in [(ViewMode::Eq, "eq"), (ViewMode::Help, "help")] {
+        for (over, back) in [(ViewMode::Eq, "eq"), (ViewMode::Help, "help"), (ViewMode::News, "news")] {
             let mut ui = test_ui(4);
             // The floating playlist, the EQ editor (or the key list) over it.
             ui.eq_return = ViewMode::Playlist;
