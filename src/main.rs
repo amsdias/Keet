@@ -87,7 +87,7 @@ use rtrb::RingBuffer;
 
 use state::{PlayerState, UiState, RgMode};
 use audio::{build_stream, set_output_sample_rate, fix_bluetooth_sample_rate};
-use playlist::{build_playlist, shuffle_list};
+use playlist::build_playlist;
 use ui::arm_auto_sort;
 use resume::{ResumeState, save_state, load_state};
 
@@ -129,12 +129,37 @@ fn select_device(
 ) -> Result<(cpal::Device, Option<String>), Box<dyn std::error::Error>> {
     let mut warning = None;
     if let Some(name) = wanted {
-        if let Some(d) = audio::find_device_by_name(host, name) {
+        if let Some(d) = audio::find_device_by_name(host, name, None) {
             return Ok((d, None));
         }
         warning = Some(format!("device \"{name}\" not found — playing on the default output"));
     }
     Ok((host.default_output_device().ok_or("No output device")?, warning))
+}
+
+/// The output's rate before Keet opens it. Reading the rate of an ALSA device
+/// that names a `card` opens the card, so one held by another program fails
+/// here already: that is no reason to end Keet. `open_startup_output` meets
+/// the same refusal and plays on the default output. The rate assumed until
+/// then is the fixed one cpal gives such a device.
+fn startup_rate<E>(bluetooth: Option<u32>, default: Result<u32, E>, card: bool) -> Result<u32, E> {
+    let default = match default {
+        Err(_) if card => 48_000,
+        other => other?,
+    };
+    Ok(bluetooth.unwrap_or(default))
+}
+
+/// What startup says when the output asked for was refused and it plays on
+/// `now` instead. What happens comes first and the reason last: the line is
+/// cut to the window.
+fn refused_note(exclusive: bool, asked: &str, now: &str, busy: bool, reason: &str) -> String {
+    match (exclusive, busy) {
+        (true, true) => format!("exclusive mode failed (device busy): shared mode on {now}"),
+        (true, false) => format!("exclusive mode failed: shared mode on {now} ({reason})"),
+        (false, true) => format!("{asked} is busy: playing on {now}"),
+        (false, false) => format!("{asked} did not open: playing on {now} ({reason})"),
+    }
 }
 
 /// The output as startup opened it.
@@ -148,19 +173,22 @@ struct StartupOutput {
     prod: rtrb::Producer<f32>,
     viz_cons: rtrb::Consumer<f32>,
     stream: audio::Output,
-    /// Exclusive mode was asked for and could not open: playing shared, the
-    /// session still exclusive for the next launch.
-    exclusive_refused: bool,
+    /// The device asked for could not be opened (exclusive mode refused, or
+    /// its card held by another program): `device` plays in shared mode. The
+    /// session keeps what was asked for, for the next launch.
+    refused: bool,
 }
 
 /// Open the output for the first track: resolve the exclusive-mode device,
 /// read its rates, set its rate and bit depth (exclusive mode only), open and
 /// start the stream, then take hog mode. Everything changed on the device is
-/// recorded in `restore` first.
+/// recorded in `restore` first. `selected`: the device before exclusive mode
+/// made a raw one of it, which shared mode goes back to when that is refused.
 #[allow(clippy::too_many_arguments)]
 fn open_startup_output(
     host: &cpal::Host,
     mut device: cpal::Device,
+    selected: &cpal::Device,
     mut exclusive: bool,
     first_track: &crate::track::Track,
     current_output_rate: u32,
@@ -290,16 +318,18 @@ fn open_startup_output(
             native.clear();
         }
         state.set_stream_mode(dsd::PlayMode::Pcm);
-        let mut out = open_startup_output(host, device, exclusive, first_track, current_output_rate, state, restore, false)?;
+        let mut out = open_startup_output(host, device, selected, exclusive, first_track, current_output_rate, state, restore, false)?;
         out.note = Some(DOP_REFUSED.to_string());
         return Ok(out);
     }
     let (prod, viz_cons, stream, built_rate) = match built {
         Ok(b) => b,
-        // Exclusive mode refused at startup (a device busy, or one whose
+        // Refused at startup: exclusive mode (a device busy, or one whose
         // driver is re-creating it: a Focusrite does when its clock
-        // changes): play shared rather than end Keet.
-        Err(e) if exclusive => {
+        // changes), or an ALSA card in shared mode. Play shared, on the
+        // default output for a card, rather than end Keet. That default names
+        // no card: refused as well, it ends here.
+        Err(e) if exclusive || audio::names_card(&device) => {
             state.exclusive.store(false, Ordering::Relaxed);
             if let Ok(mut caps) = state.exclusive_caps.lock() {
                 *caps = None;
@@ -310,9 +340,16 @@ fn open_startup_output(
             #[cfg(target_os = "windows")]
             crate::asio_out::release(state);
             state.set_stream_mode(dsd::PlayMode::Pcm);
-            let mut out = open_startup_output(host, device, false, first_track, current_output_rate, state, restore, false)?;
-            out.note = Some(format!("exclusive mode failed ({e}): shared mode"));
-            out.exclusive_refused = true;
+            let shared = audio::shared_instead(host, selected);
+            audio::claim_card_for(&shared);
+            let mut out = open_startup_output(host, shared, selected, false, first_track, current_output_rate, state, restore, false)?;
+            let name = |d: &cpal::Device| {
+                d.description().map(|d| ansi::sanitize_display(d.name().trim())).unwrap_or_else(|_| "the device".into())
+            };
+            out.note = Some(refused_note(
+                exclusive, &name(selected), &name(&out.device), audio::is_device_busy(e.as_ref()), &e.to_string(),
+            ));
+            out.refused = true;
             return Ok(out);
         }
         Err(e) => return Err(e),
@@ -356,7 +393,7 @@ fn open_startup_output(
         prod,
         viz_cons,
         stream,
-        exclusive_refused: false,
+        refused: false,
     })
 }
 
@@ -412,7 +449,7 @@ fn install_panic_hook() {
 }
 
 /// The tracks of every source (folders, files, M3U), deduplicated by
-/// canonical path, shuffled if asked. One unreadable source among several is
+/// canonical path. One unreadable source among several is
 /// skipped with a warning (returned, for the status line: printed to stderr
 /// the first frame would wipe it); a lone one is an error.
 /// A resumed session's sources: those still there, the local paths missing
@@ -437,17 +474,28 @@ fn saved_sources(
     (sources, missing, gone)
 }
 
-/// Where a resumed session starts: the saved track's place in the list and
-/// `position`, or the top of the list and 0 when it is no longer there.
-fn resume_start(
-    playlist: &[crate::track::Track],
-    saved: &str,
-    names: &crate::track::ServerNames,
-    position: i64,
-) -> (usize, i64) {
-    crate::track::Track::from_key(saved, names)
-        .and_then(|t| playlist.iter().position(|p| *p == t))
-        .map_or((0, 0), |i| (i, position))
+/// A local path as state.json holds it: text, and absolute, or a session
+/// started as `keet .` resumes against whatever folder the next launch runs
+/// in (a Start menu shortcut's is not it). Keet never changes its working
+/// directory, so this is the folder typed.
+fn saved_path(p: &std::path::Path) -> String {
+    std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned()
+}
+
+/// A resumed session's saved track in the list; None when it is no longer
+/// there (the session starts at the top). Compared as saved: by the paths as
+/// they are, a name that is not UTF-8 and (Windows) an M3U entry with `..` in
+/// it never matched.
+fn resume_start(playlist: &[crate::track::Track], saved: &str, names: &crate::track::ServerNames) -> Option<usize> {
+    let text = |t: &crate::track::Track| t.local_path().map_or_else(|| t.key(names), saved_path);
+    let saved = text(&crate::track::Track::from_key(saved, names)?);
+    playlist.iter().position(|t| text(t) == saved)
+}
+
+/// Where in a track of `total` seconds (0: not known) a session saved
+/// `played` seconds in resumes: from the top when it had played to its end.
+fn resume_position(played: f64, total: f64) -> f64 {
+    if total > 0.0 && played > total - 1.0 { 0.0 } else { played }
 }
 
 /// `load_source` for a server source at startup: still listing after a
@@ -457,7 +505,7 @@ fn load_server_source(src: &crate::track::Source) -> Result<Vec<crate::track::Tr
     let (tx, rx) = std::sync::mpsc::channel();
     let job = src.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(playlist::load_source(&job, false));
+        let _ = tx.send(playlist::load_source(&job));
     });
     match rx.recv_timeout(Duration::from_secs(1)) {
         Ok(result) => result,
@@ -485,12 +533,13 @@ fn list_servers(servers: &[config::ServerConfig]) {
                 println!("{}  {}  {} playlists{}{}", server.name, subsonic::shown_url(&server.url), names.len(),
                     if names.is_empty() { "" } else { ": " }, names.join(", "));
             }
-            Err(e) => println!("{}  {}  {e}", server.name, subsonic::shown_url(&server.url)),
+            // A server's own words, like its playlists' names.
+            Err(e) => println!("{}  {}  {}", server.name, subsonic::shown_url(&server.url), ansi::sanitize_display(&e.to_string())),
         }
     }
 }
 
-fn load_initial_playlist(source_paths: &[crate::track::Source], shuffle: bool)
+fn load_initial_playlist(source_paths: &[crate::track::Source])
     -> Result<(Vec<crate::track::Track>, Option<String>), Box<dyn std::error::Error>>
 {
     let mut combined = Vec::new();
@@ -504,7 +553,7 @@ fn load_initial_playlist(source_paths: &[crate::track::Source], shuffle: bool)
             }
             continue;
         };
-        match build_playlist(path, false) {
+        match build_playlist(path) {
             Ok(tracks) => combined.extend(tracks),
             Err(e) => {
                 if source_paths.len() == 1 {
@@ -520,7 +569,6 @@ fn load_initial_playlist(source_paths: &[crate::track::Source], shuffle: bool)
     // Deduplicate by canonical path
     let mut seen = std::collections::HashSet::new();
     combined.retain(|t| seen.insert(crate::playlist::canonical(t)));
-    if shuffle { shuffle_list(&mut combined); }
     let note = (!skipped.is_empty()).then(|| format!("skipped {}", skipped.join("; ")));
     Ok((combined, note))
 }
@@ -789,16 +837,17 @@ fn config_notices(problems: &[String], colours: &[&str]) -> Vec<String> {
 }
 
 /// Decode `audio` on a background thread for the tab's beat tracking: the
-/// answer is its onset curve, under the current tab load's generation (one
-/// for the last track is dropped, `tab_panel::take_beats`). At most 30
-/// minutes are decoded.
+/// answer is its onset curve. One still decoding another track stops. At most
+/// 30 minutes are decoded.
 fn spawn_beat_worker(ui: &mut state::UiState, audio: std::path::PathBuf) {
-    let gen = ui.tab_gen;
-    let (tx, rx) = std::sync::mpsc::channel();
-    ui.tab_beat_receiver = Some(rx);
+    let (tx, answer) = std::sync::mpsc::channel();
+    let live = Arc::new(());
+    let wanted = Arc::downgrade(&live);
+    ui.tab_beats = Some(state::BeatJob { audio: audio.clone(), answer, _live: live });
     std::thread::spawn(move || {
-        let answer = tab_sync::decode_mono(&audio, 30.0 * 60.0).map(|(mono, rate)| tab_sync::onset_curve(&mono, rate));
-        let _ = tx.send((gen, answer));
+        let stopped = || wanted.strong_count() == 0;
+        let answer = tab_sync::decode_mono(&audio, 30.0 * 60.0, &stopped).map(|(mono, rate)| tab_sync::onset_curve(&mono, rate));
+        let _ = tx.send(answer);
     });
 }
 
@@ -814,7 +863,6 @@ fn spawn_tab_worker(ui: &mut state::UiState, path: std::path::PathBuf, title: Op
     ui.tab_path = None;
     ui.tab_error = None;
     ui.tab_audio = Some(path.clone());
-    ui.tab_beat_receiver = None;
     let (tx, rx) = std::sync::mpsc::channel();
     ui.tab_receiver = Some(rx);
     std::thread::spawn(move || {
@@ -1078,6 +1126,74 @@ fn should_log_crash(info: &str) -> bool {
     !PIPE_CLOSED.iter().any(|m| info.contains(m))
 }
 
+/// Told to end from outside — `kill`, a closed terminal, Windows closing the
+/// console — Keet quits as `q` does: the session saved, the terminal and the
+/// DAC given back.
+fn quit_when_told(state: &Arc<PlayerState>) {
+    static STATE: std::sync::OnceLock<Arc<PlayerState>> = std::sync::OnceLock::new();
+    let _ = STATE.set(Arc::clone(state));
+    #[cfg(unix)]
+    {
+        use std::ffi::c_int;
+        use std::io::IsTerminal;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        extern "C" {
+            fn signal(signum: c_int, handler: usize) -> usize;
+            fn dup2(from: c_int, to: c_int) -> c_int;
+        }
+        // Stands in for a keyboard whose terminal is gone: nothing to read,
+        // ever. (Both ends are kept, or reading one says "end of input".)
+        static NO_KEYS: std::sync::OnceLock<(UnixStream, UnixStream)> = std::sync::OnceLock::new();
+        const SIGHUP: c_int = 1;
+        const SIGTERM: c_int = 15;
+        const SIG_DFL: usize = 0;
+        extern "C" fn told(signum: c_int) {
+            // Atomics and system calls only, as a signal handler must.
+            if let Some(state) = STATE.get() {
+                state.quit();
+            }
+            // crossterm reads a closed terminal in an endless loop, and main
+            // with it: it never got to quitting.
+            if let (SIGHUP, Some((none, _))) = (signum, NO_KEYS.get()) {
+                // SAFETY: both descriptors are open for as long as Keet runs.
+                unsafe { dup2(none.as_raw_fd(), 0) };
+            }
+            // Told again (Keet hangs), it ends at once.
+            // SAFETY: `signal` may be called from a handler.
+            unsafe { signal(signum, SIG_DFL) };
+        }
+        // Keys not read from standard input (it is a file or a pipe): crossterm
+        // opened the terminal itself, out of reach, so SIGHUP ends Keet as is.
+        let keys = io::stdin().is_terminal().then(UnixStream::pair).and_then(Result::ok)
+            .filter(|(none, _)| none.set_nonblocking(true).is_ok());
+        let hup = keys.is_some_and(|k| NO_KEYS.set(k).is_ok());
+        for s in [Some(SIGTERM), hup.then_some(SIGHUP)].into_iter().flatten() {
+            // SAFETY: a plain libc call with a handler that lives for good.
+            unsafe { signal(s, told as extern "C" fn(c_int) as usize) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT};
+        unsafe extern "system" fn told(event: u32) -> windows_sys::core::BOOL {
+            if ![CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT].contains(&event) {
+                return 0;
+            }
+            if let Some(state) = STATE.get() {
+                state.quit();
+            }
+            // On a thread of Windows' own. It ends the process as this
+            // returns (or after 5 s): main ends it first.
+            loop {
+                thread::sleep(Duration::from_secs(1));
+            }
+        }
+        // SAFETY: a handler that lives for good.
+        unsafe { SetConsoleCtrlHandler(Some(told), 1) };
+    }
+}
+
 fn build_resume_state(
     ui: &state::UiState,
     playlist: &[crate::track::Track],
@@ -1093,18 +1209,15 @@ fn build_resume_state(
         state::RepeatMode::One => "one",
     };
     let eq_bands = player_state.eq_bands_array();
-    // Absolute, or a session started as `keet .` resumes against whatever
-    // folder the next launch runs in (a Start menu shortcut's is not it).
-    // Keet never changes its working directory, so this is the folder typed.
-    let abs = |p: &std::path::Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned();
+    let track = playlist.get(ui.current); // None: the list played to its end
     ResumeState {
         source_paths: ui.sources.iter()
-            .map(|s| s.local().map_or_else(|| s.key(&crate::track::server_names()), abs))
+            .map(|s| s.local().map_or_else(|| s.key(&crate::track::server_names()), saved_path))
             .collect(),
-        track_path: playlist.get(ui.current)
-            .map(|t| t.local_path().map_or_else(|| t.saved_key(), abs))
+        track_path: track
+            .map(|t| t.local_path().map_or_else(|| t.saved_key(), saved_path))
             .unwrap_or_default(),
-        position_secs: player_state.time_secs(),
+        position_secs: track.map_or(0.0, |_| resume_position(player_state.time_secs(), player_state.total_secs())),
         shuffle: ui.shuffle,
         repeat: false, // skipped during serialization; see resume.rs
         repeat_mode: Some(repeat_mode_str.to_string()),
@@ -1197,6 +1310,10 @@ fn rebuild_stream(
             return Err(e);
         }
     }
+    // The caller then converts the track (`dsd_open_ok`).
+    if dsd::needs_asio(state.stream_mode()) {
+        return Err("native DSD needs the device's ASIO driver".into());
+    }
 
     let (prod, cons) = RingBuffer::<f32>::new(ring_cap);
     let (viz_prod, viz_cons) = RingBuffer::<f32>::new(state::viz_capacity_for(stream_rate));
@@ -1223,11 +1340,11 @@ fn rebuild_stream(
         )
         .map_err(|e| -> Box<dyn std::error::Error> {
             if audio::is_device_busy(e.as_ref()) {
-                format!(
+                Box::new(audio::DeviceBusyError(format!(
                     "the output device is busy: another program is using it exclusively. \
                      Close it (or turn off \"Allow applications to take exclusive control\" for it), \
                      then try again ({e})"
-                ).into()
+                )))
             } else {
                 e
             }
@@ -1247,7 +1364,7 @@ fn rebuild_stream(
         let out = crate::alsa_dsd_out::AlsaDsdOutput::start(&hw, cap, cons, viz_prod, Arc::clone(state))
             .map_err(|e| -> Box<dyn std::error::Error> {
                 if audio::is_device_busy(e.as_ref()) {
-                    format!("the output device is busy: another program is using it ({e})").into()
+                    Box::new(audio::DeviceBusyError(format!("the output device is busy: another program is using it ({e})")))
                 } else {
                     e
                 }
@@ -1264,15 +1381,17 @@ fn rebuild_stream(
     // format, so on a device whose shared format isn't stereo
     // `IsFormatSupported` returns S_FALSE → "Stream configuration is not
     // supported in shared mode" (cpal 0.18 checks; 0.17's check was a stub).
+    // A card's own ALSA device is opened as wide as a surround file needs.
+    let width = audio::open_channels(state, channels);
     let config = StreamConfig {
-        channels,
+        channels: width,
         sample_rate: stream_rate,
         buffer_size,
     };
-    // Float everywhere except Linux exclusive mode, where a raw hw: device is
-    // opened in the integer format that carries the most bits exactly.
+    // Float everywhere except on Linux, where a raw hw: device is opened in
+    // the integer format that carries the most bits exactly.
     let exclusive = state.exclusive.load(Ordering::Relaxed);
-    let (format, bits) = audio::output_format(device, stream_rate, channels, exclusive);
+    let (format, bits) = audio::output_format(device, stream_rate, width);
     if exclusive && cfg!(target_os = "linux") {
         state.output_bits.store(bits, Ordering::Relaxed);
         if bits == 16 {
@@ -1290,11 +1409,24 @@ fn rebuild_stream(
         // holds the ALSA hw: device) cannot be fixed by a fallback config: say
         // what is wrong and what to do instead.
         Err(e) if audio::is_device_busy(e.as_ref()) => {
-            return Err(format!(
+            return Err(Box::new(audio::DeviceBusyError(format!(
                 "the output device is busy: another program is using it (on Linux usually \
                  PipeWire or PulseAudio holding the card). Exclusive mode needs the card to \
                  itself — use a card no sound server is using, or free it first ({e})"
-            ).into());
+            ))));
+        }
+        // ALSA lists its channel counts and its rates apart: not every pair
+        // opens (6 channels at 96 kHz on a USB card). Folded to stereo then,
+        // on this device for good.
+        Err(e) if width != channels => {
+            if let Ok(mut w) = state.device_widths.lock() {
+                w.clear();
+            }
+            state.set_ring(&channels::STEREO);
+            if let Ok(mut n) = state.decode_notice.lock() {
+                *n = Some(format!("the device refused {width} channels at {stream_rate} Hz ({e}): stereo"));
+            }
+            return rebuild_stream(device, stream_rate, channels, buffer_size, state);
         }
         Err(e) => {
             // Last resort: take the device's default config verbatim. Rebuilds
@@ -1328,7 +1460,8 @@ fn rebuild_stream(
                 sample_rate: rate,
                 buffer_size: cpal::BufferSize::Default,
             };
-            let s = build_stream(device, &cfg, cpal::SampleFormat::F32, c, vp, Arc::clone(state))?;
+            let (format, _) = audio::output_format(device, rate, cfg.channels);
+            let s = build_stream(device, &cfg, format, c, vp, Arc::clone(state))?;
             state.ring_capacity.store(ring_cap, Ordering::Relaxed);
             return Ok((p, vc, audio::Output::Cpal(s), rate));
         }
@@ -1379,7 +1512,9 @@ pub(crate) fn release_freed_memory() {
 fn main() {
     pin_large_allocations();
     if let Err(e) = run() {
-        eprintln!("keet: {e}");
+        // It can quote a file's name or a server's answer: an escape sequence
+        // in one would run.
+        eprintln!("keet: {}", ansi::sanitize_display(&e.to_string()));
         std::process::exit(1);
     }
 }
@@ -1396,12 +1531,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     install_panic_hook();
+    #[cfg(target_os = "linux")]
+    audio::trace_alsa_messages();
     // Server covers are kept for one run: a crash's leftovers go now.
     if let Some(dir) = cover::session_covers_dir() {
         cover::clear_session_covers(&dir);
     }
 
-    let args: Vec<String> = env::args().collect();
+    let args: Vec<std::ffi::OsString> = env::args_os().collect();
 
     let opts = match cli::parse(&args) {
         Ok(o) => o,
@@ -1511,9 +1648,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the producer, the tab panel's onset decode all make DSD decoders).
     dsd::decoder::set_pcm_settings(app_config.dsd_pcm_rate(), app_config.dsd_filter(), app_config.dsd_gain_db());
 
-    let (playlist, skipped_sources) = load_initial_playlist(&source_paths, shuffle)?;
-    // (index, 1) where the saved track is, (0, 0) when it is gone.
-    let resume_at = resume_state_loaded.as_ref().map(|rs| resume_start(&playlist, &rs.track_path, &names, 1));
+    let (mut playlist, skipped_sources) = load_initial_playlist(&source_paths)?;
+    let mut resume_at = resume_state_loaded.as_ref().and_then(|rs| resume_start(&playlist, &rs.track_path, &names));
+    // Shuffled with the resumed track first: left where the shuffle put it,
+    // the tracks before it never played.
+    let pre_shuffle_order = shuffle.then(|| playlist::shuffle_from(&mut playlist, resume_at));
+    if shuffle {
+        resume_at = resume_at.map(|_| 0);
+    }
     let state = Arc::new(PlayerState::new());
     state.downmix.store(app_config.downmix.unwrap_or(false), Ordering::Relaxed);
     state.total_tracks.store(playlist.len(), Ordering::Relaxed);
@@ -1559,7 +1701,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Not in the list any more (a deleted file, a song gone from its
     // server): the list plays from the top, not at the saved position in
     // another track.
-    let resume_position = if picked || resume_at.is_some_and(|(_, found)| found == 0) { 0 } else { resume_position };
+    let resume_position = if picked || resume_at.is_none() { 0 } else { resume_position };
     // Resolve the launch theme: --theme flag → config.json default → resumed
     // last-session theme → Classic. The config default applies on every launch
     // (including with explicit source paths), unlike the resume theme.
@@ -1638,6 +1780,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let metadata_cache = metadata::MetadataCache::new(playlist.len());
     let mut ui = UiState::new(source_paths, std::sync::Arc::clone(&metadata_cache));
     ui.shuffle = shuffle;
+    ui.pre_shuffle_order = pre_shuffle_order;
     ui.repeat_mode = repeat_mode;
     ui.hq_resampler = hq_resampler;
     // Startup notices queue (queue_notice): there are several at once, and
@@ -1723,6 +1866,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // opens it, and with PipeWire holding the card that failed as "busy"
     // and ended Keet before the reservation was asked for. A device that
     // cannot be exclusive is left as it is: open_startup_output says why.
+    let selected = device.clone();
     if exclusive && cfg!(target_os = "linux") {
         if let Ok(d) = audio::prepare_exclusive_device(&host, &device) {
             device = d;
@@ -1747,8 +1891,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
 
-        let default_config = device.default_output_config()?;
-        bt_rate.unwrap_or_else(|| default_config.sample_rate())
+        let default_rate = device.default_output_config().map(|c| c.sample_rate());
+        startup_rate(bt_rate, default_rate, audio::names_card(&device))?
     };
 
     // OS media transport controls (media keys, AirPods, Bluetooth headphones)
@@ -1782,7 +1926,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     arm_auto_sort(&mut ui);
 
     // Set starting track for resume
-    if let Some((idx, _)) = resume_at {
+    if let Some(idx) = resume_at {
         ui.current = idx;
     }
 
@@ -1798,10 +1942,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     );
     #[cfg(target_os = "windows")]
     crate::asio_out::configure(app_config.asio_devices.clone().unwrap_or_default(), opts.asio);
+    let asked_key = audio::device_key(&device);
     let StartupOutput {
         device, note: mut startup_note, out_channels, stream_rate,
-        buffer_size, prod, viz_cons, stream: first_stream, exclusive_refused,
-    } = open_startup_output(&host, device, exclusive, &playlist[ui.current], current_output_rate, &state, &mut device_restore, true)?;
+        buffer_size, prod, viz_cons, stream: first_stream, refused,
+    } = open_startup_output(&host, device, &selected, exclusive, &playlist[ui.current], current_output_rate, &state, &mut device_restore, true)?;
 
     // Persist resume state off the main thread: serializing + writing JSON on a
     // slow/network $HOME could otherwise stall the UI at every track transition.
@@ -1818,8 +1963,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(note) = startup_note.take() {
         ui.queue_notice(note, Duration::from_secs(10));
     }
-    if exclusive_refused {
-        exclusive_away = Some(audio::device_key(&device).unwrap_or_default());
+    if refused {
+        if exclusive {
+            exclusive_away = Some(asked_key.unwrap_or_default());
+        }
+        // It can be another device now (`shared_instead`).
+        if let Ok(d) = device.description() {
+            ui.device_name = ansi::sanitize_display(d.name());
+        }
     }
 
     let mut player = player::Player::new(player::PlayerSetup {
@@ -1848,13 +1999,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         dop_devices,
         dop_flag: opts.dop,
     });
+    quit_when_told(&state);
     player.run();
 
     // Flush any queued resume-state writes before exit.
     player.close_saves();
     let _ = saver_handle.join();
 
-    terminal::disable_raw_mode()?;
+    // The terminal may be gone (closed: `quit_when_told`): no step of the way
+    // out may fail on it, and `println!` panics when it cannot write.
+    let _ = terminal::disable_raw_mode();
 
     crate::term::out!("\x1B[?25h");
 
@@ -1869,11 +2023,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // screen. A lone broken file used to open the UI and leave with "Done".
     let exit_code = match player.nothing_played_note() {
         Some(note) => {
-            println!("keet: nothing could be played — {note}");
+            let _ = writeln!(io::stdout(), "keet: nothing could be played — {}", ansi::sanitize_display(&note));
             1
         }
         None => {
-            println!("✓ Done");
+            let _ = writeln!(io::stdout(), "✓ Done");
             0
         }
     };
@@ -1948,9 +2102,57 @@ mod main_tests {
     fn resume_on_a_missing_song_starts_at_the_top() {
         let song = |id: &str| Track::Remote(RemoteTrack { server: ServerId(0), id: id.into(), suffix: "flac".into() });
         let playlist = [song("a"), song("b")];
-        assert_eq!(resume_start(&playlist, "keet-remote:home:b", &home(), 42), (1, 42));
-        assert_eq!(resume_start(&playlist, "keet-remote:home:zzz", &home(), 42), (0, 0), "not its position in another song");
-        assert_eq!(resume_start(&[Track::Local("/a.flac".into())], "/gone.flac", &home(), 42), (0, 0));
+        assert_eq!(resume_start(&playlist, "keet-remote:home:b", &home()), Some(1));
+        assert_eq!(resume_start(&playlist, "keet-remote:home:zzz", &home()), None, "not its position in another song");
+        assert_eq!(resume_start(&[Track::Local("/a.flac".into())], "/gone.flac", &home()), None);
+    }
+
+    /// state.json holds text: a name that is not UTF-8 is saved with its bad
+    /// bytes replaced, and compared by its bytes it never matched its own file.
+    #[cfg(unix)]
+    #[test]
+    fn a_track_whose_name_is_not_utf8_is_resumed() {
+        use std::os::unix::ffi::OsStrExt;
+        let track = |b: &[u8]| Track::Local(std::path::Path::new(std::ffi::OsStr::from_bytes(b)).into());
+        let playlist = [track(b"/m/a.mp3"), track(b"/m/caf\xe9.mp3")];
+        assert_eq!(resume_start(&playlist, &playlist[1].saved_key(), &home()), Some(1));
+    }
+
+    /// The saved path is absolute and without `..`; an M3U's entry is as written.
+    #[cfg(windows)]
+    #[test]
+    fn a_track_listed_through_a_parent_folder_is_resumed() {
+        let playlist = [Track::Local(r"D:\Playlists\b.flac".into()), Track::Local(r"D:\Playlists\..\Music\a.flac".into())];
+        assert_eq!(resume_start(&playlist, r"D:\Music\a.flac", &home()), Some(1));
+    }
+
+    fn saved_session(played: f64, total: f64, current: usize) -> ResumeState {
+        let state = state::PlayerState::new();
+        for rate in [&state.output_rate, &state.sample_rate] {
+            rate.store(1_000, Ordering::Relaxed);
+        }
+        state.total_samples.store((total * 1_000.0) as _, Ordering::Relaxed);
+        state.samples_played.store((played * 1_000.0) as _, Ordering::Relaxed);
+        let mut ui = UiState::new(Vec::new(), metadata::MetadataCache::new(1));
+        ui.current = current;
+        build_resume_state(&ui, &[Track::Local("/a.flac".into())], &state,
+            &eq::builtin_presets(), &effects::builtin_presets(), &crossfeed::builtin_presets(), &None)
+    }
+
+    /// Resumed at its end, a track plays nothing, and with nothing after it
+    /// Keet ended at once — at every launch, a finished album's for good.
+    #[test]
+    fn a_session_saved_at_a_tracks_end_starts_it_over() {
+        assert_eq!(saved_session(200.0, 200.0, 0).position_secs, 0.0);
+        assert_eq!(saved_session(199.6, 200.0, 0).position_secs, 0.0, "rounded to 200 when read back");
+        assert_eq!(saved_session(120.0, 200.0, 0).position_secs, 120.0);
+        assert_eq!(saved_session(120.0, 0.0, 0).position_secs, 120.0, "a length not known");
+    }
+
+    #[test]
+    fn a_list_played_to_its_end_resumes_at_its_top() {
+        let rs = saved_session(120.0, 200.0, 1); // past the last track
+        assert_eq!((rs.track_path.as_str(), rs.position_secs), ("", 0.0));
     }
 
     #[test]
@@ -2119,6 +2321,27 @@ mod main_tests {
         // Real crashes still get logged.
         assert!(should_log_crash("panicked at 'index out of bounds: len is 3'"));
         assert!(should_log_crash("called `Option::unwrap()` on a `None` value"));
+    }
+
+    #[test]
+    fn a_refused_device_is_said_within_a_small_window() {
+        let long = "x".repeat(300);
+        let (dac, out) = ("FIIO KA17, USB Audio", "Default Audio Device");
+        assert_eq!(refused_note(true, dac, out, true, &long), "exclusive mode failed (device busy): shared mode on Default Audio Device");
+        assert_eq!(refused_note(false, dac, out, true, &long), "FIIO KA17, USB Audio is busy: playing on Default Audio Device");
+        // Any other reason comes last, where the window may cut it.
+        assert!(refused_note(true, dac, out, false, &long).starts_with("exclusive mode failed: shared mode on Default Audio Device ("));
+        assert!(refused_note(false, dac, out, false, &long).starts_with("FIIO KA17, USB Audio did not open: playing on Default Audio Device ("));
+    }
+
+    #[test]
+    fn a_busy_card_does_not_end_startup() {
+        // An ALSA card: on to `open_startup_output`, which plays on the default.
+        assert_eq!(startup_rate(None, Err("busy"), true), Ok(48_000));
+        // Any other device: there is nothing to go to, and Keet says so.
+        assert_eq!(startup_rate(None, Err("busy"), false), Err("busy"));
+        assert_eq!(startup_rate(None, Ok::<_, &str>(44_100), true), Ok(44_100));
+        assert_eq!(startup_rate(Some(48_000), Ok::<_, &str>(16_000), false), Ok(48_000));
     }
 
     #[test]

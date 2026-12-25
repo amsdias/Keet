@@ -208,4 +208,24 @@ mod tests {
         assert_eq!(strip_colour("plain text"), "plain text");
         assert_eq!(strip_colour("cut off \x1B[3"), "cut off \x1B[3");
     }
+
+    /// crossterm honours NO_COLOR too, and writes an EMPTY sequence for a
+    /// colour then: `ESC[;m`, which resets the reverse video just set. The
+    /// frame's one filter is `strip_colour`.
+    #[test]
+    fn no_color_keeps_reverse_video() {
+        use ratatui::backend::{Backend, CrosstermBackend};
+        use ratatui::style::{Color, Modifier};
+        crossterm::style::force_color_output(false); // NO_COLOR, as crossterm reads it
+        let _keet = crate::tui::terminal().unwrap(); // settles it (its own bytes go nowhere in tests)
+        let mut bytes = Vec::new();
+        let mut cell = ratatui::buffer::Cell::new("X");
+        cell.fg = Color::Red;
+        cell.modifier = Modifier::REVERSED;
+        CrosstermBackend::new(&mut bytes).draw([(0u16, 0u16, &cell)].into_iter()).unwrap();
+        let sent = strip_colour(&String::from_utf8(bytes).unwrap());
+        crossterm::style::force_color_output(true);
+        let before = &sent[..sent.find('X').unwrap()];
+        assert_eq!(before.rfind("\x1B[").map(|i| &before[i..]), Some("\x1B[7m"), "sent before the cell: {before:?}");
+    }
 }

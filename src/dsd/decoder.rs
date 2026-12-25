@@ -197,7 +197,7 @@ mod tests {
         p.for_codec(super::super::CODEC_DSD)
             .with_sample_rate(rate)
             .with_bits_per_sample(1)
-            .with_channels(super::super::dsd_channels(channels));
+            .with_channels(super::super::dsd_channels(channels, false));
         p
     }
 

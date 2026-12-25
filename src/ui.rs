@@ -1183,11 +1183,9 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
         if let Event::Paste(text) = &ev {
             // Closes "Quit?" as any other key does: under it, a drop opened
             // the `o` dialog, Esc then cancelled that (losing the path) and
-            // the next Esc quit. "Save as defaults?" too: a paste is no `y`.
+            // the next Esc quit. The questions too: a paste is no `y`.
             ui.esc_quit_until = None;
-            if std::mem::take(&mut ui.save_defaults_asked) {
-                ui.set_status("Settings not saved".to_string());
-            }
+            decline(ui);
             paste(ui, playlist, text);
             continue;
         }
@@ -1448,13 +1446,19 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                     return false;
                 }
                 if ui.library_tree_mode {
+                    // The key before this one, in the same pass, may have
+                    // edited the list: the rows' positions were the old ones,
+                    // and `d` removed the track beside the one it was on.
+                    if ui.tree_gen != ui.playlist_gen {
+                        rebuild_library_tree(ui, playlist);
+                    }
                     match k {
                         KeyEvent { code: KeyCode::Up, .. } => { tree_move(ui, -1); continue; }
                         KeyEvent { code: KeyCode::Down, .. } => { tree_move(ui, 1); continue; }
                         KeyEvent { code: KeyCode::Left, .. } => { tree_collapse_under_cursor(ui); continue; }
                         KeyEvent { code: KeyCode::Right, .. } => { tree_expand_under_cursor(ui); continue; }
                         KeyEvent { code: KeyCode::Enter, .. } => {
-                            if let Some(idx) = tree_cursor_play_index(ui) {
+                            if let Some(idx) = tree_cursor_play_index(ui).filter(|&i| i < playlist.len()) {
                                 state.jump_to(idx);
                             }
                             return false;
@@ -1544,6 +1548,9 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                     }
                     KeyEvent { code: KeyCode::Char('S'), .. } => {
                         sort_playlist_by_tags(state, ui, playlist);
+                        if !list_search_open(ui) {
+                            ui.cursor = ui.current;
+                        }
                         return false;
                     }
                     KeyEvent { code: KeyCode::Enter, .. } => {
@@ -1689,15 +1696,16 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                     set_input_mode(ui, InputMode::OpenPath(TextInput::new()));
                 }
                 KeyEvent { code: KeyCode::Char('p'), .. } => {
-                    if has_native_picker() {
-                        match pick_folder_native() {
-                            Some(p) => {
-                                if let Err(why) = switch_source(state, ui, playlist, p.into()) {
-                                    ui.set_status(why);
-                                }
-                            }
-                            None => ui.set_status("Cancelled".to_string()),
-                        }
+                    if ui.picker_receiver.is_some() {
+                        ui.set_status("The folder picker is already open".to_string());
+                    } else if has_native_picker() {
+                        // On a thread: the music needs this one at every track
+                        // change, and it went silent under an open picker.
+                        let (tx, rx) = std::sync::mpsc::channel();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(pick_folder_native());
+                        });
+                        ui.picker_receiver = Some(rx);
                     } else {
                         ui.set_status("Native picker unavailable; press o to type a path".to_string());
                     }
@@ -1730,6 +1738,10 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                 }
                 KeyEvent { code: KeyCode::Char('c'), .. } => state.cycle_crossfeed(),
                 KeyEvent { code: KeyCode::Char('i'), .. } => {
+                    if state.theme_kind() == crate::theme::ThemeKind::HiFi {
+                        ui.set_status("Hi-Fi shows no cpu/mem — press T for another theme".to_string());
+                        continue;
+                    }
                     // Minimal shows cpu/mem permanently in SIGNAL, so there is
                     // nothing to toggle — say so instead of silently flipping a
                     // flag that changes nothing on screen.
@@ -1761,6 +1773,11 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                     continue;
                 }
                 KeyEvent { code: KeyCode::Char('F'), .. } => {
+                    // Nor a full window: the next theme opened in one.
+                    if state.theme_kind() == crate::theme::ThemeKind::HiFi {
+                        ui.set_status("Hi-Fi has no full window — press T for another theme".to_string());
+                        continue;
+                    }
                     let on = state.toggle_viz_fullscreen();
                     // Full window is the visualization alone: docked panels
                     // are not drawn in it, and the one with the keys floated
@@ -1878,9 +1895,13 @@ fn handle_text_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<c
             ui.input_mode = InputMode::Normal;
             if !text.is_empty() {
                 match crate::playlist::save_m3u(playlist, &text) {
-                    Ok(path) => {
+                    Ok((path, saved)) => {
                         let fname = path.file_name().unwrap_or_default().to_string_lossy();
-                        ui.set_status(format!("Saved {} tracks to {}", playlist.len(), fname));
+                        let left_out = match playlist.len() - saved {
+                            0 => String::new(),
+                            n => format!(" ({n} from a server left out)"),
+                        };
+                        ui.set_status(format!("Saved {saved} tracks to {fname}{left_out}"));
                     }
                     Err(e) => ui.set_status(format!("Save failed: {}", e)),
                 }
@@ -1890,15 +1911,10 @@ fn handle_text_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<c
         (InputMode::OpenPath(_), Edit::Submit) => match open_dialog_source(&text) {
             // Stay open on a typo, or on a source with nothing to play: the
             // path is there to fix.
-            Some(src) if src.local().is_none() => {
-                start_server_source(ui, src);
-                set_input_mode(ui, InputMode::Normal);
-            }
-            Some(src) if src.local().is_none_or(|p| p.exists()) => match switch_source(state, ui, playlist, src) {
+            Some(src) => match switch_source(state, ui, playlist, src) {
                 Ok(()) => set_input_mode(ui, InputMode::Normal),
                 Err(why) => ui.open_error = Some(why),
             },
-            Some(src) => ui.open_error = Some(format!("Not found: {}", src.local().unwrap_or(std::path::Path::new("")).display())),
             None => set_input_mode(ui, InputMode::Normal),
         },
         (InputMode::OpenPath(_), Edit::Changed) => ui.open_error = None,
@@ -2149,7 +2165,8 @@ fn mouse(state: &PlayerState, ui: &mut UiState, playlist: &[crate::track::Track]
                         if double {
                             match tree_row_at_cursor(ui) {
                                 Some(crate::library::VisibleRow::Track { .. }) => {
-                                    if let Some(idx) = tree_cursor_play_index(ui) {
+                                    // (Not if a key just before the click edited the list.)
+                                    if let Some(idx) = tree_cursor_play_index(ui).filter(|_| ui.tree_gen == ui.playlist_gen) {
                                         state.jump_to(idx);
                                     }
                                 }
@@ -2373,20 +2390,30 @@ pub(crate) fn base_view(ui: &UiState) -> ViewMode {
     if v == ViewMode::Eq { ui.eq_return } else { v }
 }
 
-/// Close whatever dialog is open, as Esc would.
+/// Answer a question on screen ("Remove album?", "Save as defaults?") with no.
+fn decline(ui: &mut UiState) -> bool {
+    if std::mem::take(&mut ui.save_defaults_asked) {
+        ui.set_status("Settings not saved".to_string());
+    } else if let Some((label, _)) = ui.tree_pending_remove.take() {
+        ui.set_status(format!("cancelled removing {label}"));
+    } else {
+        return false;
+    }
+    true
+}
+
+/// Close the dialog on top, as Esc would: the last one `draw_frame` draws
+/// first (a click beside "Save as defaults?" closed the EQ editor under it).
 fn close_dialog(ui: &mut UiState) {
-    if ui.input_mode.is_overlay() {
+    if quit_armed(ui) {
+        ui.esc_quit_until = None;
+    } else if decline(ui) {
+    } else if ui.input_mode.is_overlay() {
         set_input_mode(ui, InputMode::Normal);
     } else if ui.view_mode == ViewMode::Help {
         toggle_help(ui);
     } else if ui.view_mode == ViewMode::Eq {
         ui.view_mode = ui.eq_return;
-    } else if let Some((label, _)) = ui.tree_pending_remove.take() {
-        ui.set_status(format!("cancelled removing {label}"));
-    } else if std::mem::take(&mut ui.save_defaults_asked) {
-        ui.set_status("Settings not saved".to_string());
-    } else if quit_armed(ui) {
-        ui.esc_quit_until = None;
     } else if ui.view_mode.is_panel() {
         // Its field goes with it: left open, every key went on typing into
         // a search nobody could see.
@@ -2447,18 +2474,21 @@ pub(crate) fn cursor_track(ui: &UiState, list: &[crate::track::Track]) -> Option
 /// After a playlist edit: a live search re-runs its query (its hits were
 /// indices into the old list) and its cursor goes back to `keep`, its track
 /// before the edit (re-run alone, it went to the first hit, and Enter
-/// played that). Without a search, nothing.
+/// played that). Without one the cursor goes back to `keep` too: an edit in
+/// the background (a rescan, the auto-sort, the repeat-all rebuild) left it on
+/// its row, another track's now.
 /// With nothing typed the list is the whole playlist, so the cursor is
 /// found there (looked for among the hits, of which there are none, it
 /// stayed on row 0, and Enter played track 1). The scroll is kept: the draw
 /// brings the cursor into view (`rebuild_filter` zeroes it for a new query).
 pub(crate) fn refilter_to(ui: &mut UiState, playlist: &[crate::track::Track], keep: Option<crate::track::Track>) {
-    if !list_search_open(ui) {
-        return;
-    }
     let (scroll, was) = (ui.scroll_offset, ui.cursor);
-    rebuild_filter(ui, playlist);
-    ui.scroll_offset = scroll;
+    if list_search_open(ui) {
+        rebuild_filter(ui, playlist);
+        ui.scroll_offset = scroll;
+    } else if keep.is_some() && cursor_track(ui, playlist) == keep {
+        return; // moved there by the edit itself (of a file listed twice, that copy)
+    }
     let pos = keep.and_then(|k| {
         if list_filtered(ui) {
             ui.filtered_indices.iter().position(|&i| playlist[i] == k)
@@ -2836,6 +2866,11 @@ pub(crate) fn reindex_and_restart_scan(
     playlist: &[crate::track::Track],
     old_playlist: &[crate::track::Track],
 ) {
+    // The tree still holds positions in the old list: what its highlight is
+    // on, for the rebuild to find again.
+    if ui.tree_gen == ui.playlist_gen {
+        ui.tree_keep = tree_item(ui, old_playlist);
+    }
     // Every playlist edit passes here: the producer's picks are checked
     // against this (see `resolve_report`). And the list on screen changes.
     ui.playlist_gen += 1;
@@ -2907,9 +2942,68 @@ pub fn arm_auto_sort(ui: &mut UiState) {
 
 // ===== Library tree view (artist → album → track browser) =====
 
+/// The item the tree's cursor is on (`TreeItem`); `list` is the playlist the
+/// tree was built from.
+fn tree_item(ui: &UiState, list: &[crate::track::Track]) -> Option<crate::state::TreeItem> {
+    use crate::library::VisibleRow;
+    let row = tree_row_at_cursor(ui)?;
+    let (artist, album) = match row {
+        VisibleRow::Artist { artist } => (artist, None),
+        VisibleRow::Album { artist, album } | VisibleRow::Track { artist, album, .. } => (artist, Some(album)),
+    };
+    let node = ui.library_tree.artists.get(artist)?;
+    let track = matches!(row, VisibleRow::Track { .. }).then(|| tree_cursor_play_index(ui)).flatten();
+    Some(crate::state::TreeItem {
+        artist: node.name.clone(),
+        album: album.and_then(|a| node.albums.get(a)).map(|a| a.name.clone()),
+        track: track.and_then(|i| Some((i, list.get(i)?.clone()))),
+    })
+}
+
+/// Put the tree's cursor back on `item`, as far down the screen as it was. A
+/// track is unfolded to: its tags, just read, may have moved it to an artist
+/// that is folded.
+fn tree_cursor_to(ui: &mut UiState, playlist: &[crate::track::Track], item: crate::state::TreeItem) {
+    use crate::library::VisibleRow;
+    let same = |a: &str, b: &str| a.to_lowercase() == b.to_lowercase();
+    let artists = &ui.library_tree.artists;
+    let row = if let Some((at, track)) = item.track {
+        let at = if playlist.get(at) == Some(&track) { Some(at) } else { playlist.iter().position(|t| *t == track) };
+        let Some(at) = at else { return };
+        artists.iter().enumerate().find_map(|(artist, a)| {
+            a.albums.iter().enumerate().find_map(|(album, al)| {
+                let track = al.tracks.iter().position(|t| t.playlist_index == at)?;
+                Some(VisibleRow::Track { artist, album, track })
+            })
+        })
+    } else {
+        artists.iter().position(|a| same(&a.name, &item.artist)).and_then(|artist| match &item.album {
+            None => Some(VisibleRow::Artist { artist }),
+            Some(name) => {
+                let album = artists[artist].albums.iter().position(|al| same(&al.name, name))?;
+                Some(VisibleRow::Album { artist, album })
+            }
+        })
+    };
+    let Some(row) = row else { return };
+    if let VisibleRow::Track { artist, album, .. } = row {
+        crate::library::expand(&ui.library_tree, &mut ui.tree_fold, VisibleRow::Artist { artist });
+        crate::library::expand(&ui.library_tree, &mut ui.tree_fold, VisibleRow::Album { artist, album });
+        refresh_tree_rows(ui);
+    }
+    if let Some(at) = ui.tree_rows.iter().position(|r| *r == row) {
+        ui.tree_scroll = (ui.tree_scroll + at).saturating_sub(ui.tree_cursor);
+        ui.tree_cursor = at;
+    }
+}
+
 /// Rebuild the artist→album tree from the current playlist + metadata cache.
-/// Fold state (kept by name on `ui.tree_fold`) survives; the cursor is clamped.
+/// Fold state (kept by name on `ui.tree_fold`) survives, and the cursor stays
+/// on its item: while a scan runs, artists come in above it every half second,
+/// and `d` removed whatever had moved under it.
 pub fn rebuild_library_tree(ui: &mut UiState, playlist: &[crate::track::Track]) {
+    let kept = ui.tree_keep.take();
+    let item = if ui.tree_gen == ui.playlist_gen { tree_item(ui, playlist) } else { kept };
     let tags: Vec<crate::library::TrackTags> = playlist
         .iter()
         .enumerate()
@@ -2928,7 +3022,11 @@ pub fn rebuild_library_tree(ui: &mut UiState, playlist: &[crate::track::Track]) 
         })
         .collect();
     ui.library_tree = crate::library::build(&tags);
+    ui.tree_gen = ui.playlist_gen;
     refresh_tree_rows(ui);
+    if let Some(item) = item {
+        tree_cursor_to(ui, playlist, item);
+    }
     let n = ui.tree_rows.len();
     if ui.tree_cursor >= n {
         ui.tree_cursor = n.saturating_sub(1);
@@ -3152,6 +3250,7 @@ fn tree_remove_indices(
     if remove_indices(state, ui, playlist, indices) {
         ui.tree_cursor = 0;
         ui.tree_scroll = 0;
+        ui.tree_keep = None;
         ui.set_status(format!("removed {} track(s)", indices.len()));
     }
 }
@@ -3209,15 +3308,10 @@ fn sort_playlist_by_tags(state: &PlayerState, ui: &mut UiState, playlist: &mut V
 
     reindex_and_restart_scan(ui, playlist, &old_playlist);
     state.current_track.store(ui.current, Ordering::Relaxed);
-    if list_search_open(ui) {
-        // A live search's hits are playlist indices into the OLD order, and
-        // its cursor is a position in that hit list — re-run the query, the
-        // cursor kept on its track. (The one-shot auto-sort fires in the
-        // background, so it can land mid-search.)
-        refilter_to(ui, playlist, keep);
-    } else {
-        ui.cursor = ui.current;
-    }
+    // The cursor stays on its track (Shift+S then takes it to the playing one):
+    // the one-shot auto-sort fires in the background, and a `d` pressed as it
+    // landed removed another track.
+    refilter_to(ui, playlist, keep);
     let was_shuffled = ui.shuffle;
     ui.shuffle = false;
     // The user picked an explicit new order; the pre-shuffle snapshot is stale.
@@ -3230,8 +3324,8 @@ fn sort_playlist_by_tags(state: &PlayerState, ui: &mut UiState, playlist: &mut V
 /// Toggle runtime shuffle. When turning ON, snapshots the current order and
 /// shuffles the tracks after the current one (so the now-playing song isn't
 /// interrupted). When turning OFF, restores the snapshotted order — sorting
-/// would destroy an M3U's curated order — falling back to a path sort when no
-/// snapshot exists (e.g. the session started with --shuffle).
+/// would destroy an M3U's curated order. A list loaded with shuffle on brings
+/// its own (`playlist::shuffle_from`).
 fn toggle_shuffle(state: &PlayerState, ui: &mut UiState, playlist: &mut [crate::track::Track]) {
     let old_playlist = playlist.to_vec();
     // The cursor's track and the filtered tracks, by path: the reorder moves
@@ -3416,35 +3510,54 @@ fn open_dialog_source(text: &str) -> Option<crate::track::Source> {
     }
 }
 
+/// How long a folder's reading is waited for: most are read by then, and one
+/// with nothing to play is said while the `o` dialog still shows its path.
+const SOURCE_WAIT: Duration = Duration::from_millis(200);
+
 /// Replace the current music source with a new path, rebuild the playlist,
 /// reindex the metadata cache, and jump playback to the new first track.
 /// Err (the line to show) changes nothing: a source with nothing to play
 /// (README.md, a folder with no audio) used to replace the playlist, and
 /// with nothing playable the session ended.
+///
+/// It is read on a worker. A server's, or a folder not read in `SOURCE_WAIT`
+/// (a sleeping disk, a network share), lands later ([`poll_source`]): read
+/// here, it froze the keys, and the music once a track ended.
 fn switch_source(
     state: &PlayerState,
     ui: &mut UiState,
     playlist: &mut Vec<crate::track::Track>,
     source: crate::track::Source,
 ) -> Result<(), String> {
-    if let Some(p) = source.local().filter(|p| !p.exists()) {
-        return Err(format!("Not found: {}", p.display()));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let job = source.clone();
+    std::thread::spawn(move || {
+        let read = match job.local().filter(|p| !p.exists()) {
+            Some(p) => Err(format!("Not found: {}", p.display())),
+            None => crate::playlist::load_source(&job),
+        };
+        let _ = tx.send(read);
+    });
+    if source.local().is_some() {
+        if let Ok(read) = rx.recv_timeout(SOURCE_WAIT) {
+            use_source(state, ui, playlist, source, read?);
+            return Ok(());
+        }
     }
-
-    // Honor the current session's shuffle setting. Repeat is preserved implicitly —
-    // main.rs's repeat-cycle loop keeps running regardless of source.
-    let new_list = crate::playlist::load_source(&source, ui.shuffle)?;
-    use_source(state, ui, playlist, source, new_list);
+    let key = source.key(&crate::track::server_names());
+    ui.source_receiver = Some((source, rx));
+    ui.set_status_for(format!("listing {}…", key.strip_suffix(':').unwrap_or(&key)), std::time::Duration::from_secs(30));
     Ok(())
 }
 
-/// Play `new_list`, what `source` holds, in place of the playlist.
+/// Play `new_list`, what `source` holds, in place of the playlist, shuffled
+/// when shuffle is on.
 fn use_source(
     state: &PlayerState,
     ui: &mut UiState,
     playlist: &mut Vec<crate::track::Track>,
     source: crate::track::Source,
-    new_list: Vec<crate::track::Track>,
+    mut new_list: Vec<crate::track::Track>,
 ) {
     use std::sync::atomic::Ordering;
 
@@ -3452,12 +3565,14 @@ fn use_source(
     // indices into the old list — kept, the next frame ran past the new
     // list's end). `o` and a paste close it the same way.
     cancel_field(ui);
+    ui.pre_shuffle_order = ui.shuffle.then(|| crate::playlist::shuffle_from(&mut new_list, None));
     let old_playlist = std::mem::replace(playlist, new_list);
     ui.sources = vec![source.clone()];
     // A rescan still running describes the OLD sources: landing afterwards,
     // its result replaced the new playlist. Dropping the receiver discards it.
     ui.rescan_receiver = None;
-    ui.pre_shuffle_order = None; // snapshot belongs to the previous source
+    // So is a source still being read: the one opened last wins.
+    ui.source_receiver = None;
     ui.current = 0;
     // The queue was positions in the old playlist. Emptied here: the jump
     // would keep it when the old track was also index 0 (advance_to keeps
@@ -3477,6 +3592,7 @@ fn use_source(
     state.forget_unplayable(true);
 
     reindex_and_restart_scan(ui, playlist, &old_playlist);
+    ui.tree_keep = None; // the new library opens at its top
     arm_auto_sort(ui); // new folder source → auto-sort once its tags load
 
     // Signal the producer to break out of the current track and jump to index 0
@@ -3490,27 +3606,29 @@ fn use_source(
     ui.set_status(format!("Source: {} ({} tracks)", name, playlist.len()));
 }
 
-/// List a server source on a worker (a large library takes a second or
-/// more); [`poll_source`] plays it when it lands. The list plays on meanwhile.
-fn start_server_source(ui: &mut UiState, source: crate::track::Source) {
-    let key = source.key(&crate::track::server_names());
-    let (tx, rx) = std::sync::mpsc::channel();
-    let (job, shuffle) = (source.clone(), ui.shuffle);
-    std::thread::spawn(move || {
-        let _ = tx.send(crate::playlist::load_source(&job, shuffle));
-    });
-    ui.source_receiver = Some((source, rx));
-    ui.set_status_for(format!("listing {}…", key.strip_suffix(':').unwrap_or(&key)), std::time::Duration::from_secs(30));
-}
-
-/// Play a server source whose listing has landed, or say why it failed.
-/// Called every frame.
+/// Play a source that has been read (`switch_source`), or say why it failed,
+/// and open the folder chosen in the picker. Called every frame.
 pub fn poll_source(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>) {
+    use std::sync::mpsc::TryRecvError;
+    match ui.picker_receiver.as_ref().map(|rx| rx.try_recv()) {
+        None | Some(Err(TryRecvError::Empty)) => {}
+        Some(chosen) => {
+            ui.picker_receiver = None;
+            match chosen.ok().flatten() {
+                Some(p) => {
+                    if let Err(why) = switch_source(state, ui, playlist, p.into()) {
+                        ui.set_status(why);
+                    }
+                }
+                None => ui.set_status("Cancelled".to_string()),
+            }
+        }
+    }
     let Some((_, rx)) = ui.source_receiver.as_ref() else { return };
     let landed = match rx.try_recv() {
         Ok(result) => result,
-        Err(std::sync::mpsc::TryRecvError::Empty) => return,
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => Err("the listing stopped".into()),
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err("the listing stopped".into()),
     };
     let Some((source, _)) = ui.source_receiver.take() else { return };
     match landed {
@@ -3588,15 +3706,10 @@ fn finish_rescan(
     reindex_and_restart_scan(ui, playlist, &old_playlist);
     arm_auto_sort(ui); // re-settle newly-added tracks into artist→album order
 
-    // Removed tracks can leave the list cursor past the end; Enter then asked
-    // for a track that no longer exists. A live search re-runs its query (its
-    // hits are indices into the old list).
-    if list_search_open(ui) {
-        refilter_to(ui, playlist, keep);
-    } else {
-        ui.cursor = ui.cursor.min(playlist.len().saturating_sub(1));
-        ui.scroll_offset = ui.scroll_offset.min(ui.cursor);
-    }
+    // The cursor stays on its track, and inside the list when that is gone
+    // (Enter asked for a track that no longer exists).
+    refilter_to(ui, playlist, keep);
+    ui.scroll_offset = ui.scroll_offset.min(ui.cursor);
 
     if playlist.is_empty() || (playlist.len() == 1 && total_removed > 0 && current_track_path.is_some()) {
         ui.set_status("All files removed, finishing current track".to_string());
@@ -3653,7 +3766,7 @@ fn has_native_picker() -> bool {
 /// something to play — or None if the user quit.
 pub fn run_first_launch_picker(kind: crate::theme::ThemeKind) -> Option<PathBuf> {
     crate::welcome::run(kind, has_native_picker(), pick_folder_native, |p| {
-        crate::playlist::build_playlist(p, false).map(|_| ()).map_err(|e| format!("{e}: {}", p.display()))
+        crate::playlist::build_playlist(p).map(|_| ()).map_err(|e| format!("{e}: {}", p.display()))
     })
 }
 
@@ -4120,6 +4233,28 @@ mod ui_tests {
         assert_eq!(ui.active_status().as_deref(), Some("home: cannot reach http://h"));
     }
 
+    /// Opened with shuffle on, its own order was never kept: `z` sorted an
+    /// M3U by path.
+    #[test]
+    fn shuffle_off_gives_a_source_opened_shuffled_its_own_order_back() {
+        let dir = std::env::temp_dir().join(format!("keet-src-order-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names = ["c.mp3", "a.mp3", "e.mp3", "b.mp3", "d.mp3"];
+        for n in names {
+            std::fs::write(dir.join(n), b"").unwrap();
+        }
+        std::fs::write(dir.join("mix.m3u"), names.join("\n")).unwrap();
+        let state = PlayerState::new();
+        let mut ui = test_ui(1);
+        ui.shuffle = true;
+        let mut playlist = vec![p("/old/a.mp3")];
+        switch_source(&state, &mut ui, &mut playlist, dir.join("mix.m3u").into()).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        toggle_shuffle(&state, &mut ui, &mut playlist);
+        assert!(!ui.shuffle);
+        assert_eq!(playlist, names.map(|n| Track::Local(dir.join(n))));
+    }
+
     #[test]
     fn a_new_source_discards_a_rescan_of_the_old_one() {
         let dir = std::env::temp_dir().join(format!("keet-src-{}", std::process::id()));
@@ -4576,7 +4711,7 @@ mod ui_tests {
         for i in 0..5 {
             std::fs::write(dir.join(format!("t{i}.flac")), b"").unwrap();
         }
-        let mut playlist = crate::playlist::build_playlist(&dir, false).unwrap();
+        let mut playlist = crate::playlist::build_playlist(&dir).unwrap();
         assert_eq!(playlist.len(), 5);
         let cache = crate::metadata::MetadataCache::new(playlist.len());
         let mut ui = UiState::new(vec![dir.clone().into()], cache);
@@ -6857,7 +6992,7 @@ mod ui_tests {
         for i in 0..5 {
             std::fs::write(dir.join(format!("t{i}.flac")), b"").unwrap();
         }
-        let mut playlist = crate::playlist::build_playlist(&dir, false).unwrap();
+        let mut playlist = crate::playlist::build_playlist(&dir).unwrap();
         let mut ui = UiState::new(vec![dir.clone().into()], crate::metadata::MetadataCache::new(playlist.len()));
         ui.library_tree_mode = true;
         ui.input_mode = InputMode::Search(TextInput::with("x"));
@@ -8212,5 +8347,209 @@ mod ui_tests {
         press(&state, &mut ui, &mut playlist, &[KeyCode::Enter]);
         let text = tui::testing::rows(&frame(&state, &mut ui, &playlist, 120, 40)).join("\n");
         assert!(!text.contains("when bar 1 starts") && text.contains("bar starts now"), "{text}");
+    }
+
+    #[test]
+    fn a_source_opened_later_wins_over_a_listing_still_running() {
+        use crate::track::{RemoteTrack, ServerId, Source};
+        let state = PlayerState::new();
+        let mut ui = test_ui(1);
+        let mut playlist = vec![p("/old/a.mp3")];
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.source_receiver = Some((Source::Server(ServerId(0)), rx)); // `o` home:
+        use_source(&state, &mut ui, &mut playlist, PathBuf::from("/new").into(), vec![p("/new/b.mp3")]); // then /new
+        let song = Track::Remote(RemoteTrack { server: ServerId(0), id: "s1".into(), suffix: "flac".into() });
+        let _ = tx.send(Ok(vec![song])); // the server answers now
+        poll_source(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist, [p("/new/b.mp3")], "the folder opened last stays");
+    }
+
+    /// Tracks tagged `artist`, album "Al", in the tree pane, every row unfolded.
+    fn in_the_tree(artists: &[&str]) -> (PlayerState, UiState, Vec<Track>) {
+        let playlist: Vec<Track> = (0..artists.len()).map(|i| p(&format!("/t{i}.flac"))).collect();
+        let mut ui = test_ui(artists.len());
+        for (i, a) in artists.iter().enumerate() {
+            ui.metadata_cache.set_artist_album_for_test(i, a, "Al");
+        }
+        ui.view_mode = ViewMode::Playlist;
+        ui.library_tree_mode = true;
+        rebuild_library_tree(&mut ui, &playlist);
+        for a in artists {
+            ui.tree_fold.expanded_artists.insert(a.to_string());
+            ui.tree_fold.expanded_albums.insert((a.to_string(), "Al".into()));
+        }
+        refresh_tree_rows(&mut ui);
+        (PlayerState::new(), ui, playlist)
+    }
+
+    /// The track the tree's cursor is on.
+    fn tree_track<'a>(ui: &UiState, playlist: &'a [Track]) -> Option<&'a Track> {
+        match tree_row_at_cursor(ui)? {
+            crate::library::VisibleRow::Track { .. } => playlist.get(tree_cursor_play_index(ui)?),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_tree_acts_on_the_list_as_it_is_after_an_edit() {
+        let (state, mut ui, mut playlist) = in_the_tree(&["A"; 4]);
+        ui.tree_cursor = 3; // artist, album, t0, t1
+        // The next keys before the loop's tick (a rate change being waited
+        // out): the tree still had the old positions.
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('d'), KeyCode::End, KeyCode::Enter]);
+        while !ui.pressed.is_empty() {
+            poll_input(&state, &mut ui, &mut playlist);
+        }
+        assert_eq!(playlist, [p("/t0.flac"), p("/t2.flac"), p("/t3.flac")]);
+        let jump = state.take_jump();
+        assert_eq!(jump.and_then(|i| playlist.get(i)), Some(&p("/t3.flac")), "asked for {jump:?} of 3");
+    }
+
+    #[test]
+    fn the_trees_highlight_stays_on_its_item_when_rows_come_in_above() {
+        let (state, mut ui, mut playlist) = in_the_tree(&["M", "Unknown Artist", "M"]);
+        ui.tree_cursor = 3; // M, Al, t0, t2
+        assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")));
+        // The scan reads t1's tags: an artist that sorts above.
+        ui.metadata_cache.set_artist_album_for_test(1, "B", "Al");
+        rebuild_library_tree(&mut ui, &playlist);
+        assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")), "row {}", ui.tree_cursor);
+        // An edit moves the positions too: the auto-sort.
+        sort_playlist_by_tags(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist[0], p("/t1.flac"));
+        poll_library_tree(&mut ui, &playlist);
+        assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")));
+        // Its own artist read at last: it is gone to a folded one, and unfolded.
+        ui.metadata_cache.set_artist_album_for_test(2, "Z", "Al");
+        rebuild_library_tree(&mut ui, &playlist);
+        assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")));
+        // An artist's row, by name.
+        ui.tree_cursor = ui.tree_rows.iter().position(|r| *r == crate::library::VisibleRow::Artist { artist: 2 }).unwrap();
+        ui.metadata_cache.set_artist_album_for_test(1, "C", "Al");
+        rebuild_library_tree(&mut ui, &playlist);
+        assert!(matches!(tree_row_at_cursor(&ui), Some(crate::library::VisibleRow::Artist { artist }) if ui.library_tree.artists[artist].name == "Z"));
+    }
+
+    #[test]
+    fn the_dialog_on_top_is_the_one_answered() {
+        let mut ui = test_ui(1);
+        ui.view_mode = ViewMode::Eq;
+        ui.save_defaults_asked = true; // Shift+W over the EQ editor
+        close_dialog(&mut ui);
+        assert!(!ui.save_defaults_asked && ui.view_mode == ViewMode::Eq, "the question, not the editor under it");
+        ui.esc_quit_until = Some(std::time::Instant::now() + Duration::from_secs(2));
+        ui.view_mode = ViewMode::Lyrics;
+        ui.tree_pending_remove = Some(("album X".into(), vec![p("/a.mp3")]));
+        close_dialog(&mut ui);
+        assert!(!quit_armed(&ui) && ui.tree_pending_remove.is_some());
+        // A paste answers "Remove album X?" with no, as any key but `y` does.
+        let state = PlayerState::new();
+        let mut playlist = vec![p("/a.mp3"), p("/b.mp3")];
+        ui.deferred_event = Some(Event::Paste("/Music".into()));
+        poll_input(&state, &mut ui, &mut playlist);
+        assert!(ui.tree_pending_remove.is_none(), "a `y` typed into the path would have removed it");
+    }
+
+    #[test]
+    fn changes_in_the_background_leave_the_lists_cursor_on_its_track() {
+        let state = PlayerState::new();
+        let mut playlist = vec![p("/c.flac"), p("/b.flac"), p("/a.flac"), p("/d.flac")];
+        let mut ui = test_ui(4);
+        for (i, artist) in ["C", "B", "A", "D"].iter().enumerate() {
+            ui.metadata_cache.set_artist_album_for_test(i, artist, "Al");
+        }
+        ui.view_mode = ViewMode::Playlist;
+        ui.cursor = 1; // on b, c playing
+        ui.auto_sort_pending = true;
+        ui.scan_handle = Some(std::thread::spawn(|| {})); // the tags are in
+        while !ui.scan_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            std::thread::yield_now();
+        }
+        poll_auto_sort(&state, &mut ui, &mut playlist);
+        assert_eq!((&playlist[0], playlist[ui.cursor].clone()), (&p("/a.flac"), p("/b.flac")), "the auto-sort");
+        // A rescan finds /a.flac gone: b moves up.
+        let result = crate::playlist::RescanResult {
+            fresh: vec![p("/b.flac"), p("/c.flac"), p("/d.flac")],
+            ..crate::playlist::scan_sources(&[], &playlist)
+        };
+        finish_rescan(&state, &mut ui, &mut playlist, &result);
+        assert_eq!((playlist.len(), playlist[ui.cursor].clone()), (3, p("/b.flac")), "the rescan");
+        // Shift+S is asked for: the list opens at the playing track.
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('S')]);
+        assert_eq!(playlist[ui.cursor], p("/c.flac"));
+    }
+
+    #[test]
+    fn full_window_and_statistics_are_left_alone_in_hifi() {
+        let state = PlayerState::new();
+        state.set_theme(crate::theme::ThemeKind::HiFi);
+        let mut playlist = vec![p("/a.flac")];
+        for key in ['F', 'i'] {
+            let mut ui = test_ui(1);
+            press(&state, &mut ui, &mut playlist, &[KeyCode::Char(key)]);
+            assert!(!state.viz_fullscreen() && !state.show_stats(), "{key}: a setting HiFi does not show");
+            assert!(ui.active_status().is_some_and(|m| m.contains("Hi-Fi")), "{key}");
+        }
+    }
+
+    /// A source that answers late (a sleeping disk, a network share) is read
+    /// beside the music, not in its way.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_folder_does_not_hold_the_player() {
+        let list = std::env::temp_dir().join(format!("keet-slow-{}.m3u", std::process::id()));
+        let _ = std::fs::remove_file(&list);
+        // A pipe: its reader waits until somebody writes.
+        assert!(std::process::Command::new("mkfifo").arg(&list).status().unwrap().success());
+        let song = std::env::temp_dir().join(format!("keet-slow-{}.mp3", std::process::id()));
+        std::fs::write(&song, b"").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (list2, song2) = (list.clone(), song.clone());
+        std::thread::spawn(move || {
+            let state = PlayerState::new();
+            let mut ui = test_ui(1);
+            let mut playlist = vec![p("/old.mp3")];
+            ui.input_mode = InputMode::OpenPath(TextInput::with(list2.to_str().unwrap()));
+            press(&state, &mut ui, &mut playlist, &[KeyCode::Enter]);
+            tx.send(playlist.clone()).unwrap();
+            std::fs::write(&list2, song2.to_str().unwrap()).unwrap(); // the disk answers
+            while ui.source_receiver.is_some() {
+                poll_source(&state, &mut ui, &mut playlist);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(playlist).unwrap();
+        });
+        let held = rx.recv_timeout(Duration::from_secs(5));
+        let landed = rx.recv_timeout(Duration::from_secs(5));
+        let _ = (std::fs::remove_file(&list), std::fs::remove_file(&song));
+        assert_eq!(held, Ok(vec![p("/old.mp3")]), "the key press returned, the list plays on");
+        assert_eq!(landed, Ok(vec![Track::Local(song)]));
+    }
+
+    /// A Sixel image reaching past the window's last row scrolls the screen.
+    #[test]
+    fn minimals_cover_is_drawn_only_where_all_its_rows_fit() {
+        let state = PlayerState::new();
+        state.set_theme(crate::theme::ThemeKind::Minimal);
+        let playlist = vec![p("/a.flac")];
+        let mut ui = test_ui(1);
+        ui.cover_enabled = true;
+        let size = crate::cover::CoverSize::MINIMAL;
+        ui.cover = Some(crate::cover::CoverImage::Sixel { data: "img".into(), size });
+        let eq = crate::eq::builtin_presets().remove(0);
+        let mut placed = |h: u16| {
+            let (mut stats, analyser, mut placed) = (StatsMonitor::new(), VizAnalyser::new(48_000), false);
+            tui::testing::draw(130, h, |f| {
+                let mut cx = Ctx {
+                    state: &state, ui: &mut ui, name: "a", track_info: "", ext: "flac", eq_preset: &eq, fx_name: "None", cf_name: "Off",
+                    stats: &mut stats, playlist: &playlist, analyser: &analyser, repaint: true,
+                };
+                draw(f, &mut cx);
+                placed = tui::placed(tui::ImageSlot::Cover);
+            });
+            placed
+        };
+        assert!(placed(30));
+        assert!(!placed(MIN_WINDOW.1 as u16), "{} rows of cover in a {}-row window", size.rows, MIN_WINDOW.1);
     }
 }

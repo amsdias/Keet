@@ -27,11 +27,25 @@ pub fn shuffle_list<T>(list: &mut [T]) {
     }
 }
 
+/// Shuffle `list` (`first`, a resumed session's track, at its front) and give
+/// back its own order, for when shuffle is switched off.
+pub fn shuffle_from(list: &mut [Track], first: Option<usize>) -> Vec<Track> {
+    let order = list.to_vec();
+    match first {
+        Some(i) => {
+            list.swap(0, i);
+            shuffle_list(&mut list[1..]);
+        }
+        None => shuffle_list(list),
+    }
+    order
+}
+
 /// The tracks of one source; Err is the line to show (`reason: path`).
-pub fn load_source(src: &crate::track::Source, shuffle: bool) -> Result<Vec<Track>, String> {
+pub fn load_source(src: &crate::track::Source) -> Result<Vec<Track>, String> {
     use crate::track::Source;
     match src {
-        Source::Local(p) => build_playlist(p, shuffle).map_err(|e| format!("{e}: {}", p.display())),
+        Source::Local(p) => build_playlist(p).map_err(|e| format!("{e}: {}", p.display())),
         Source::Server(id) | Source::ServerPlaylist(id, _) => {
             let Some(client) = crate::catalog::client(*id) else {
                 return Err(format!("{}: not in config.json", src.key(&crate::track::server_names())));
@@ -53,35 +67,28 @@ pub fn load_source(src: &crate::track::Source, shuffle: bool) -> Result<Vec<Trac
                     client.songs().map_err(said)?
                 }
             };
-            let mut tracks: Vec<Track> = songs.iter().map(|s| crate::catalog::track_of(*id, s)).collect();
+            let tracks: Vec<Track> = songs.iter().map(|s| crate::catalog::track_of(*id, s)).collect();
             crate::catalog::add_songs(*id, songs);
             crate::release_freed_memory();
             if tracks.is_empty() {
                 return Err(format!("{}: no songs", client.name()));
-            }
-            if shuffle {
-                shuffle_list(&mut tracks);
             }
             Ok(tracks)
         }
     }
 }
 
-pub fn build_playlist(path: &Path, shuffle: bool) -> Result<Vec<Track>, Box<dyn std::error::Error>> {
-    Ok(build_paths(path, shuffle)?.into_iter().map(Track::Local).collect())
+pub fn build_playlist(path: &Path) -> Result<Vec<Track>, Box<dyn std::error::Error>> {
+    Ok(build_paths(path)?.into_iter().map(Track::Local).collect())
 }
 
 /// The files a folder, an M3U or a single file names.
-fn build_paths(path: &Path, shuffle: bool) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
+fn build_paths(path: &Path) -> Result<Vec<PathBuf>, Box<dyn std::error::Error>> {
     // Check for M3U playlist file
     if let Some(ext) = path.extension() {
         let ext_lower = ext.to_string_lossy().to_lowercase();
         if ext_lower == "m3u" || ext_lower == "m3u8" {
-            let mut list = parse_m3u(path)?;
-            if shuffle {
-                shuffle_list(&mut list);
-            }
-            return Ok(list);
+            return parse_m3u(path);
         }
     }
 
@@ -122,10 +129,6 @@ fn build_paths(path: &Path, shuffle: bool) -> Result<Vec<PathBuf>, Box<dyn std::
         let mut visited = std::collections::HashSet::new();
         scan_dir(path, &mut list, &mut visited);
         list.sort();
-
-        if shuffle {
-            shuffle_list(&mut list);
-        }
     }
 
     if list.is_empty() {
@@ -223,16 +226,25 @@ pub(crate) fn windows_1252(b: u8) -> char {
 /// Windows alike), so a failed or interrupted write never leaves a
 /// truncated file. The temporary name is unique per call, so two workers
 /// saving the same file cannot trample each other's half-written copy.
+///
+/// The file keeps its permissions on Unix (`config.json` holds server
+/// passwords, and `chmod 600` was undone by the next save), and a symlink
+/// stays one: what it points at is rewritten.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static SEQ: AtomicUsize = AtomicUsize::new(0);
+    let linked = fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
+    let target = if linked { fs::canonicalize(path)? } else { path.to_path_buf() };
+    let path = target.as_path();
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let tmp = path.with_file_name(format!(
         ".{name}.{}.{}.keet-tmp",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    fs::write(&tmp, bytes)?;
+    write_like(path, &tmp, bytes).inspect_err(|_| {
+        let _ = fs::remove_file(&tmp);
+    })?;
     // On Windows a rename over a file that another process has open (a
     // virus scanner or the search indexer reading the file just written)
     // fails for a moment; a few short retries ride
@@ -260,10 +272,27 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     })
 }
 
-/// Save a playlist as an M3U file.
+/// Write `bytes` to the new file `tmp` with the permissions `path` has, from
+/// its first moment (never readable by more users than `path` is).
+fn write_like(path: &Path, tmp: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Ok(m) = fs::metadata(path) {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let mode = m.permissions().mode() & 0o777;
+        let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode).open(tmp)?;
+        // The umask took bits away from `mode`: the file's own are put back.
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
+        return std::io::Write::write_all(&mut f, bytes);
+    }
+    let _ = path;
+    fs::write(tmp, bytes)
+}
+
+/// Save a playlist as an M3U file. Returns its path and the tracks written:
+/// a server's song has no path to write, so it is left out.
 /// If `name` contains a path separator, treat it as a full path.
 /// Otherwise, save to ~/.config/keet/playlists/<name>.m3u.
-pub fn save_m3u(playlist: &[Track], name: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub fn save_m3u(playlist: &[Track], name: &str) -> Result<(PathBuf, usize), Box<dyn std::error::Error>> {
     // ".M3U" is an M3U too: a case-sensitive check made "Mix.M3U" into
     // "Mix.m3u" beside it (on a case-sensitive file system) or "Mix.M3U.m3u".
     let is_m3u = |n: &str| {
@@ -272,10 +301,15 @@ pub fn save_m3u(playlist: &[Track], name: &str) -> Result<PathBuf, Box<dyn std::
     };
     let path = if name.contains('/') || name.contains('\\') {
         let p = PathBuf::from(name);
-        if !is_m3u(&p.to_string_lossy()) {
-            p.with_extension("m3u")
-        } else {
-            p
+        match p.file_name() {
+            // Appended: `with_extension` cut "Vol. 1" and "Vol. 2" to the
+            // same "Vol.m3u", and the second save took the first's place.
+            Some(n) if !is_m3u(&n.to_string_lossy()) => {
+                let mut n = n.to_os_string();
+                n.push(".m3u");
+                p.with_file_name(n)
+            }
+            _ => p,
         }
     } else {
         let dir = keet_config_dir()
@@ -290,14 +324,21 @@ pub fn save_m3u(playlist: &[Track], name: &str) -> Result<PathBuf, Box<dyn std::
         dir.join(&filename)
     };
 
+    let tracks: Vec<&Path> = playlist.iter().filter_map(Track::local_path).collect();
+    if tracks.is_empty() && !playlist.is_empty() {
+        return Err("a server's songs have no file to list in an M3U".into());
+    }
+
     // Ensure parent directory exists for arbitrary paths
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
 
     let mut content: Vec<u8> = b"#EXTM3U\n".to_vec();
-    // shortcut: a server track has no path to write, so it is left out.
-    for track in playlist.iter().filter_map(Track::local_path) {
+    for track in &tracks {
+        // Absolute: tracks opened as `keet .` are relative to that folder, and
+        // an entry is read against the PLAYLIST's (none of them loaded back).
+        let track = std::path::absolute(track).unwrap_or_else(|_| track.to_path_buf());
         // Unix paths are bytes: written as they are, a name that is not valid
         // UTF-8 still resolves when the playlist is read back.
         #[cfg(unix)]
@@ -309,7 +350,7 @@ pub fn save_m3u(playlist: &[Track], name: &str) -> Result<PathBuf, Box<dyn std::
     // Whole or not at all: a write failing half-way (a full disk, a network
     // share dropping out) must not leave a truncated playlist.
     write_atomic(&path, &content)?;
-    Ok(path)
+    Ok((path, tracks.len()))
 }
 
 /// A track as edits and rescans compare it: a local file by its canonical
@@ -344,7 +385,7 @@ pub fn next_cycle(
     let mut list: Vec<Track> = if sources.iter().any(changes) {
         let combined: Vec<Track> = sources
             .iter()
-            .filter_map(|src| load_source(src, false).ok())
+            .filter_map(|src| load_source(src).ok())
             .flatten()
             .collect();
         // Nothing readable this time (a share gone offline): keep playing
@@ -380,7 +421,7 @@ pub fn scan_sources(sources: &[crate::track::Source], snapshot: &[Track]) -> Res
     let mut fresh = Vec::new();
     let mut had_error = false;
     for src in sources {
-        match load_source(src, false) {
+        match load_source(src) {
             Ok(list) => fresh.extend(list),
             Err(_) => had_error = true,
         }
@@ -470,16 +511,16 @@ mod m3u_tests {
         // played, and Keet exited.
         let dir = tmp_lib("not_audio", &[]);
         fs::write(dir.join("README.md"), b"# Keet\n").unwrap();
-        let err = build_playlist(&dir.join("README.md"), false).unwrap_err().to_string();
+        let err = build_playlist(&dir.join("README.md")).unwrap_err().to_string();
         assert_eq!(err, "Not an audio file");
         // A supported extension is taken as it is (a damaged one is a
         // "Skip:" when it plays, as before), and an audio file with another
         // extension is found by its content.
         fs::write(dir.join("x.mp3"), b"").unwrap();
-        assert_eq!(build_playlist(&dir.join("x.mp3"), false).unwrap(), [t(dir.join("x.mp3"))]);
+        assert_eq!(build_playlist(&dir.join("x.mp3")).unwrap(), [t(dir.join("x.mp3"))]);
         let flac = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine_lr.flac");
         fs::copy(&flac, dir.join("song.audio")).unwrap();
-        assert_eq!(build_playlist(&dir.join("song.audio"), false).unwrap(), [t(dir.join("song.audio"))]);
+        assert_eq!(build_playlist(&dir.join("song.audio")).unwrap(), [t(dir.join("song.audio"))]);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -621,12 +662,77 @@ mod m3u_tests {
         fs::create_dir_all(&dir).unwrap();
         let target = dir.join("mix.m3u");
         fs::write(&target, b"old contents that are longer than the new ones").unwrap();
-        let saved = save_m3u(&[t("/music/a.flac")], target.to_str().unwrap()).unwrap();
+        let saved = save_m3u(&[t("/music/a.flac")], target.to_str().unwrap()).unwrap().0;
         let text = fs::read_to_string(&saved).unwrap();
         let leftovers = fs::read_dir(&dir).unwrap().count();
         let _ = fs::remove_dir_all(&dir);
-        assert_eq!(text, "#EXTM3U\n/music/a.flac\n");
+        // Absolute: on Windows "/music" has no drive yet.
+        assert_eq!(text, format!("#EXTM3U\n{}\n", std::path::absolute("/music/a.flac").unwrap().display()));
         assert_eq!(leftovers, 1, "only the playlist itself");
+    }
+
+    /// A fresh folder for one test.
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("keet_pl_{name}_{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn two_dotted_names_are_two_files() {
+        let d = scratch("dots");
+        let save = |track: &str, name: &str| save_m3u(&[Track::Local(track.into())], d.join(name).to_str().unwrap()).unwrap().0;
+        let (a, b) = (save("/m/one.flac", "Vol. 1"), save("/m/two.flac", "Vol. 2"));
+        let first = fs::read_to_string(&a).unwrap();
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!((a, b), (d.join("Vol. 1.m3u"), d.join("Vol. 2.m3u")));
+        assert!(first.contains("one.flac"));
+    }
+
+    /// `keet .` holds relative tracks; the playlist is saved somewhere else.
+    #[test]
+    fn a_playlist_of_relative_tracks_loads_back() {
+        let d = scratch("relative");
+        let tracks = build_playlist(Path::new("tests/fixtures")).unwrap();
+        let (saved, _) = save_m3u(&tracks, d.join("mix.m3u").to_str().unwrap()).unwrap();
+        let back = parse_m3u(&saved).map(|l| l.len()).map_err(|e| e.to_string());
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(back, Ok(tracks.len()));
+    }
+
+    /// A server's song has no path to write: it is counted as left out, and a
+    /// playlist of nothing else is refused, not written empty.
+    #[test]
+    fn a_saved_playlist_counts_what_it_wrote() {
+        let d = scratch("counted");
+        let song = Track::Remote(crate::track::RemoteTrack { server: crate::track::ServerId(0), id: "s1".into(), suffix: "flac".into() });
+        let name = d.join("mix.m3u");
+        let name = name.to_str().unwrap();
+        let mixed = save_m3u(&[Track::Local("/m/one.flac".into()), song.clone()], name).unwrap().1;
+        let _ = fs::remove_file(name);
+        let only = save_m3u(&[song], name);
+        let written = Path::new(name).exists();
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!(mixed, 1);
+        assert!(only.is_err() && !written, "{only:?}");
+    }
+
+    /// `config.json` holds server passwords: `chmod 600` and a link to a
+    /// dotfiles folder both survive a save.
+    #[cfg(unix)]
+    #[test]
+    fn a_rewritten_file_keeps_its_mode_and_its_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = scratch("mode");
+        let (real, link) = (d.join("real.json"), d.join("config.json"));
+        fs::write(&real, b"{}").unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"{1}").unwrap();
+        let mode = fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        let (is_link, text) = (fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), fs::read_to_string(&real).unwrap());
+        let _ = fs::remove_dir_all(&d);
+        assert_eq!((format!("{mode:o}").as_str(), is_link, text.as_str()), ("600", true, "{1}"));
     }
 }
 
@@ -691,7 +797,7 @@ mod server_source_tests {
     fn a_server_source_lists_the_library() {
         let _guard = crate::catalog::test_lock();
         let _fake = home(library(1100), vec![], Arc::new(AtomicBool::new(true)));
-        let tracks = load_source(&Source::Server(ServerId(0)), false).unwrap();
+        let tracks = load_source(&Source::Server(ServerId(0))).unwrap();
         assert_eq!(tracks.len(), 1100);
         assert_eq!(ids(&tracks)[..3], ["s0", "s1", "s2"]);
         let Track::Remote(r) = &tracks[1099] else { panic!("a server song") };
@@ -704,10 +810,10 @@ mod server_source_tests {
         let _guard = crate::catalog::test_lock();
         let _fake = home(library(3), vec!["s2", "s0", "s1"], Arc::new(AtomicBool::new(true)));
         let src = Source::ServerPlaylist(ServerId(0), "road TRIP".into());
-        let tracks = load_source(&src, false).unwrap();
+        let tracks = load_source(&src).unwrap();
         assert_eq!(ids(&tracks), ["s2", "s0", "s1"]);
         assert!(!crate::ui::source_is_sortable(&[src]));
-        let err = load_source(&Source::ServerPlaylist(ServerId(0), "Nope".into()), false).unwrap_err();
+        let err = load_source(&Source::ServerPlaylist(ServerId(0), "Nope".into())).unwrap_err();
         assert_eq!(err, "home: no playlist named Nope");
     }
 
@@ -720,9 +826,9 @@ mod server_source_tests {
     fn a_failed_server_is_said_in_plain_words() {
         let _guard = crate::catalog::test_lock();
         let _fake = home(library(3), vec![], Arc::new(AtomicBool::new(false)));
-        let err = load_source(&Source::Server(ServerId(0)), false).unwrap_err();
+        let err = load_source(&Source::Server(ServerId(0))).unwrap_err();
         assert!(err.starts_with("home: cannot reach http://127.0.0.1:"), "{err}");
-        let err = load_source(&Source::Server(ServerId(5)), false).unwrap_err();
+        let err = load_source(&Source::Server(ServerId(5))).unwrap_err();
         assert!(err.contains("not in config.json"), "{err}");
     }
 
@@ -732,7 +838,7 @@ mod server_source_tests {
         let lib = library(3);
         let _fake = home(Arc::clone(&lib), vec![], Arc::new(AtomicBool::new(true)));
         let sources = [Source::Server(ServerId(0))];
-        let mut playlist = load_source(&sources[0], false).unwrap();
+        let mut playlist = load_source(&sources[0]).unwrap();
         let playing = playlist[1].clone();
         *lib.lock().unwrap() = vec!["s0".into(), "s2".into(), "s3".into()]; // s1 gone, s3 new
         let r = scan_sources(&sources, &playlist);
@@ -750,11 +856,26 @@ mod server_source_tests {
         let up = Arc::new(AtomicBool::new(true));
         let _fake = home(library(3), vec![], Arc::clone(&up));
         let sources = [Source::Server(ServerId(0))];
-        let mut playlist = load_source(&sources[0], false).unwrap();
+        let mut playlist = load_source(&sources[0]).unwrap();
         up.store(false, Ordering::Relaxed);
         let r = scan_sources(&sources, &playlist);
         assert!(r.had_error);
         apply_rescan(&mut playlist, &r, None, &Default::default());
         assert_eq!(ids(&playlist), ["s0", "s1", "s2"]);
+    }
+
+    /// Left where the shuffle put it, the tracks before it never played.
+    #[test]
+    fn a_resumed_track_leads_the_shuffled_list() {
+        let order: Vec<Track> = (0..100).map(|i| Track::Local(format!("/{i}.mp3").into())).collect();
+        let mut list = order.clone();
+        assert_eq!(shuffle_from(&mut list, Some(40)), order, "the order to go back to");
+        assert_eq!(list[0], order[40]);
+        assert_ne!(list, order);
+        let mut sorted = list.clone();
+        sorted.sort();
+        let mut all = order.clone();
+        all.sort();
+        assert_eq!(sorted, all, "every track once");
     }
 }

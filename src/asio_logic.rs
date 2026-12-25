@@ -17,8 +17,9 @@ pub enum AsioChoice {
 }
 
 /// The driver for `device`. An `asio_devices` entry that names the device
-/// (as `dop_devices` does) must name a driver too; `--asio` alone takes the
-/// only driver, else the one sharing the most words with the device name.
+/// (as `dop_devices` does) names a driver too, or the driver is the one
+/// sharing the most words with the device ("FIIO KA17" is played by "FiiO ASIO
+/// Driver"); `--asio` alone takes the only driver, else that one.
 pub fn driver_for(entries: &[String], flag: bool, device: &str, drivers: &[String]) -> AsioChoice {
     let entry = entries.iter().find(|e| crate::dsd::dop_matches(std::slice::from_ref(*e), device));
     let key = match (entry, flag) {
@@ -34,18 +35,29 @@ pub fn driver_for(entries: &[String], flag: bool, device: &str, drivers: &[Strin
         // An exact name first, else the shortest: "FiiO ASIO Driver" before
         // "FiiO ASIO Driver (legacy)".
         .min_by_key(|d| (d.trim().to_lowercase() != lower, d.len()));
-    match found {
-        Some(d) => AsioChoice::Driver(d.clone()),
-        None => AsioChoice::NoDriver { entry: entry.cloned(), drivers: drivers.to_vec() },
+    if let Some(d) = found {
+        return AsioChoice::Driver(d.clone());
+    }
+    match by_shared_words(device, drivers) {
+        AsioChoice::NoDriver { drivers, .. } => AsioChoice::NoDriver { entry: entry.cloned(), drivers },
+        driver => driver,
     }
 }
 
-/// `--asio` with several drivers: the one sharing the most words with the
-/// device name (Windows names endpoints "Speakers (FiiO KA17)", so any word
-/// counts, not the first), the shortest on a tie; none shared, no driver.
+/// Words any device or driver has in its name: they say nothing of whose it is.
+const COMMON_WORDS: [&str; 9] = ["usb", "audio", "asio", "driver", "device", "speakers", "headphones", "output", "digital"];
+
+/// The driver sharing the most words with the device name (Windows names
+/// endpoints "Speakers (FiiO KA17)", so any word counts, not the first, but
+/// `COMMON_WORDS`: "USB Audio Device" took Focusrite's), the shortest on a
+/// tie; none shared, no driver.
 fn by_shared_words(device: &str, drivers: &[String]) -> AsioChoice {
     let words = |t: &str| -> Vec<String> {
-        t.split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() >= 3).map(str::to_lowercase).collect()
+        t.split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.len() >= 3)
+            .map(str::to_lowercase)
+            .filter(|w| !COMMON_WORDS.contains(&w.as_str()))
+            .collect()
     };
     let dev = words(device);
     let shared = |d: &String| words(d).iter().filter(|w| dev.contains(w)).count();
@@ -116,7 +128,8 @@ pub fn pack_planar_i32(interleaved: &[i32], channels: usize, kind: PcmKind, outs
     let n = kind.bytes();
     for (c, out) in outs.iter_mut().enumerate().take(channels) {
         for (frame, o) in interleaved.chunks_exact(channels).zip(out.chunks_exact_mut(n)) {
-            let b = frame[c].to_le_bytes();
+            let s = if kind == PcmKind::Int16 { i32::from(crate::audio::round_to_i16(frame[c])) << 16 } else { frame[c] };
+            let b = s.to_le_bytes();
             // The top `n` bytes: MSB-aligned, as the renderer produced them.
             o.copy_from_slice(&b[4 - n..]);
         }
@@ -265,6 +278,14 @@ pub fn open_again(native_dsd: bool, tries: u32, no_answer: bool) -> bool {
     !no_answer && tries < if native_dsd { 1 } else { 2 }
 }
 
+/// How long a stream has gone without a buffer switch (the watchdog), all in
+/// milliseconds from when it was made: since the last one (0: none yet), or
+/// since the driver's `start` returned. Saturating: a switch can land between
+/// the reads, newer than `now`.
+pub fn silent_ms(now: u64, started: u64, last_switch: u64) -> u64 {
+    now.saturating_sub(last_switch.max(started))
+}
+
 /// The clock a driver runs at for a stream of `rate` frames in `mode`:
 /// the rate itself, or for native DSD (whose stream counts payload frames,
 /// DSD/16) the DSD bit rate (`asio_out::open`'s rule).
@@ -370,6 +391,29 @@ mod tests {
         assert_eq!(l, [0x00, 0x56, 0x34, 0x12]);
     }
 
+    /// The time a driver spends in `createBuffers` and `start` is no silence:
+    /// one that took over a second there was lost at once, and at every reopen.
+    #[test]
+    fn silence_counts_from_when_the_driver_has_started() {
+        assert_eq!(silent_ms(1_300, 1_200, 0), 100, "a slow start, no switch yet");
+        assert_eq!(silent_ms(2_300, 1_200, 0), 1_100, "started, and never called");
+        assert_eq!(silent_ms(2_300, 1_200, 1_250), 1_050, "stopped calling");
+        assert_eq!(silent_ms(1_300, 1_200, 700), 100, "called while it started");
+        assert_eq!(silent_ms(500, 40, 501), 0, "a switch newer than now");
+    }
+
+    /// Cut off instead of rounded, 24-bit and processed audio got twice the
+    /// error on a 16-bit driver, and all of it downwards.
+    #[test]
+    fn sixteen_bits_round_as_through_wasapi() {
+        let x = [0x1234_7FFF, 0x1234_8000, -0x100, -0x8001, i32::MAX, i32::MIN, 0x5678_0000, 0];
+        let (mut asio, mut wasapi) = ([0u8; 16], [0u8; 16]);
+        pack_planar_i32(&x, 1, PcmKind::Int16, &mut [&mut asio]);
+        crate::audio::pack_samples(&x, 16, 16, &mut wasapi);
+        assert_eq!(asio, wasapi);
+        assert_eq!(asio[..6], [0x34, 0x12, 0x35, 0x12, 0, 0]);
+    }
+
     #[test]
     fn floats_go_planar_unchanged() {
         let (mut l, mut r) = ([0u8; 4], [0u8; 4]);
@@ -466,5 +510,20 @@ mod tests {
         // PCM at 176.4k to DSD64: the stream's rate stays, the clock does not.
         assert_eq!(switch_note(Some(176_400), driver_clock(dsd64, 176_400)).as_deref(), Some("ASIO: switching to DSD64"));
         assert_eq!(switch_note(None, 48_000).as_deref(), Some("ASIO: switching to 48000 Hz"), "not known: it may switch");
+    }
+
+    /// The README's example: the entry names the device, the driver goes by
+    /// the maker's name alone.
+    #[test]
+    fn an_entry_naming_only_the_device_finds_the_makers_driver() {
+        let d = s(&["Focusrite USB ASIO", "FiiO ASIO Driver"]);
+        assert_eq!(driver_for(&s(&["FIIO KA17"]), false, "Speakers (FIIO KA17)", &d), AsioChoice::Driver("FiiO ASIO Driver".into()));
+    }
+
+    /// "usb", "audio" and the like say nothing about whose driver it is.
+    #[test]
+    fn a_word_every_device_has_does_not_pick_a_driver() {
+        let d = s(&["Focusrite USB ASIO", "FiiO ASIO Driver"]);
+        assert!(matches!(driver_for(&[], true, "Speakers (USB Audio Device)", &d), AsioChoice::NoDriver { .. }));
     }
 }

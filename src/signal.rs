@@ -11,6 +11,8 @@ use crate::state::PlayerState;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PathInputs {
     pub exclusive: bool,
+    /// The output is lost (unplugged, being looked for): nothing plays.
+    pub lost: bool,
     pub src_rate: u32,
     pub out_rate: u32,
     pub src_bits: u32,
@@ -75,6 +77,7 @@ impl PathInputs {
             || state.eq_bands_array().iter().any(|b| b.is_effective());
         Self {
             exclusive: state.exclusive.load(Ordering::Relaxed),
+            lost: state.stream_error.load(Ordering::Relaxed),
             src_rate: state.sample_rate.load(Ordering::Relaxed) as u32,
             out_rate: state.output_rate.load(Ordering::Relaxed) as u32,
             src_bits: state.bits_per_sample.load(Ordering::Relaxed) as u32,
@@ -99,7 +102,8 @@ impl PathInputs {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Verdict {
     /// Nothing to claim either way: shared mode (the system mixer owns the
-    /// output), or no track open yet (its format is not known).
+    /// output), no track open yet (its format is not known), or the output
+    /// lost.
     Shared,
     BitPerfect,
     /// Native DSD (DoP or ALSA): every stage is bypassed by construction.
@@ -114,7 +118,7 @@ fn khz(rate: u32) -> String {
 }
 
 pub fn verdict(i: &PathInputs) -> Verdict {
-    if !i.exclusive || i.src_rate == 0 {
+    if !i.exclusive || i.lost || i.src_rate == 0 {
         return Verdict::Shared;
     }
     if i.dsd == Some(DsdPath::Native) {
@@ -145,7 +149,7 @@ pub fn verdict(i: &PathInputs) -> Verdict {
     if i.balance != 0 {
         why.push("balance".to_string());
     }
-    if i.crossfade_secs > 0 {
+    if i.crossfade_secs > 0 && !i.wide {
         why.push(format!("crossfade {} s", i.crossfade_secs));
     }
     if i.volume != 100 {
@@ -232,6 +236,19 @@ mod tests {
         // format is not known: no verdict, rather than one about rate 0.
         let i = PathInputs { src_rate: 0, ..clean() };
         assert_eq!(summary(&verdict(&i)), None);
+    }
+
+    /// The 2.5 s in which exclusive mode looks for an unplugged device read
+    /// "bit-perfect", with nothing playing.
+    #[test]
+    fn a_lost_output_claims_nothing() {
+        assert_eq!(summary(&verdict(&PathInputs { lost: true, ..clean() })), None);
+        assert_eq!(summary(&verdict(&PathInputs { lost: true, dsd: Some(DsdPath::Native), ..clean() })), None);
+        let state = PlayerState::new();
+        state.exclusive.store(true, Ordering::Relaxed);
+        assert!(!PathInputs::from_state(&state, "None", "Off").lost);
+        state.lose_stream(crate::state::StreamLoss::Stalled);
+        assert!(PathInputs::from_state(&state, "None", "Off").lost);
     }
 
     #[test]
@@ -371,5 +388,13 @@ mod tests {
         st.set_eq_preamp_db(-3.0);
         let i = PathInputs::from_state(&st, "Hall", "Light");
         assert!(i.eq && i.fx && i.crossfeed, "a preamp alone runs the EQ stage");
+    }
+
+    /// A discrete multichannel stream is never crossfaded: nothing to report.
+    #[test]
+    fn a_crossfade_that_never_runs_is_not_a_reason() {
+        let wide = PathInputs { src_channels: 6, wide: true, crossfade_secs: 4, ..clean() };
+        assert_eq!(verdict(&wide), Verdict::BitPerfect);
+        assert_eq!(verdict(&PathInputs { crossfade_secs: 4, ..clean() }), Verdict::Altered(vec!["crossfade 4 s".into()]));
     }
 }

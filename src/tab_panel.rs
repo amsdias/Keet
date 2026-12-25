@@ -411,7 +411,9 @@ pub(crate) fn tab_lines(score: &Score, part: usize, q_now: f64, width: u16, rows
 /// With the track's onsets known, the beat tracker's corrections are worked
 /// out again from the marks (without the nudge, which goes on top).
 /// The tracker runs only when its input changed (the marks, the onsets, a
-/// new load), not for a nudge or a part (Ruling 15).
+/// new load), not for a nudge or a part (Ruling 15), and on a thread: a slow or
+/// long score takes it a good part of a second. The corrections known serve
+/// until it answers (`take_corrections`).
 fn remap(ui: &mut UiState) {
     use crate::tab_sync::{track_beats, TimeMap, TrackSync};
     let Some(s) = ui.tab.clone() else {
@@ -420,32 +422,57 @@ fn remap(ui: &mut UiState) {
     };
     let onsets = ui.tab_onsets.as_ref().filter(|o| Some(&o.0) == ui.tab_audio.as_ref());
     let key = (ui.tab_gen, ui.tab_sync.marks.clone(), onsets.is_some());
-    if ui.tab_corrections.as_ref().is_none_or(|c| c.0 != key) {
-        let corrections = onsets.map_or_else(Vec::new, |o| {
+    if ui.tab_corrections.as_ref().is_some_and(|c| c.0 == key) {
+        ui.tab_tracker = None;
+    } else if ui.tab_tracker.as_ref().is_none_or(|t| t.0 != key) {
+        if let Some((_, onsets)) = onsets {
             let marks_only = TrackSync { nudge: 0.0, ..ui.tab_sync.clone() };
-            track_beats(&TimeMap::new(&s, &marks_only, &[]), &s, &o.1)
-        });
-        ui.tab_corrections = Some((key, corrections));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (map, score, onsets) = (TimeMap::new(&s, &marks_only, &[]), s.clone(), onsets.clone());
+            std::thread::spawn(move || {
+                let _ = tx.send(track_beats(&map, &score, &onsets));
+            });
+            ui.tab_tracker = Some((key, rx));
+        } else {
+            ui.tab_tracker = None;
+            ui.tab_corrections = Some((key, Vec::new()));
+        }
     }
-    let corrections = ui.tab_corrections.as_ref().map_or(&[][..], |c| &c.1[..]);
+    let known = ui.tab_corrections.as_ref().filter(|c| c.0 .0 == ui.tab_gen);
+    let corrections = known.map_or(&[][..], |c| &c.1[..]);
     ui.tab_map = Some(TimeMap::new(&s, &ui.tab_sync, corrections));
 }
 
-/// Take the beat worker's onset curve, if it came and is for this load.
-fn take_beats(ui: &mut UiState) -> bool {
-    let Some(rx) = &ui.tab_beat_receiver else { return false };
-    let answer = match rx.try_recv() {
-        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
-        Err(_) => None,
-        Ok((gen, _)) if gen != ui.tab_gen => return false,
-        Ok((_, answer)) => answer.ok(),
+/// Take the tracker's corrections, if they came.
+fn take_corrections(ui: &mut UiState) -> bool {
+    use std::sync::mpsc::TryRecvError;
+    let Some((_, rx)) = &ui.tab_tracker else { return false };
+    let found = match rx.try_recv() {
+        Err(TryRecvError::Empty) => return false,
+        found => found.unwrap_or_default(),
     };
-    ui.tab_beat_receiver = None;
-    // Unreadable audio: the tab runs on the tempo map and the marks.
-    let (Some(onsets), Some(audio)) = (answer, ui.tab_audio.clone()) else { return false };
-    ui.tab_onsets = Some((audio, onsets));
+    ui.tab_corrections = ui.tab_tracker.take().map(|(key, _)| (key, found));
     remap(ui);
     true
+}
+
+/// Take the beat worker's onset curve, if it came: kept for its track, and
+/// tracked at once when that is the tab's.
+fn take_beats(ui: &mut UiState) -> bool {
+    let Some(job) = &ui.tab_beats else { return false };
+    let answer = match job.answer.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => return false,
+        answer => answer,
+    };
+    let audio = ui.tab_beats.take().map(|j| j.audio);
+    // Unreadable audio: the tab runs on the tempo map and the marks.
+    let (Ok(Ok(onsets)), Some(audio)) = (answer, audio) else { return false };
+    let tabs_own = ui.tab_audio.as_ref() == Some(&audio);
+    ui.tab_onsets = Some((audio, onsets));
+    if tabs_own {
+        remap(ui);
+    }
+    tabs_own
 }
 
 /// Keep the sync for the track (and the time map with it).
@@ -488,8 +515,10 @@ pub(crate) fn take_answer(ui: &mut UiState) -> bool {
             ui.tab_path = Some(file);
             ui.tab_error = None;
             remap(ui);
-            // Decoded once per track: a reopen or a reread tab reuses it.
-            if ui.tab_audio.is_some() && ui.tab_onsets.as_ref().map(|o| &o.0) != Some(&audio) {
+            // Decoded once per track: a reopen or a reread tab reuses it, or
+            // waits for the decode still running.
+            let known = ui.tab_onsets.as_ref().map(|o| &o.0) == Some(&audio) || ui.tab_beats.as_ref().is_some_and(|j| j.audio == audio);
+            if ui.tab_audio.is_some() && !known {
                 crate::spawn_beat_worker(ui, audio);
             }
         }
@@ -532,12 +561,13 @@ pub(crate) fn step(ui: &mut UiState, playlist: &[crate::track::Track]) -> bool {
     if !up(ui) && ui.tab.is_none() && ui.tab_receiver.is_none() {
         ui.tab_audio = None;
     }
-    // A closed panel keeps nothing in memory; opening loads again.
-    if !up(ui) && ui.tab_receiver.is_none() && (ui.tab.is_some() || ui.tab_onsets.is_some()) {
+    // A closed panel keeps no tab in memory; opening loads again. The onset
+    // curve stays (under 1 KB a second): it took decoding the whole track.
+    if !up(ui) && ui.tab_receiver.is_none() && ui.tab.is_some() {
         ui.tab = None;
-        ui.tab_onsets = None;
         ui.tab_map = None;
         ui.tab_corrections = None;
+        ui.tab_tracker = None;
         ui.tab_cleared = None;
         ui.tab_audio = None;
         ui.tab_loop = TabLoop::Off;
@@ -559,7 +589,7 @@ pub(crate) fn step(ui: &mut UiState, playlist: &[crate::track::Track]) -> bool {
         crate::spawn_tab_worker(ui, path, title, artist);
         changed = true;
     }
-    let beats = take_beats(ui);
+    let beats = take_beats(ui) | take_corrections(ui);
     take_answer(ui) || beats || changed
 }
 
@@ -585,25 +615,34 @@ pub enum TabLoop {
 /// a seek landing early (FLAC seeks are coarse) or a late wake.
 const LOOP_LEAVE: f64 = 0.5;
 
-/// The loop's start and end in song seconds.
-fn loop_span(ui: &UiState) -> Option<(f64, f64)> {
+/// How long before the recording's end a loop running past it ends: at the
+/// end itself the next track starts, and lets go of the loop.
+const LOOP_END_MARGIN: f64 = 0.2;
+
+/// The loop's start and end in song seconds; `total` is the track's length
+/// (0: not known). The score's last bar often runs past it.
+fn loop_span(ui: &UiState, total: f64) -> Option<(f64, f64)> {
     let TabLoop::On { from, to, .. } = ui.tab_loop else { return None };
     let (s, map) = (ui.tab.as_ref()?, ui.tab_map.as_ref()?);
     let end = s.bars.get(to).map(|b| b.start_q + b.len_q)?;
-    Some((map.secs(s.bars.get(from)?.start_q)?, map.secs(end)?))
+    let limit = if total > 0.0 { total - LOOP_END_MARGIN } else { f64::INFINITY };
+    let start = map.secs(s.bars.get(from)?.start_q)?;
+    // A loop that starts after the recording ends is left as it is.
+    let end = map.secs(end)?;
+    Some((start, if start < limit { end.min(limit) } else { end }))
 }
 
 /// Song seconds at which a loop playing now ends (the loop wakes then).
-pub(crate) fn loop_end(ui: &UiState) -> Option<f64> {
-    matches!(ui.tab_loop, TabLoop::On { armed: true, .. }).then(|| loop_span(ui)).flatten().map(|s| s.1)
+pub(crate) fn loop_end(ui: &UiState, total: f64) -> Option<f64> {
+    matches!(ui.tab_loop, TabLoop::On { armed: true, .. }).then(|| loop_span(ui, total)).flatten().map(|s| s.1)
 }
 
 /// The loop's part, every pass, at song time `now`: the seek (seconds from
 /// now) back to the loop's start once playback reaches its end. A seek that
 /// lands outside the loop lets go of it; one inside plays on.
-pub(crate) fn loop_seek(ui: &mut UiState, now: f64) -> Option<f64> {
+pub(crate) fn loop_seek(ui: &mut UiState, now: f64, total: f64) -> Option<f64> {
     let TabLoop::On { from, to, armed } = ui.tab_loop else { return None };
-    let (start, end) = loop_span(ui)?;
+    let (start, end) = loop_span(ui, total)?;
     if !armed {
         if now < end {
             ui.tab_loop = TabLoop::On { from, to, armed: true };
@@ -1076,6 +1115,61 @@ pub(crate) mod tests {
         assert!(ui2.tab.is_none());
     }
 
+    /// Wait for the tracker, as the loop's passes do.
+    fn tracked(ui: &mut UiState) {
+        let t0 = std::time::Instant::now();
+        while ui.tab_tracker.is_some() && t0.elapsed().as_secs() < 20 {
+            take_corrections(ui);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(ui.tab_tracker.is_none(), "the tracker never answered");
+    }
+
+    /// The beat worker's answer for `audio`, still to be sent.
+    fn beats(audio: &std::path::Path) -> (std::sync::mpsc::Sender<crate::state::BeatAnswer>, crate::state::BeatJob) {
+        let (tx, answer) = std::sync::mpsc::channel();
+        (tx, crate::state::BeatJob { audio: audio.to_path_buf(), answer, _live: std::sync::Arc::new(()) })
+    }
+
+    #[test]
+    fn closing_the_panel_loses_no_decoding() {
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        let song = PathBuf::from("/m/song.flac");
+        let playlist = vec![crate::track::Track::Local(song.clone())];
+        ui.view_mode = ViewMode::Tab;
+        ui.tab_audio = Some(song.clone());
+        ui.tab = Some(std::sync::Arc::new(score(2)));
+        let (tx, job) = beats(&song);
+        let live = std::sync::Arc::downgrade(&job._live);
+        ui.tab_beats = Some(job);
+        // Closed and opened again while the song is still being decoded.
+        ui.view_mode = ViewMode::Player;
+        step(&mut ui, &playlist);
+        ui.view_mode = ViewMode::Tab;
+        step(&mut ui, &playlist);
+        let (tab_tx, rx) = std::sync::mpsc::channel();
+        ui.tab_receiver = Some(rx);
+        tab_tx.send((ui.tab_gen, Ok((PathBuf::from("/m/song.gp"), score(2))))).unwrap();
+        take_answer(&mut ui);
+        assert_eq!(live.strong_count(), 1, "the same decode, not another beside it");
+        // Its answer comes while the panel is closed, and is there on opening.
+        ui.view_mode = ViewMode::Player;
+        step(&mut ui, &playlist);
+        tx.send(Ok(vec![0.5; 10])).unwrap();
+        step(&mut ui, &playlist);
+        assert_eq!(ui.tab_onsets, Some((song.clone(), vec![0.5; 10])));
+        // Another song's stops it.
+        let (_tx, job) = beats(&song);
+        let live = std::sync::Arc::downgrade(&job._live);
+        ui.tab_beats = Some(job);
+        ui.tab_audio = Some(PathBuf::from("/m/other.flac"));
+        let (tab_tx, rx) = std::sync::mpsc::channel();
+        ui.tab_receiver = Some(rx);
+        tab_tx.send((ui.tab_gen, Ok((PathBuf::from("/m/other.gp"), score(2))))).unwrap();
+        take_answer(&mut ui);
+        assert_eq!(live.strong_count(), 0, "nobody waits for the last song's");
+    }
+
     #[test]
     fn the_tracker_runs_again_only_when_the_marks_change() {
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
@@ -1083,8 +1177,9 @@ pub(crate) mod tests {
         ui.tab_audio = Some(audio.clone());
         ui.tab = Some(std::sync::Arc::new(score(8)));
         ui.tab_sync.marks = vec![(0, 1.0)];
-        ui.tab_onsets = Some((audio, vec![0.0; 200 * 30]));
+        ui.tab_onsets = Some((audio.clone(), vec![0.0; 200 * 30]));
         remap(&mut ui);
+        tracked(&mut ui);
         // What the tracker found, swapped for a value it would never find.
         let sentinel = vec![(0.0, 0.0), (8.0, 5.0)];
         ui.tab_corrections.as_mut().expect("cached").1 = sentinel.clone();
@@ -1094,9 +1189,11 @@ pub(crate) mod tests {
             assert!((shifted(&ui) - 5.0).abs() < 1e-9, "{key:?} reused the corrections: {}", shifted(&ui));
         }
         assert!(handle_key(&mut ui, 30.0, KeyCode::Enter));
+        tracked(&mut ui);
         assert_ne!(ui.tab_corrections.as_ref().unwrap().1, sentinel, "a new mark tracks again");
         ui.tab_corrections.as_mut().unwrap().1 = sentinel.clone();
         assert!(handle_key(&mut ui, 0.0, KeyCode::Backspace));
+        tracked(&mut ui);
         assert_ne!(ui.tab_corrections.as_ref().unwrap().1, sentinel, "undo tracks again");
     }
 
@@ -1114,12 +1211,15 @@ pub(crate) mod tests {
         for q in 0..32 {
             onsets[((ui.tab_map.as_ref().unwrap().secs(q as f64).unwrap() + 0.2) * 200.0) as usize] = 1.0;
         }
-        let (tx, rx) = std::sync::mpsc::channel();
-        ui.tab_beat_receiver = Some(rx);
-        tx.send((ui.tab_gen + 1, Ok(onsets.clone()))).unwrap();
-        assert!(!take_beats(&mut ui) && ui.tab_onsets.is_none(), "another load's curve");
-        tx.send((ui.tab_gen, Ok(onsets))).unwrap();
+        let (tx, job) = beats(std::path::Path::new("/m/other.flac"));
+        ui.tab_beats = Some(job);
+        tx.send(Ok(onsets.clone())).unwrap();
+        assert!(!take_beats(&mut ui) && ui.tab_tracker.is_none(), "another song's curve");
+        let (tx, job) = beats(&audio);
+        ui.tab_beats = Some(job);
+        tx.send(Ok(onsets)).unwrap();
         assert!(take_beats(&mut ui));
+        tracked(&mut ui);
         let tracked = ui.tab_map.as_ref().unwrap().secs(16.0).unwrap();
         assert!((tracked - plain - 0.2).abs() < 0.01, "{tracked} vs {plain}");
         // Marks are kept: bar 1 has not moved. Backspace tracks again, from no mark.
@@ -1190,17 +1290,17 @@ pub(crate) mod tests {
         let bar = 4.0 * 60.0 / 85.0;
         let mut ui = looping_ui();
         ui.tab_loop = TabLoop::On { from: 1, to: 2, armed: false };
-        assert_eq!(loop_seek(&mut ui, 1.5 * bar), None);
-        assert_eq!(loop_end(&ui), Some(3.0 * bar), "armed inside, wakes at its end");
-        let back = loop_seek(&mut ui, 3.0 * bar + 0.01).expect("back at the end");
+        assert_eq!(loop_seek(&mut ui, 1.5 * bar, 0.0), None);
+        assert_eq!(loop_end(&ui, 0.0), Some(3.0 * bar), "armed inside, wakes at its end");
+        let back = loop_seek(&mut ui, 3.0 * bar + 0.01, 0.0).expect("back at the end");
         assert!((back - (bar - 3.0 * bar - 0.01)).abs() < 1e-9, "{back}");
         // Until the seek lands the clock still reads past the end: no second seek.
-        assert_eq!(loop_seek(&mut ui, 3.0 * bar + 0.05), None);
-        assert_eq!(loop_seek(&mut ui, bar + 0.02), None);
+        assert_eq!(loop_seek(&mut ui, 3.0 * bar + 0.05, 0.0), None);
+        assert_eq!(loop_seek(&mut ui, bar + 0.02, 0.0), None);
         // A seek inside plays on; one out of it lets go.
-        assert_eq!(loop_seek(&mut ui, 2.5 * bar), None);
+        assert_eq!(loop_seek(&mut ui, 2.5 * bar, 0.0), None);
         assert!(matches!(ui.tab_loop, TabLoop::On { armed: true, .. }));
-        assert_eq!(loop_seek(&mut ui, 3.0 * bar + 10.0), None);
+        assert_eq!(loop_seek(&mut ui, 3.0 * bar + 10.0, 0.0), None);
         assert_eq!(ui.tab_loop, TabLoop::Off);
     }
 
@@ -1209,10 +1309,10 @@ pub(crate) mod tests {
         let bar = 4.0 * 60.0 / 85.0;
         let mut ui = looping_ui();
         ui.tab_loop = TabLoop::On { from: 1, to: 1, armed: true };
-        assert_eq!(loop_end(&ui), Some(2.0 * bar));
+        assert_eq!(loop_end(&ui, 0.0), Some(2.0 * bar));
         ui.tab_sync.marks = vec![(0, 1.0)];
         remap(&mut ui);
-        assert_eq!(loop_end(&ui), Some(2.0 * bar + 1.0));
+        assert_eq!(loop_end(&ui, 0.0), Some(2.0 * bar + 1.0));
     }
 
     #[test]
@@ -1258,7 +1358,8 @@ pub(crate) mod tests {
         assert!(ui.tab.is_some() && ui.tab_onsets.is_some(), "open keeps them");
         ui.view_mode = ViewMode::Player;
         step(&mut ui, &playlist);
-        assert!(ui.tab.is_none() && ui.tab_onsets.is_none());
+        assert!(ui.tab.is_none() && ui.tab_map.is_none());
+        assert!(ui.tab_onsets.is_some(), "a small curve that took seconds of decoding");
         ui.view_mode = ViewMode::Tab;
         assert_eq!(wanted(&ui, &playlist), Some(song));
     }
@@ -1278,5 +1379,20 @@ pub(crate) mod tests {
         assert_eq!(wanted(&ui, &playlist), None, "no file to look beside");
         step(&mut ui, &playlist);
         assert!(ui.tab_audio.is_none() && ui.tab_receiver.is_none(), "the last track's tab goes");
+    }
+
+    #[test]
+    fn a_loop_past_the_end_of_the_recording_ends_with_it() {
+        let bar = 4.0 * 60.0 / 85.0;
+        let mut ui = looping_ui();
+        // The recording stops halfway through the last looped bar.
+        let total = 2.5 * bar;
+        ui.tab_loop = TabLoop::On { from: 1, to: 2, armed: true };
+        let end = loop_end(&ui, total).unwrap();
+        assert!(end < total && end > total - 0.5, "{end} of {total}");
+        assert!(loop_seek(&mut ui, end, total).is_some_and(|back| (back - (bar - end)).abs() < 1e-9));
+        // A length not known limits nothing.
+        ui.tab_loop = TabLoop::On { from: 1, to: 2, armed: true };
+        assert_eq!(loop_end(&ui, 0.0), Some(3.0 * bar));
     }
 }

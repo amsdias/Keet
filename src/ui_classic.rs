@@ -106,7 +106,9 @@ fn next_index(ui: &UiState, state: &PlayerState, playlist: &[crate::track::Track
     let after = (ui.current + 1..len).find(|&i| !state.is_unplayable(&playlist[i]));
     match after {
         Some(i) => Some(i),
-        None if state.repeat_mode() == RepeatMode::All => (0..len).find(|&i| !state.is_unplayable(&playlist[i])),
+        // With shuffle on the list is shuffled again there: its first track
+        // now is not the one that plays.
+        None if state.repeat_mode() == RepeatMode::All && !ui.shuffle => (0..len).find(|&i| !state.is_unplayable(&playlist[i])),
         None => None,
     }
 }
@@ -260,6 +262,7 @@ fn info_lines(
             }
             next_items.push(l.into_line());
         }
+        None if state.repeat_mode() == RepeatMode::All && ui.shuffle => next_items.push(tui::line("reshuffles next", p.dim)),
         None => next_items.push(tui::line("last track", p.dim)),
     }
     let next_line = fit_segments(&next_items, &dot_sep(p), width);
@@ -812,5 +815,20 @@ mod tests {
         // passes over it.
         st.mark_unplayable(&three[1], false);
         assert_eq!(next_index(&ui, &st, &three), Some(2));
+    }
+
+    /// With shuffle on, the list is shuffled again when repeat-all starts it
+    /// over: its first track now is not the one that follows.
+    #[test]
+    fn a_reshuffle_is_not_named_as_a_track() {
+        let st = PlayerState::new();
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(2));
+        let two = [crate::track::Track::from(PathBuf::from("/a")), crate::track::Track::from(PathBuf::from("/b"))];
+        st.repeat_mode.store(RepeatMode::All as u8, Ordering::Relaxed);
+        (ui.current, ui.shuffle) = (1, true);
+        let last = |ui: &UiState| tui::plain(info_lines(&st, ui, "b", "flac", "", "", &two, pal(), 80).last().unwrap());
+        assert!(last(&ui).contains("reshuffles next"), "{:?}", last(&ui));
+        ui.current = 0;
+        assert!(last(&ui).contains("next b"), "{:?}", last(&ui));
     }
 }

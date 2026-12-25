@@ -125,6 +125,27 @@ fn deinterleave_into(samples: &[f32], ch: usize, out: &mut Vec<Vec<f32>>) {
     }
 }
 
+/// Append `input` (interleaved, as `channels` says) to `out` as frames of a
+/// ring laid out as `layout`: as they are when their number fits, else folded
+/// to stereo on its front pair (the stereo link of a 5.1 stream, a server's
+/// listing that was wrong).
+fn fit_to_layout(input: &[f32], channels: &symphonia::core::audio::Channels, layout: &[crate::channels::Pos], out: &mut Vec<f32>) {
+    use crate::channels::Pos;
+    if channels.count() == layout.len() {
+        return out.extend_from_slice(input);
+    }
+    let mut stereo = Vec::new();
+    downmix_to_stereo(input, channels, &mut stereo);
+    let at = |pos: Pos| layout.iter().position(|&p| p == pos).unwrap_or(0);
+    let (l, r) = (at(Pos::FL), at(Pos::FR));
+    for frame in stereo.as_chunks::<2>().0 {
+        let start = out.len();
+        out.resize(start + layout.len(), 0.0);
+        out[start + l] = frame[0];
+        out[start + r] = frame[1];
+    }
+}
+
 /// Where playback is within a chained stream (concatenated Ogg files,
 /// internet-radio rips): each link's packets are timed from its own start, and
 /// the container reports only the first link's length.
@@ -453,10 +474,33 @@ fn skip_bad_packet(e: &symphonia::core::errors::Error, bad_in_a_row: usize) -> b
 /// counts as infinitely loud: `f32::max` skips NaN, so a NaN chunk would
 /// read as quiet, the limiter (which zeroes non-finite samples) would not
 /// engage, and the NaN would reach the output.
-fn chain_peak(samples: &[f32]) -> f32 {
+pub(crate) fn chain_peak(samples: &[f32]) -> f32 {
     samples
         .iter()
         .fold(0.0f32, |m, &s| if s.is_finite() { m.max(s.abs()) } else { f32::INFINITY })
+}
+
+/// Clipping detection — flag for the UI when the DSP output (`peak`, before
+/// the limiter) times volume would exceed 0 dBFS. That is the useful signal:
+/// "the limiter is working, lower the EQ preamp". The audio callback still
+/// clamps post-gain, since volume can change between this scan and consumption
+/// (~ring-buffer-depth latency).
+fn flag_clipping(state: &PlayerState, peak: f32) {
+    if peak * state.volume.load(Ordering::Relaxed) as f32 / 100.0 > 1.0 {
+        state.clipping.store(true, Ordering::Relaxed);
+    }
+}
+
+/// `apply_chain_and_push` for a discrete multichannel ring.
+fn push_wide(w: &mut crate::wide_dsp::WideDsp, frames: &mut [f32], rg_linear: f32, producer: &mut Producer<f32>, state: &PlayerState) {
+    let peak = w.process(frames, rg_linear, state.balance_value());
+    flag_clipping(state, peak);
+    push_all(producer, state, frames);
+}
+
+/// The gain of the track before, `pos` samples into a crossfade of `len`.
+fn fade_out(pos: usize, len: usize) -> f32 {
+    ((1.0 - pos as f32 / len as f32) * std::f32::consts::FRAC_PI_2).sin()
 }
 
 /// Everything downstream of decode+resample for one stereo chunk:
@@ -532,17 +576,14 @@ fn apply_chain_and_push(
     };
 
     // Balance processing (after crossfeed, before crossfade)
-    let balance = state.balance_value();
-    let bal_output = if balance != 0 {
+    let rate = state.output_rate.load(Ordering::Relaxed) as f32;
+    let bal_output = if effects.balance.aim(state.balance_value(), rate) {
         bufs.bal_buf.clear();
         bufs.bal_buf.extend_from_slice(cf_output);
-        let left_gain = ((100 - balance) as f32 / 100.0).clamp(0.0, 1.0);
-        let right_gain = ((100 + balance) as f32 / 100.0).clamp(0.0, 1.0);
-        for i in (0..bufs.bal_buf.len()).step_by(2) {
-            bufs.bal_buf[i] *= left_gain;
-            if i + 1 < bufs.bal_buf.len() {
-                bufs.bal_buf[i + 1] *= right_gain;
-            }
+        for frame in bufs.bal_buf.as_chunks_mut::<2>().0 {
+            let (left, right) = effects.balance.next();
+            frame[0] *= left;
+            frame[1] *= right;
         }
         &bufs.bal_buf[..]
     } else {
@@ -560,10 +601,9 @@ fn apply_chain_and_push(
                 if *crossfade_pos < crossfade_samples {
                     let pos_f = *crossfade_pos as f32 / crossfade_samples as f32;
                     let fade_in = (pos_f * std::f32::consts::FRAC_PI_2).sin();
-                    let fade_out = ((1.0 - pos_f) * std::f32::consts::FRAC_PI_2).sin();
 
                     let tail_sample = if *crossfade_pos < tail.len() { tail[*crossfade_pos] } else { 0.0 };
-                    *sample = *sample * fade_in + tail_sample * fade_out;
+                    *sample = *sample * fade_in + tail_sample * fade_out(*crossfade_pos, crossfade_samples);
                     *crossfade_pos += 1;
                 }
             }
@@ -571,16 +611,8 @@ fn apply_chain_and_push(
         }
     }
 
-    // Clipping detection — flag for the UI when the DSP output (before the
-    // limiter below) times volume would exceed 0 dBFS. That is the useful
-    // signal: "the limiter is working, lower the EQ preamp". The audio
-    // callback still clamps post-gain, since volume can change between this
-    // scan and consumption (~ring-buffer-depth latency).
-    let vol = state.volume.load(Ordering::Relaxed) as f32 / 100.0;
     let peak = chain_peak(if using_final_buf { &bufs.final_buf } else { bal_output });
-    if peak * vol > 1.0 {
-        state.clipping.store(true, Ordering::Relaxed);
-    }
+    flag_clipping(state, peak);
 
     // Output limiter: the LAST DSP stage, so EQ, effects, ReplayGain,
     // crossfeed and crossfade boosts are all caught before the callback's
@@ -632,13 +664,25 @@ fn push_deque_front(
 
 /// Play a held-back crossfade tail unmixed: the track ended and nothing is
 /// going to fade in over it (last track, repeat-one, a rate-change rebuild).
+/// It can be longer than the ring: `↑` drops the rest of it (and is still
+/// there for whoever takes it).
 fn push_held_tail(
     producer: &mut Producer<f32>,
     state: &PlayerState,
     tail: &mut std::collections::VecDeque<f32>,
 ) {
-    let n = tail.len();
+    while !tail.is_empty() && !producer_should_unstick(state) && !state.skip_next.load(Ordering::Relaxed) {
+        if push_what_fits(producer, state, tail) == 0 {
+            wait_for_room(state, 5);
+        }
+    }
+}
+
+/// Push as much of a held stereo tail as the ring takes now.
+fn push_what_fits(producer: &mut Producer<f32>, state: &PlayerState, tail: &mut std::collections::VecDeque<f32>) -> usize {
+    let n = producer.slots().min(tail.len()) & !1;
     push_deque_front(producer, state, tail, n);
+    n
 }
 
 /// Frames queued in a ring of `ring_capacity` samples with `free` slots,
@@ -661,7 +705,7 @@ fn take_seek_for_finished_track(state: &PlayerState) -> Option<Option<f64>> {
 
 /// A seek by `rel` seconds on the track you hear (the one shown: its clock and
 /// length): its target there, or None past its end.
-fn audible_seek_target(state: &PlayerState, rel: f64) -> Option<f64> {
+pub(crate) fn audible_seek_target(state: &PlayerState, rel: f64) -> Option<f64> {
     let target = (state.time_secs() + rel).max(0.0);
     let len = state.total_secs();
     (len <= 0.0 || target < len).then_some(target)
@@ -697,8 +741,8 @@ enum TailEnd {
 
 /// Wait while the final track plays, until no more than `down_to` samples of
 /// it are left in the ring, or something changes what comes after it: a seek
-/// (it is reopened, or the rest dropped), or an edit (`edited`), such as a
-/// track queued while it plays.
+/// (it is reopened, or the rest dropped), `↑` (the rest dropped), or an edit
+/// (`edited`), such as a track queued while it plays.
 fn wait_out_final_tail(
     producer: &mut Producer<f32>,
     state: &PlayerState,
@@ -709,6 +753,12 @@ fn wait_out_final_tail(
     loop {
         if producer_should_unstick(state) || ring_capacity - producer.slots() <= down_to {
             return TailEnd::Done;
+        }
+        if state.take_skip_next() {
+            let front = state.pending_track_after_heard();
+            state.reset_consumer_counter.store(true, Ordering::Release);
+            await_consumer_drain(state);
+            return TailEnd::Dropped(front);
         }
         if let Some(target) = take_seek_for_finished_track(state) {
             // Read before the drain, which retires what was pending.
@@ -724,10 +774,13 @@ fn wait_out_final_tail(
     }
 }
 
+/// What a DSD converter is built for: the DSD rate and the channels.
+type DsdKey = (u32, Option<symphonia::core::audio::Channels>);
+
 /// Whether the DSD converter carried from the last track (built for
-/// `carried`: DSD rate, channels) continues this one (`key`).
+/// `carried`) continues this one (`key`).
 /// After a skip its filters hold the end of audio that was thrown away.
-fn dsd_carry_fits(carried: (u32, usize), key: (u32, usize), is_dsd: bool, payload: bool, after_skip: bool) -> bool {
+fn dsd_carry_fits(carried: &DsdKey, key: &DsdKey, is_dsd: bool, payload: bool, after_skip: bool) -> bool {
     is_dsd && !payload && !after_skip && carried == key
 }
 
@@ -818,20 +871,17 @@ fn flush_resampler(
                 // Through the full DSP chain, same as the packet loop — pushing
                 // raw here skipped EQ/RG/etc. for the final ~20 ms of every
                 // resampled track.
-                if channels == 2 {
+                let block = &mut resamp_out[..take * channels];
+                if let Some(w) = wide_dsp.as_deref_mut() {
+                    push_wide(w, block, rg_linear, producer, state);
+                } else {
                     apply_chain_and_push(
-                        &resamp_out[..take * channels], producer, state,
+                        block, producer, state,
                         eq, effects, crossfeed, rg_linear,
                         xfade_in, crossfade_pos, crossfade_samples,
                         tail_buf.as_deref_mut(),
                         chain_bufs,
                     );
-                } else {
-                    let block = &mut resamp_out[..take * channels];
-                    if let Some(w) = wide_dsp.as_deref_mut() {
-                        w.process(block, rg_linear, state.balance_value());
-                    }
-                    push_all(producer, state, block);
                 }
                 frames_wanted -= take;
             }
@@ -843,6 +893,7 @@ fn flush_resampler(
 /// Flush a carried resampler that no track is going to continue (the next
 /// track is at another rate, the playlist ended, or the stream is about to be
 /// rebuilt). Rare path, so it allocates its own scratch.
+#[allow(clippy::too_many_arguments)] // as flush_resampler
 fn flush_carry(
     mut c: ResamplerCarry,
     output_rate: u32,
@@ -851,14 +902,16 @@ fn flush_carry(
     eq: &mut crate::eq::EqChain,
     effects: &mut crate::effects::EffectsChain,
     crossfeed: &mut crate::crossfeed::CrossfeedFilter,
+    wide_dsp: Option<&mut crate::wide_dsp::WideDsp>,
 ) {
+    let channels = wide_dsp.as_ref().map_or(2, |w| w.channels);
     let mut out = Vec::new();
-    let mut planes = Vec::with_capacity(2);
+    let mut planes = Vec::with_capacity(channels);
     let mut bufs = ChainBufs::with_capacity(c.resampler.output_frames_max() * 2);
     let mut pos = 0;
     flush_resampler(
         &mut c.resampler, &c.pending, c.src_rate, output_rate, &mut out, &mut planes,
-        producer, state, eq, effects, crossfeed, c.rg_linear, None, &mut pos, 0, None, &mut bufs, 2, None,
+        producer, state, eq, effects, crossfeed, c.rg_linear, None, &mut pos, 0, None, &mut bufs, channels, wide_dsp,
     );
 }
 
@@ -917,7 +970,7 @@ fn extract_rg_from_tags(tags: &[symphonia::core::meta::Tag], rg: &mut RgTags) {
 /// [delay, delay + length) is the track's real audio.
 fn gapless_keep(g: crate::gapless::Gapless, first: u64, n: u64) -> (usize, usize) {
     let start = g.delay;
-    let end = g.length.map_or(u64::MAX, |l| start + l);
+    let end = g.length.map_or(u64::MAX, |l| start.saturating_add(l));
     let lo = start.saturating_sub(first).min(n);
     let hi = end.saturating_sub(first).min(n).max(lo);
     (lo as usize, hi as usize)
@@ -979,6 +1032,7 @@ fn request_rate_change(
     eq: &mut crate::eq::EqChain,
     effects: &mut crate::effects::EffectsChain,
     crossfeed: &mut crate::crossfeed::CrossfeedFilter,
+    wide_dsp: Option<&mut crate::wide_dsp::WideDsp>,
     rate: u32,
     mode: crate::dsd::PlayMode,
     layout: Vec<crate::channels::Pos>,
@@ -989,7 +1043,7 @@ fn request_rate_change(
         push_held_tail(producer, state, &mut t);
     }
     if let Some(c) = carry.take() {
-        flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
+        flush_carry(c, output_rate, producer, state, eq, effects, crossfeed, wide_dsp);
     }
     state.next_track_rate.store(rate, Ordering::Relaxed);
     if let Ok(mut m) = state.next_track_mode.lock() {
@@ -1033,9 +1087,9 @@ pub fn decode_playlist(
     let mut carry: Option<ResamplerCarry> = None;
     // A DSD→PCM decoder carried across a gapless join (its filters hold the
     // last track's final microseconds): the next DSD track at the same rate
-    // and channel count continues it instead of starting from silence,
-    // which dipped at every join of a DSD album. (DSD rate, channels.)
-    let mut dsd_carry: Option<(u32, usize, Box<dyn symphonia::core::codecs::audio::AudioDecoder>)> = None;
+    // and channels continues it instead of starting from silence, which
+    // dipped at every join of a DSD album.
+    let mut dsd_carry: Option<(DsdKey, Box<dyn symphonia::core::codecs::audio::AudioDecoder>)> = None;
     // The previous track ended by a user skip rather than running out. Only a
     // jump in the audio (skip, seek, a new producer) should reset the DSP
     // filters; a natural track change is continuous audio and must not.
@@ -1064,6 +1118,15 @@ pub fn decode_playlist(
     // a failed reopen at another rate), and `ring_capacity - producer.slots()`
     // would underflow.
     let ring_capacity = producer.buffer().capacity();
+    // Discrete multichannel: the stream was opened as wide as its tracks (see
+    // `rate_change_for`); otherwise everything runs stereo, downmixed right
+    // after decode. Its DSP (EQ by pairs, ReplayGain, balance by side, a
+    // linked limiter; crossfeed and the effects are stereo ideas, left out)
+    // lives as long as the producer, so an album has no break at its joins.
+    let layout = state.ring_layout();
+    let wide = layout.len() > 2;
+    let channels = if wide { layout.len() } else { 2 };
+    let mut wide_dsp = wide.then(|| crate::wide_dsp::WideDsp::new(layout.clone(), output_rate, eq));
 
     // The stream cannot play `$next` as it is (another rate, mode or width):
     // main rebuilds it and starts a producer there. Asked before EVERY move to
@@ -1074,7 +1137,7 @@ pub fn decode_playlist(
         ($next:ident) => {
             if let Some((rate, mode, layout)) = rate_change_for(state, &$next.track, output_rate) {
                 request_rate_change(state, producer, &mut crossfade_tail, &mut carry,
-                    output_rate, eq, effects, crossfeed, rate, mode, layout, $next, heard_to_end);
+                    output_rate, eq, effects, crossfeed, wide_dsp.as_mut(), rate, mode, layout, $next, heard_to_end);
                 break;
             }
         };
@@ -1197,7 +1260,7 @@ pub fn decode_playlist(
             // same resampler. Letting go of them at once gave it a fresh
             // resampler's start-up dip and no crossfade. Past that point
             // they are played out, and a later queue simply follows.
-            let hold_level = output_rate as usize; // ~0.5 s stereo, as the drain wait
+            let hold_level = (output_rate as usize).min(ring_capacity / 2); // ~0.5 s stereo, as the drain wait
             let mut held = crossfade_tail.is_some() || carry.is_some();
             // Edits are looked for against the generation the producer
             // last knew of (its pick's), not the one when the wait began:
@@ -1213,11 +1276,16 @@ pub fn decode_playlist(
                 let repeat_now = || state.repeat_mode() == crate::state::RepeatMode::One && state.pending_track().is_none();
                 match wait_out_final_tail(producer, state, ring_capacity, down_to, || lineup.generation(state) != seen_gen || repeat_now()) {
                     TailEnd::Done if held && !producer_should_unstick(state) => {
-                        if let Some(mut t) = crossfade_tail.take() {
-                            push_held_tail(producer, state, &mut t);
+                        // By the ringful, so a long one holds up no key.
+                        if let Some(t) = crossfade_tail.as_mut() {
+                            push_what_fits(producer, state, t);
+                            if !t.is_empty() {
+                                continue;
+                            }
+                            crossfade_tail = None;
                         }
                         if let Some(c) = carry.take() {
-                            flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
+                            flush_carry(c, output_rate, producer, state, eq, effects, crossfeed, wide_dsp.as_mut());
                         }
                         held = false;
                     }
@@ -1323,9 +1391,17 @@ pub fn decode_playlist(
         // here is just allocator churn we throw away. `Limit::Maximum(0)`
         // makes the demuxer skip the visual entirely.
         let meta_opts = MetadataOptions::default().limit_visual_bytes(Limit::Maximum(0));
-        let mut format = match crate::codecs::probe()
-            .probe(&hint, mss, FormatOptions::default(), meta_opts)
-        {
+        // symphonia can panic on a malformed file. Caught here it is a "Skip:"
+        // like any broken one; by the thread's own guard, main starts a new
+        // producer, which cuts the end of the song still playing.
+        let probed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta_opts)
+        }));
+        let Ok(probed) = probed else {
+            state.report_skip_error(path, "crashed the decoder");
+            skip_track!();
+        };
+        let mut format = match probed {
             Ok(p) => p,
             // The network, whatever symphonia makes of it: not a broken file.
             Err(_) if net_failed.load(Ordering::Relaxed) => {
@@ -1377,11 +1453,8 @@ pub fn decode_playlist(
         // `payload` below); any other DSD converts to PCM like a PCM file.
         let is_dsd = audio_params.codec == crate::dsd::CODEC_DSD;
         let payload = is_dsd && state.stream_mode().is_payload();
-        let dsd_key = (audio_params.sample_rate.unwrap_or(0), audio_params.channels.as_ref().map_or(0, |c| c.count()));
-        let carried = dsd_carry.take().filter(|c| dsd_carry_fits((c.0, c.1), dsd_key, is_dsd, payload, prev_track_skipped));
-        let made = if let Some((_, _, d)) = carried {
-            Ok(d)
-        } else if payload {
+        let dsd_key: DsdKey = (audio_params.sample_rate.unwrap_or(0), audio_params.channels.clone());
+        let made = if payload {
             crate::dsd::decoder::DsdDecoder::with_output(&audio_params, crate::dsd::decoder::DsdOutput::Payload)
                 .map(|d| Box::new(d) as Box<dyn symphonia::core::codecs::audio::AudioDecoder>)
                 .map_err(|e| e.to_string())
@@ -1403,17 +1476,6 @@ pub fn decode_playlist(
             Some(out) if is_dsd && out > 0 => (out, total / u64::from((sample_rate / out).max(1))),
             _ => (sample_rate, total),
         };
-        // Discrete multichannel: the stream was opened as wide as this
-        // track (see `rate_change_for`); otherwise everything runs stereo,
-        // downmixed right after decode.
-        let wide = !payload && src_channels > 2 && state.ring_channels.load(Ordering::Relaxed) == src_channels;
-        let channels = if wide { src_channels } else { 2 };
-        // Its DSP (EQ by pairs, ReplayGain, balance by side, a linked
-        // limiter); crossfeed and the effects are stereo ideas, left out.
-        let mut wide_dsp = wide.then(|| {
-            let positions = crate::channels::file_positions(audio_params.channels.as_ref(), src_channels);
-            crate::wide_dsp::WideDsp::new(positions, output_rate, eq)
-        });
         if wide && (effects.is_active() || crossfeed.is_active()) {
             if let Ok(mut n) = state.decode_notice.lock() {
                 *n = Some("crossfeed and effects are off for multichannel".to_string());
@@ -1572,6 +1634,13 @@ pub fn decode_playlist(
             }
         }
 
+        // The DSD converter carried from the last track: taken after the drain
+        // wait too, once this track is certain to play and what was skipped
+        // meanwhile is known.
+        if let Some((_, d)) = dsd_carry.take().filter(|c| dsd_carry_fits(&c.0, &dsd_key, is_dsd, payload, prev_track_skipped)) {
+            decoder = d;
+        }
+
         // --- Create resampler if needed ---
         // A failure skips the track like the decoder-creation failures above.
         // Falling back to "no resampler" here would silently play the track
@@ -1583,7 +1652,7 @@ pub fn decode_playlist(
         let reuse = match carry.take() {
             Some(c) if sample_rate != output_rate && c.src_rate == sample_rate => Some(c),
             Some(c) => {
-                flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
+                flush_carry(c, output_rate, producer, state, eq, effects, crossfeed, wide_dsp.as_mut());
                 None
             }
             None => None,
@@ -1658,7 +1727,7 @@ pub fn decode_playlist(
         } else {
             queued_frames(ring_capacity, producer.slots(), state.ring_layout().len())
         };
-        let clock_from = initial_seek.map_or(0, |t| (t.max(0.0) * output_rate as f64) as u64);
+        let clock_from = initial_seek.map_or(0, |t| (t.max(0.0) * output_rate as f64).round() as u64);
         state.queue_track_start(pick.clone(), details, !first_iteration && !reopen_shown, queued, clock_from);
         reopen_shown = false;
         // Reset the DSP filters only where the audio actually jumps: the first
@@ -1670,6 +1739,7 @@ pub fn decode_playlist(
             eq.reset();
             effects.reset();
             crossfeed.reset();
+            if let Some(w) = wide_dsp.as_mut() { w.reset(); }
         }
         first_iteration = false;
 
@@ -1691,6 +1761,9 @@ pub fn decode_playlist(
         // Start time of the last decoded packet — where decoding resumes if a
         // seek fails after the ring has been drained.
         let mut decode_pos_secs = 0.0f64;
+        // Where a seek that landed before its target really starts: what is
+        // decoded before it is dropped.
+        let mut skip_until: Option<f64> = None;
         // The end of the last packet decoded: where the track is taken up
         // again if its server goes away (`lost`).
         let mut decoded_end_secs = opened_at;
@@ -1862,6 +1935,7 @@ pub fn decode_playlist(
                 eq.reset();
                 effects.reset();
                 crossfeed.reset();
+                if let Some(w) = wide_dsp.as_mut() { w.reset(); }
 
                 state.reset_consumer_counter.store(true, Ordering::Release);
                 await_consumer_drain(state);
@@ -1875,6 +1949,7 @@ pub fn decode_playlist(
                 let landed = Time::try_from_secs_f64(link_time)
                     .map(|time| format.seek(SeekMode::Coarse, SeekTo::Time { time, track_id: Some(track_id) }));
                 let mut past_end = false;
+                skip_until = None;
                 let clock_at = match landed {
                     Some(Ok(seeked)) => {
                         // Codec state (MP3 bit reservoir, AAC/Vorbis overlap)
@@ -1882,14 +1957,17 @@ pub fn decode_playlist(
                         // reset after a seek.
                         decoder.reset();
                         settling = SETTLE_PACKETS;
-                        // A coarse seek lands at or before the target; clock
-                        // the position actually reached (FLAC lands up to
-                        // ~80 ms early), not the one asked for.
-                        track
+                        // A coarse seek lands on the packet at or before the
+                        // target (up to ~80 ms early in a FLAC): the rest is
+                        // decoded and dropped, so it plays, and the clock
+                        // reads, exactly from there. One that lands after it
+                        // (the target before this link) is clocked where it is.
+                        let reached = track
                             .time_base
                             .and_then(|tb| tb.calc_time(seeked.actual_ts))
-                            .map(|t| (links.start_secs + t.as_secs_f64() - priming_secs).max(0.0))
-                            .unwrap_or(new_time)
+                            .map(|t| (links.start_secs + t.as_secs_f64() - priming_secs).max(0.0));
+                        skip_until = reached.filter(|r| *r < new_time).map(|_| new_time);
+                        reached.map_or(new_time, |r| r.max(new_time))
                     }
                     // The link's last moments: its timestamps can start below
                     // zero (Vorbis: one block), so they end before its length
@@ -1926,7 +2004,7 @@ pub fn decode_playlist(
                 }
                 state
                     .samples_played
-                    .store((clock_at * output_rate as f64) as u64, Ordering::Relaxed);
+                    .store((clock_at * output_rate as f64).round() as u64, Ordering::Relaxed);
                 // Drawn now, not at the next idle frame (up to 250 ms later).
                 state.note_remote_change();
             }
@@ -1947,16 +2025,16 @@ pub fn decode_playlist(
             // Check for live EQ change: Custom → the edited live bands, else
             // the selected named preset's bands.
             if state.take_eq_changed() {
-                if state.is_eq_custom() {
-                    eq.load_bands(&state.eq_bands_array(), state.eq_preamp_db(), output_rate as f32);
-                } else {
-                    let idx = state.eq_index();
-                    if idx < eq_presets.len() {
-                        eq.load_preset(&eq_presets[idx], output_rate as f32);
+                let load = |eq: &mut crate::eq::EqChain| {
+                    if state.is_eq_custom() {
+                        eq.load_bands(&state.eq_bands_array(), state.eq_preamp_db(), output_rate as f32);
+                    } else if let Some(preset) = eq_presets.get(state.eq_index()) {
+                        eq.load_preset(preset, output_rate as f32);
                     }
-                }
+                };
+                load(eq);
                 if let Some(w) = wide_dsp.as_mut() {
-                    w.resync_eq(eq);
+                    w.load_eq(load);
                 }
             }
 
@@ -2048,13 +2126,24 @@ pub fn decode_playlist(
             raw_buf.clear();
             raw_buf.resize(decoded.samples_interleaved(), 0.0);
             decoded.copy_to_slice_interleaved(&mut raw_buf);
+            let ch = decoded.spec().channels().count().max(1);
             // Cut the encoder's priming and padding (AAC in MP4).
+            let mut cut = 0;
             if let (Some(g), Some(t)) = (gapless, packet_secs) {
                 let first = (t * sample_rate as f64).round() as u64;
-                let ch = decoded.spec().channels().count().max(1);
                 let (lo, hi) = gapless_keep(g, first, (raw_buf.len() / ch) as u64);
                 raw_buf.truncate(hi * ch);
                 raw_buf.drain(..lo * ch);
+                cut = lo;
+            }
+            // Before a seek's target (see `skip_until`).
+            if let (Some(target), Some(t)) = (skip_until, packet_secs) {
+                let before = ((target - (links.start_secs + t - priming_secs)) * sample_rate as f64).round() as i64 - cut as i64;
+                let before = (before.max(0) as usize * ch).min(raw_buf.len());
+                raw_buf.drain(..before);
+                if !raw_buf.is_empty() {
+                    skip_until = None;
+                }
             }
             if raw_buf.is_empty() { continue; }
             if !had_audio {
@@ -2073,7 +2162,7 @@ pub fn decode_playlist(
             // mono -> stereo), and reading it with the old count misreads the
             // interleave — half- or double-speed playback.
             if wide {
-                pending.extend_from_slice(&raw_buf);
+                fit_to_layout(&raw_buf, decoded.spec().channels(), &layout, &mut pending);
             } else {
                 downmix_to_stereo(&raw_buf, decoded.spec().channels(), &mut pending);
             }
@@ -2123,8 +2212,7 @@ pub fn decode_playlist(
                 pending.clear();
             };
             if let Some(w) = wide_dsp.as_mut() {
-                w.process(&mut decoded_buf, rg_linear, state.balance_value());
-                push_all(producer, state, &decoded_buf);
+                push_wide(w, &mut decoded_buf, rg_linear, producer, state);
             } else {
                 apply_chain_and_push(
                     &decoded_buf, producer, state, eq, effects, crossfeed, rg_linear,
@@ -2184,14 +2272,14 @@ pub fn decode_playlist(
         // at any other. Otherwise drain it now. A skip or producer exit
         // discards it: that audio is being thrown away.
         if is_dsd && !payload && !skipped && !broke_for_skip {
-            dsd_carry = Some((dsd_key.0, dsd_key.1, decoder));
+            dsd_carry = Some((dsd_key, decoder));
         }
         if let Some(mut r) = resampler.take() {
             if !skipped && !broke_for_skip {
                 // Kept with no next track too: one queued while this one plays
                 // out continues it (see the final wait below), and the carry
                 // is flushed there if none comes.
-                if crossfade_samples == 0 && !wide {
+                if !capture_tail {
                     carry = Some(ResamplerCarry {
                         resampler: r,
                         src_rate: sample_rate,
@@ -2217,8 +2305,18 @@ pub fn decode_playlist(
         // Hand the held-back tail to the next track to fade under it. A skip
         // or a producer exit discards it: the user asked for this audio to
         // stop, and the ring has been (or is about to be) drained anyway.
-        if capture_tail && !tail_buf.is_empty() && !skipped && !broke_for_skip {
-            crossfade_tail = Some(tail_buf);
+        // A track shorter than the crossfade leaves the rest of the one before
+        // it fading on, under the next (all of it, when it gave no audio).
+        if capture_tail && !skipped && !broke_for_skip {
+            match xfade_in {
+                Some(before) if crossfade_pos == 0 => tail_buf = before,
+                Some(before) => tail_buf.extend(
+                    before.iter().enumerate().take(crossfade_samples).skip(crossfade_pos)
+                        .map(|(i, s)| s * fade_out(i, crossfade_samples)),
+                ),
+                None => {}
+            }
+            crossfade_tail = Some(tail_buf).filter(|t| !t.is_empty());
         }
 
         if broke_for_skip {
@@ -2267,7 +2365,7 @@ pub fn decode_playlist(
     // Same for a resampler carried toward a next track that failed to open.
     if let Some(c) = carry.take() {
         if !producer_should_unstick(state) {
-            flush_carry(c, output_rate, producer, state, eq, effects, crossfeed);
+            flush_carry(c, output_rate, producer, state, eq, effects, crossfeed, wide_dsp.as_mut());
         }
     }
 
@@ -2565,9 +2663,7 @@ mod chain_tests {
         let t0 = Instant::now();
         while !state.rate_change_needed.load(Ordering::Relaxed) {
             assert!(t0.elapsed() < Duration::from_secs(10), "no rate change asked for");
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             for _ in 0..441 {
                 let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
                 state.samples_played.fetch_add(1, Ordering::Relaxed);
@@ -2624,9 +2720,7 @@ mod chain_tests {
             if let Some((_, key)) = press.take_if(|(at, _)| played as f64 >= *at * rate as f64) {
                 key(&state);
             }
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             for _ in 0..441 {
                 let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
                 state.samples_played.fetch_add(1, Ordering::Relaxed);
@@ -2682,6 +2776,31 @@ mod chain_tests {
         assert!(!state.repeats_before_rate_change());
     }
 
+    /// `←` and `→` in the last seconds before a rate change: the producer has
+    /// ended, and the key did nothing. They act on the track heard, as they do
+    /// where the next track needs no other rate.
+    #[test]
+    fn a_seek_before_a_rate_change_acts_on_the_track_heard() {
+        use crate::state::RepeatMode;
+        let state = until_rate_change("seek-back", 2.0, RepeatMode::Off, None);
+        let heard = state.time_secs();
+        state.seek(-1);
+        match state.after_play_out() {
+            AfterPlayOut::Seek(t) => assert!((t - (heard - 1.0).max(0.0)).abs() < 0.05, "{t} from {heard}"),
+            other => panic!("{other:?}: the seek was dropped"),
+        }
+        assert_eq!(state.after_play_out(), AfterPlayOut::Switch, "taken once");
+        state.seek(10);
+        assert_eq!(state.after_play_out(), AfterPlayOut::Leave { again: false }, "past its end: on to the next track");
+        set_repeat(&state, RepeatMode::One);
+        state.seek(10);
+        assert_eq!(state.after_play_out(), AfterPlayOut::Repeat, "past the end of a repeated one: once more");
+        set_repeat(&state, RepeatMode::Off);
+        state.seek(-1);
+        state.next();
+        assert_eq!(state.after_play_out(), AfterPlayOut::Leave { again: false }, "`↑` leaves the track, whatever else was pressed");
+    }
+
     /// `↑` with a repeat pass queued before a rate change (a short track,
     /// repeat-one switched off since) leaves the track: it played once more.
     #[test]
@@ -2730,9 +2849,7 @@ mod chain_tests {
         let (from, mut samples) = (Instant::now(), 0);
         loop {
             let finished = handle.is_finished();
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             while consumer.pop().is_ok() {
                 samples += 1;
             }
@@ -2874,9 +2991,7 @@ mod chain_tests {
             let (mut before, mut after) = (0usize, 0usize);
             let start = Instant::now();
             while start.elapsed() < Duration::from_millis(600) {
-                if cons_state.take_drain_request() {
-                    while consumer.pop().is_ok() {}
-                }
+                cons_state.take_drain_request(|| while consumer.pop().is_ok() {});
                 for _ in 0..120 {
                     let (Ok(l), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
                     if l > 0.0 { before += 1 } else { after += 1 }
@@ -2904,6 +3019,32 @@ mod chain_tests {
         let _ = std::fs::remove_dir_all(&dir2);
     }
 
+    /// A start position (a resume, a recovery) and a seek land on the packet
+    /// at or before it (26 ms before in a WAV, up to 80 in a FLAC): what came
+    /// before it was played, and the clock, set to the position and then to
+    /// the packet, stepped back a second (0:19, 0:18, 0:19).
+    #[test]
+    fn a_track_started_at_a_position_starts_exactly_there() {
+        let (state, _consumer, handle, dir) = start_marked_producer(Some(3.01));
+        let lowest = lowest_clock_from_ready(&state, Duration::from_millis(400));
+        state.quit();
+        let _ = handle.join();
+        assert!(lowest >= 3.01 - 1e-6, "the clock stepped back to {lowest:.4} s");
+
+        let wav = dir.join("sine.wav");
+        let s = sine(44_100, 2.0, 440.0, 0.3);
+        write_wav(&wav, 44_100, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+        for (path, at) in [(wav, 1.01), (fixture("sine_lr.flac"), 0.31)] {
+            let list = [Track::Local(path.clone())];
+            let (whole, _) = run_from(&list, 0, None);
+            let (from, _) = run_from(&list, 0, Some(at));
+            let first = (at * 44_100.0f64).round() as usize * 2;
+            assert_eq!(from.len(), whole.len() - first, "{path:?}: length");
+            assert!(from == whole[first..], "{path:?}: other samples");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A seek's new position must be drawn when it lands, not at the next
     /// idle frame (up to 250 ms later): the producer says so as it lands.
     #[test]
@@ -2914,9 +3055,7 @@ mod chain_tests {
         let stop_cb = Arc::clone(&stop);
         let callback = thread::spawn(move || {
             while !stop_cb.load(Ordering::Relaxed) {
-                if cons_state.take_drain_request() {
-                    while consumer.pop().is_ok() {}
-                }
+                cons_state.take_drain_request(|| while consumer.pop().is_ok() {});
                 for _ in 0..120 {
                     let (Ok(_), Ok(_)) = (consumer.pop(), consumer.pop()) else { break };
                     cons_state.samples_played.fetch_add(1, Ordering::Relaxed);
@@ -3080,9 +3219,7 @@ mod chain_tests {
         });
         let t0 = Instant::now();
         let first = loop {
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             if let Ok(v) = consumer.pop() { break v }
             assert!(t0.elapsed() < Duration::from_secs(10), "nothing reached the ring");
             thread::sleep(Duration::from_millis(1));
@@ -3319,12 +3456,14 @@ mod chain_tests {
         // The converter carries across a natural join only: after a skip its
         // filters held the end of audio that was thrown away (a click at the
         // start, as EQ and effects are reset there for the same reason).
-        let key = (2_822_400, 2);
-        assert!(super::dsd_carry_fits(key, key, true, false, false), "a natural join");
-        assert!(!super::dsd_carry_fits(key, key, true, false, true), "after a skip");
-        assert!(!super::dsd_carry_fits(key, (5_644_800, 2), true, false, false), "another rate");
-        assert!(!super::dsd_carry_fits(key, key, true, true, false), "payload");
-        assert!(!super::dsd_carry_fits(key, key, false, false, false), "not DSD");
+        let key = |rate: u32, channels: u32, bass: bool| (rate, Some(crate::dsd::dsd_channels(channels, bass)));
+        let stereo = &key(2_822_400, 2, false);
+        assert!(super::dsd_carry_fits(stereo, stereo, true, false, false), "a natural join");
+        assert!(!super::dsd_carry_fits(stereo, stereo, true, false, true), "after a skip");
+        assert!(!super::dsd_carry_fits(stereo, &key(5_644_800, 2, false), true, false, false), "another rate");
+        assert!(!super::dsd_carry_fits(&key(2_822_400, 4, false), &key(2_822_400, 4, true), true, false, false), "other speakers");
+        assert!(!super::dsd_carry_fits(stereo, stereo, true, true, false), "payload");
+        assert!(!super::dsd_carry_fits(stereo, stereo, false, false, false), "not DSD");
     }
 
     /// Converted DSD is gapless too: the converter's filters carry across the
@@ -3340,6 +3479,73 @@ mod chain_tests {
         let one = run_chain(&[whole], 88_200, RgMode::Off);
         assert_eq!(split.len(), one.len());
         assert!(max_abs_diff(&split, &one) < 1e-6, "join differs by {}", max_abs_diff(&split, &one));
+    }
+
+    /// ...also when the list was edited while the next track waited: the one
+    /// opened first took the converter, and the one that played had none.
+    #[test]
+    fn an_edit_during_the_wait_keeps_the_dsd_converter() {
+        /// `stale` follows, until it is open: then `fresh` does.
+        struct Edited { stale: Track, fresh: Track, asked: u64 }
+        impl Lineup for Edited {
+            fn next_after(&mut self, _: &PlayerState, _: &Pick) -> Option<Pick> {
+                self.asked += 1;
+                let track = [&self.stale, &self.fresh].get(self.asked as usize - 1).copied()?.clone();
+                Some(Pick { index: 1, track, gen: self.asked - 1 })
+            }
+            fn generation(&self, _: &PlayerState) -> u64 {
+                self.asked.min(1)
+            }
+        }
+        let fill = |c: u32, i: u64| (i as u8).wrapping_mul(13) ^ ((c as u8) << 4);
+        let song = |name: &str, blocks: u64, from: u64| tmp_dsf(name, 4096 * 8 * blocks, move |c, i| fill(c, i + 4096 * from));
+        let (a, b) = (song("edit_a", 2, 0), song("edit_b", 2, 2));
+        let whole = run_chain(&[song("edit_whole", 4, 0)], 88_200, RgMode::Off);
+        let state = Arc::new(PlayerState::new());
+        let lineup = Edited { stale: Track::Local(song("edit_stale", 3, 0)), fresh: Track::Local(b), asked: 0 };
+        let (handle, mut consumer) = spawn_lineup(FixedLineup::start(&[a]), lineup, &state, 1 << 18, 88_200, 0);
+        let mut out = Vec::new();
+        while !handle.is_finished() || !consumer.is_empty() {
+            while let Ok(s) = consumer.pop() {
+                out.push(s);
+            }
+        }
+        handle.join().unwrap();
+        assert_eq!(out.len(), whole.len());
+        assert!(max_abs_diff(&out, &whole) < 1e-6, "join differs by {}", max_abs_diff(&out, &whole));
+    }
+
+    /// `↑` in that wait throws the last track's audio away: the converter that
+    /// holds its end must not start the next one with it (a click).
+    #[test]
+    fn a_skip_during_the_wait_drops_the_dsd_converter() {
+        let first = tmp_dsf("skip_a", 2_822_400, |_, i| (i as u8).wrapping_mul(13)); // 1 s: B waits behind it
+        let second = tmp_dsf("skip_b", 4096 * 8 * 8, |_, i| (i as u8).wrapping_mul(29));
+        let first_of = |list: &[PathBuf]| {
+            let list: Vec<Track> = list.iter().cloned().map(Track::Local).collect();
+            let state = Arc::new(PlayerState::new());
+            let (handle, mut consumer) = spawn_on_output(&list, &state, 1 << 18, 88_200, 0);
+            let mut out = Vec::new();
+            if list.len() > 1 {
+                until(|| state.producer_decoding.lock().unwrap().as_ref().is_some_and(|p| p.index == 1));
+                thread::sleep(Duration::from_millis(100)); // opened, and waiting
+                state.next();
+                // Nothing is read until the key is seen: emptied first, the
+                // ring let B start as if A had run out.
+                until(|| state.take_drain_request(|| while consumer.pop().is_ok() {}));
+            }
+            until(|| {
+                while let Ok(s) = consumer.pop() {
+                    out.push(s);
+                }
+                out.len() >= 10_000
+            });
+            let_go(&state, consumer, handle);
+            out.truncate(10_000);
+            out
+        };
+        let (alone, after) = (first_of(std::slice::from_ref(&second)), first_of(&[first, second.clone()]));
+        assert!(max_abs_diff(&after, &alone) < 1e-6, "the last track is in the next one's start ({})", max_abs_diff(&after, &alone));
     }
 
     #[test]
@@ -3637,6 +3843,26 @@ mod chain_tests {
     }
 
     #[test]
+    fn a_balance_change_moves_without_a_step() {
+        let state = PlayerState::new(); // 44.1 kHz
+        let (mut producer, mut consumer) = rtrb::RingBuffer::<f32>::new(1 << 16);
+        let mut eq = crate::eq::EqChain::new();
+        let mut fx = crate::effects::EffectsChain::new(44100.0);
+        let mut cf = crate::crossfeed::CrossfeedFilter::new();
+        let mut pos = 0usize;
+        // Off, one key press, off again: a new track's buffers each time (a
+        // press can land on a gapless join).
+        for balance in [0, -5, 0] {
+            state.balance.store(balance, Ordering::Relaxed);
+            apply_chain_and_push(&[0.5; 2048], &mut producer, &state, &mut eq, &mut fx, &mut cf, 1.0, None, &mut pos, 0, None, &mut ChainBufs::with_capacity(0));
+        }
+        let right: Vec<f32> = std::iter::from_fn(|| consumer.pop().ok()).skip(1).step_by(2).collect();
+        assert_eq!((right[1023], right[2047], right[3071]), (0.5, 0.5 * 0.95, 0.5));
+        let step = right.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.001, "a step of {step}");
+    }
+
+    #[test]
     fn a_nan_sample_engages_the_limiter_instead_of_reading_as_silence() {
         assert_eq!(chain_peak(&[0.1, -0.2]), 0.2);
         assert!(chain_peak(&[0.1, f32::NAN, 0.0]).is_infinite());
@@ -3872,9 +4098,7 @@ mod chain_tests {
         let deadline = last + Duration::from_secs(30);
         let mut due = 0.0;
         loop {
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             let played_frames = out.len() / 2;
             if next_seek < seeks.len() && played_frames as f64 >= seeks[next_seek].0 * rate as f64 {
                 state.seek(seeks[next_seek].1);
@@ -4278,9 +4502,13 @@ mod chain_tests {
     /// What a test does to the fake server: down answers every request with
     /// 503; `cut` stops song `id`'s bodies at byte `bytes` and takes the
     /// server down when asked to go on from there; `stall` makes song
-    /// `id`'s bodies go silent at byte `bytes` (those asked from before it).
+    /// `id`'s bodies go silent at byte `bytes` (those asked from before it);
+    /// `refuse` answers song `id` with Subsonic error `code`; `one_way` takes
+    /// no ranges.
     #[derive(Default)]
     struct ServerCtl {
+        refuse: std::sync::Mutex<Option<(usize, i64)>>,
+        one_way: std::sync::atomic::AtomicBool,
         down: std::sync::atomic::AtomicBool,
         cut: std::sync::Mutex<Option<(usize, usize)>>,
         stall: std::sync::Mutex<Option<(usize, usize)>>,
@@ -4298,6 +4526,12 @@ mod chain_tests {
             let Some(body) = id.and_then(|i| bodies.get(i)) else {
                 return Resp::status(404);
             };
+            if let Some((_, code)) = ctl.refuse.lock().unwrap().filter(|(i, _)| Some(*i) == id) {
+                return Resp::refused(code);
+            }
+            if ctl.one_way.load(Ordering::SeqCst) {
+                return Resp::ok(body.clone());
+            }
             let mut resp = match r.range {
                 Some((a, _)) => Resp { status: 206, body: body[a as usize..].to_vec(), ..Default::default() },
                 None => Resp::ok(body.clone()),
@@ -4506,14 +4740,18 @@ mod chain_tests {
     }
 
     fn spawn_on_output(list: &[Track], state: &Arc<PlayerState>, cap: usize, out_rate: u32, crossfade_secs: u32) -> (thread::JoinHandle<()>, rtrb::Consumer<f32>) {
+        spawn_lineup(FixedLineup::start(list), FixedLineup::of(list), state, cap, out_rate, crossfade_secs)
+    }
+
+    fn spawn_lineup(first: Pick, mut lineup: impl Lineup + Send + 'static, state: &Arc<PlayerState>, cap: usize, out_rate: u32, crossfade_secs: u32) -> (thread::JoinHandle<()>, rtrb::Consumer<f32>) {
         let (mut producer, consumer) = rtrb::RingBuffer::<f32>::new(cap);
         state.ring_capacity.store(cap, Ordering::Relaxed);
-        let (st, tracks) = (Arc::clone(state), list.to_vec());
+        let st = Arc::clone(state);
         let handle = thread::spawn(move || {
             let (mut eq, mut fx, mut cf) =
                 (crate::eq::EqChain::new(), crate::effects::EffectsChain::new(out_rate as f32), crate::crossfeed::CrossfeedFilter::new());
             decode_playlist(
-                Pick { index: 0, track: tracks[0].clone(), gen: 0 }, None, &mut FixedLineup::of(&tracks), &mut producer, &st, out_rate, false,
+                first, None, &mut lineup, &mut producer, &st, out_rate, false,
                 &mut eq, &crate::eq::builtin_presets(), &mut fx, &crate::effects::builtin_presets(),
                 crossfade_secs, &mut cf, &crate::crossfeed::builtin_presets(),
             );
@@ -4645,8 +4883,7 @@ mod chain_tests {
         let before = state.track_transition_count.load(Ordering::Acquire);
         let asked = Instant::now();
         loop {
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
+            if state.take_drain_request(|| while consumer.pop().is_ok() {}) {
                 out.clear();
             }
             let had = out.len();
@@ -4659,6 +4896,15 @@ mod chain_tests {
                 return state.reported_pick().expect("a transition reports its track").index;
             }
             assert!(asked.elapsed() < Duration::from_secs(5), "no track was shown");
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Wait for `cond`, 10 s at most.
+    fn until(mut cond: impl FnMut() -> bool) {
+        let from = Instant::now();
+        while !cond() {
+            assert!(from.elapsed() < Duration::from_secs(10), "never came");
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -4842,6 +5088,41 @@ mod chain_tests {
         assert!(state.is_unplayable(&gone));
         assert!(state.decode_error.lock().unwrap().is_some(), "said as a skip");
         assert_eq!(out.len() / 2, tones[2].len(), "the next song plays");
+    }
+
+    /// Subsonic errors come as JSON with HTTP 200: read as audio, a server's
+    /// trouble marked every song it was asked for as broken.
+    #[test]
+    fn a_servers_error_reply_is_no_broken_song() {
+        let (paths, tones) = three_songs("refused");
+        let ctl = Arc::new(ServerCtl::default());
+        let (_guard, _server, remote) = serve_songs_with(&paths, Arc::clone(&ctl));
+        // 70, not on the server: a skip, as a 404 is.
+        *ctl.refuse.lock().unwrap() = Some((0, 70));
+        let (out, state) = run_from(&remote[..2], 0, None);
+        assert!(state.take_server_lost().is_none());
+        assert_eq!(state.decode_error.lock().unwrap().as_ref().map(|e| e.reason.clone()).as_deref(), Some("not on the server"));
+        assert_eq!(out.len() / 2, tones[1].len(), "the next song plays");
+        // Any other is the server's trouble: held, not skipped.
+        *ctl.refuse.lock().unwrap() = Some((1, 0));
+        let (out, state) = run_from(&remote, 0, None);
+        assert_eq!(state.take_server_lost().map(|(p, at)| (p.index, at)), Some((1, 0.0)));
+        assert!(remote.iter().all(|t| !state.is_unplayable(t)));
+        assert_eq!(out.len() / 2, tones[0].len());
+    }
+
+    #[test]
+    fn a_dsf_plays_from_a_server_that_takes_no_ranges() {
+        let path = std::env::temp_dir().join(format!("keet_chain_one_way_{}.dsf", std::process::id()));
+        let tag = crate::dsd::dsf::tests::id3_title("Aria");
+        std::fs::write(&path, crate::dsd::dsf::tests::make_dsf(2, 2_822_400, 2_822_400, 4096, |_, at| at as u8, Some(&tag))).unwrap();
+        let (want, _) = run_from(&[Track::Local(path.clone())], 0, None);
+        let ctl = Arc::new(ServerCtl::default());
+        ctl.one_way.store(true, Ordering::SeqCst);
+        let (_guard, _server, remote) = serve_songs_with(&[path], ctl);
+        let (got, state) = run_from(&remote, 0, None);
+        assert!(!state.is_unplayable(&remote[0]));
+        assert!(!want.is_empty() && got == want, "{} of {} samples", got.len(), want.len());
     }
 
     #[test]
@@ -5077,9 +5358,7 @@ mod chain_tests {
             }
 
             // The audio callback, paced, counting silence while starved.
-            if state.take_drain_request() {
-                while consumer.pop().is_ok() {}
-            }
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
             // ...and, with an edit due right after the producer's first answer,
             // once that edit is in: the scenario is "queued while the last
             // track still has most of its audio to play", which a slow build
@@ -5345,5 +5624,132 @@ mod chain_tests {
         assert_eq!(run.jumps, 0, "{run:?}");
         assert_eq!(run.played, ["a", "d", "c"], "{run:?}");
         assert!((run.secs - 3.0).abs() < 0.01, "{run:?}");
+    }
+
+    #[test]
+    fn a_trim_length_past_the_end_of_counting_keeps_the_track() {
+        let g = crate::gapless::Gapless { delay: 10, length: Some(u64::MAX), padding: 0 };
+        assert_eq!(gapless_keep(g, 0, 100), (10, 100));
+    }
+
+    #[test]
+    fn more_channels_than_a_layout_names_play_in_stereo_at_their_speed() {
+        let frames = 4800;
+        let p = tmp_wav("twelve");
+        write_wav(&p, 48_000, 12, WavFmt::F32, &vec![0.1; frames * 12]);
+        // The width Keet picks for it on a 7.1 device.
+        let pos = crate::channels::file_positions(None, 12);
+        let width = crate::channels::width_for(&pos, 8, &crate::channels::DeviceOrder::Wave, false);
+        assert_eq!(width, 2);
+        assert_eq!(run_chain_wide(&[p], 48_000, width).len(), frames * 2);
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_the_wide_ring_plays_from_the_front_pair() {
+        // Stereo in a ring opened six wide (a server's listing that was wrong,
+        // the stereo link of a 5.1 stream).
+        let p = tmp_wav("stereo_in_six");
+        write_wav(&p, 48_000, 2, WavFmt::F32, &interleave(&[vec![0.25; 4800], vec![-0.5; 4800]]));
+        let out = run_chain_wide(&[p], 48_000, 6);
+        assert_eq!(out.len(), 4800 * 6, "at its own speed");
+        assert!(out.chunks(6).all(|f| f == [0.25, -0.5, 0.0, 0.0, 0.0, 0.0]), "{:?}", &out[..6]);
+    }
+
+    #[test]
+    fn a_multichannel_album_has_no_break_at_its_joins() {
+        // One tone cut in two, resampled and equalised: as the whole file.
+        let full = sine(44100, 1.0, 60.0, 0.2);
+        let wide = |name: &str, s: &[f32]| {
+            let p = tmp_wav(name);
+            write_wav(&p, 44_100, 6, WavFmt::F32, &interleave(&vec![s.to_vec(); 6]));
+            p
+        };
+        let (a, b) = full.split_at(22_050 + 123);
+        let run = |paths: &[PathBuf]| {
+            WIDE_FOR_TEST.with(|w| w.set(Some(6)));
+            let out = run_chain_state(paths, 48_000, RgMode::Off, 0, false, Some(1)).0;
+            WIDE_FOR_TEST.with(|w| w.set(None));
+            out
+        };
+        let split = run(&[wide("wide_join_a", a), wide("wide_join_b", b)]);
+        let whole = run(&[wide("wide_join_w", &full)]);
+        assert_eq!(split.len(), whole.len());
+        let err = max_abs_diff(&split, &whole);
+        assert!(err < 1e-4, "the join differs by {err}");
+    }
+
+    #[test]
+    fn a_limited_multichannel_track_lights_the_clip_lamp() {
+        let p = tmp_wav("wide_clip");
+        write_wav(&p, 48_000, 6, WavFmt::F32, &interleave(&vec![sine(48_000, 0.5, 60.0, 0.95); 6]));
+        WIDE_FOR_TEST.with(|w| w.set(Some(6)));
+        let (_, state) = run_chain_state(&[p], 48_000, RgMode::Off, 0, false, Some(1)); // Bass Boost
+        WIDE_FOR_TEST.with(|w| w.set(None));
+        assert!(state.clipping.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn a_track_shorter_than_the_crossfade_leaves_the_last_fade_whole() {
+        // 3 s of 0.5, then 1 s of silence, crossfaded over 2 s: 1 s alone, a
+        // fade of 2 s, the silence ending halfway through it.
+        let dc = |name: &str, secs: f32, v: f32| {
+            let p = tmp_wav(name);
+            write_wav(&p, 44_100, 2, WavFmt::F32, &vec![v; (44_100.0 * secs) as usize * 2]);
+            p
+        };
+        let (a, b) = (dc("xf_short_a", 3.0, 0.5), dc("xf_short_b", 1.0, 0.0));
+        let out = run_chain_with(&[a.clone(), b.clone()], 44_100, RgMode::Off, 2, false, None);
+        assert_eq!(out.len(), 3 * 88_200, "the fade runs its 2 s");
+        let jump = out.windows(3).map(|w| (w[2] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(jump < 0.001, "cut off by {jump}");
+        // Under the track after the short one too (as quiet at the end).
+        let out = run_chain_with(&[a, b, dc("xf_short_c", 3.0, 0.0)], 44_100, RgMode::Off, 2, false, None);
+        assert_eq!(out.len(), (1 + 3) * 88_200);
+        assert!(out[88_200 + 88_200 + 4_410] > 0.05, "a is still fading when b has ended");
+        // A track with no audio takes nothing of it.
+        let run = run_player_with("xf-none", &[("a", 3.0), ("b", 0.0)], 0, vec![], Setup { crossfade_secs: 2, ..Setup::default() });
+        assert!((run.secs - 3.0).abs() < 0.05, "{run:?}");
+    }
+
+    #[test]
+    fn a_file_that_crashes_symphonia_is_a_skip() {
+        let good = |name: &str| {
+            let p = tmp_wav(name);
+            write_wav(&p, 44_100, 2, WavFmt::F32, &vec![0.1; 9600]);
+            p
+        };
+        let bad = tmp_wav("crasher");
+        std::fs::write(&bad, crate::dsd::crasher::FILE).unwrap();
+        // Asked by the main thread, where a panic ends Keet.
+        assert_eq!(crate::audio::track_playback(&PlayerState::new(), &bad.clone().into()), None);
+        // Asked and opened by the producer: the songs round it play whole.
+        let (out, state) = run_from(&[good("crash_a").into(), bad.clone().into(), good("crash_b").into()], 0, None);
+        assert_eq!(out.len(), 2 * 9600);
+        assert!(state.is_unplayable(&bad.into()));
+    }
+
+    #[test]
+    fn a_skip_late_in_the_last_track_ends_it() {
+        // Decoded to its end by then, its audio still in the ring.
+        let run = run_player("skip-last", &[("a", 3.0)], 0, vec![(1.5, Edit::Skip)]);
+        assert!((run.secs - 1.5).abs() < 0.1, "{run:?}");
+    }
+
+    #[test]
+    fn a_skip_is_not_held_up_by_a_long_crossfade_tail() {
+        // The last track's held 6 s, more than the ring takes.
+        let run = run_player_with("skip-tail", &[("a", 9.0)], 0, vec![(5.0, Edit::Skip)], Setup { crossfade_secs: 6, ..Setup::default() });
+        assert!((run.secs - 5.0).abs() < 0.2, "{run:?}");
+        // One pushed before a rate change: `↑` ends it, main takes the key.
+        let state = Arc::new(PlayerState::new());
+        state.next();
+        let (mut producer, _consumer) = rtrb::RingBuffer::<f32>::new(8);
+        let st = Arc::clone(&state);
+        let t = thread::spawn(move || push_held_tail(&mut producer, &st, &mut vec![0.0; 64].into()));
+        thread::sleep(Duration::from_millis(200));
+        let done = t.is_finished();
+        state.quit();
+        t.join().unwrap();
+        assert!(done, "waited for a ring nobody empties");
     }
 }

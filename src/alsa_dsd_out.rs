@@ -13,13 +13,15 @@ use crate::state::PlayerState;
 use alsa::pcm::{Access, Format, HwParams};
 use alsa::{Direction, ValueOr, PCM};
 use rtrb::{Consumer, Producer};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// EBUSY: another program holds the device.
 const EBUSY: i32 = 16;
+/// EPIPE: the device ran out of audio (an underrun).
+const EPIPE: i32 = 32;
 
 pub struct AlsaDsdOutput {
     stop: Arc<AtomicBool>,
@@ -49,7 +51,7 @@ impl AlsaDsdOutput {
                 Ok((pcm, period)) => {
                     let _ = tx.send(Ok(()));
                     let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        run(&pcm, period, cap.format, &mut renderer, &stop_thread)
+                        run(&pcm, period, cap.format, &mut renderer, &stop_thread, &state.xrun_count)
                     }));
                     if !matches!(ran, Ok(Ok(()))) && !stop_thread.load(Ordering::Relaxed) {
                         state.lose_stream(crate::state::StreamLoss::RenderThread);
@@ -111,6 +113,9 @@ fn word_bytes(f: NativeDsdFormat) -> usize {
 /// (one word per channel). Err: a message, and whether the device was busy.
 fn open(hw: &str, cap: NativeDsdCap) -> Result<(PCM, usize), (String, bool)> {
     let fail = |what: &str, e: alsa::Error| (format!("{what}: {e}"), e.errno() == EBUSY);
+    // Asked without waiting first: a blocking open of a busy device waits for
+    // it, and "busy" came out as a timeout. The writes need a blocking one.
+    drop(PCM::new(hw, Direction::Playback, true).map_err(|e| fail(hw, e))?);
     let pcm = PCM::new(hw, Direction::Playback, false).map_err(|e| fail(hw, e))?;
     {
         let p = HwParams::any(&pcm).map_err(|e| fail("hw params", e))?;
@@ -140,6 +145,7 @@ fn run(
     format: NativeDsdFormat,
     renderer: &mut OutputRenderer,
     stop: &AtomicBool,
+    xruns: &AtomicU64,
 ) -> Result<(), alsa::Error> {
     let wb = word_bytes(format);
     // Payload frames (2 bytes per channel) per period, whole words only:
@@ -155,7 +161,12 @@ fn run(
         while off < data.len() && !(until_stop && stop.load(Ordering::Relaxed)) {
             match io.writei(&data[off..]) {
                 Ok(n) => off += n * frame_bytes,
-                Err(e) => pcm.try_recover(e, true)?,
+                Err(e) => {
+                    if e.errno() == EPIPE {
+                        xruns.fetch_add(1, Ordering::Relaxed);
+                    }
+                    pcm.try_recover(e, true)?;
+                }
             }
         }
         Ok(())

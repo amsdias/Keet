@@ -21,7 +21,7 @@ use image::ImageEncoder;
 
 use symphonia::core::formats::FormatOptions;
 use symphonia::core::io::MediaSourceStream;
-use symphonia::core::meta::MetadataOptions;
+use symphonia::core::meta::{MetadataOptions, StandardVisualKey};
 use symphonia::core::formats::probe::Hint;
 
 /// Cell footprint of the banner cover slot (Classic). Each terminal column is
@@ -437,22 +437,18 @@ pub fn resolve_local(
     size: CoverSize,
     os_art: bool,
 ) -> Option<Resolved> {
-    if let Some(bytes) = read_embedded(track_path) {
-        return resolved(&bytes, size, os_art);
-    }
-    if let Some(bytes) = read_sidecar(track_path) {
-        return resolved(&bytes, size, os_art);
-    }
-    let candidates = [
+    // The first one that DECODES: a damaged picture, or one in a format not
+    // read here (GIF, BMP), hid a good `cover.jpg` and the cache, and iTunes was
+    // asked on every play.
+    let shown = |bytes: Vec<u8>| resolved(&bytes, size, os_art);
+    let caches = [
         cache_path_for(artist, album),
         legacy_cache_path_for(track_path, artist, album),
     ];
-    for p in candidates.into_iter().flatten() {
-        if let Some(bytes) = read_cover_file(&p) {
-            return resolved(&bytes, size, os_art);
-        }
-    }
-    None
+    embedded_pictures(track_path)
+        .into_iter()
+        .find_map(shown)
+        .or_else(|| sidecars(track_path).chain(caches.into_iter().flatten()).filter_map(|p| read_cover_file(&p)).find_map(shown))
 }
 
 /// The largest cover file read from disk (a sidecar or the cache): room for a
@@ -548,27 +544,29 @@ fn fetch_url(url: &str) -> crate::lyrics::Lookup<Vec<u8>> {
     }
 }
 
-fn read_embedded(track_path: &Path) -> Option<Vec<u8>> {
-    let file = File::open(track_path).ok()?;
+/// The pictures in the track's tags, best first: the ones marked as the front
+/// cover, then the rest (an icon, the back, the artist) as they come.
+fn embedded_pictures(track_path: &Path) -> Vec<Vec<u8>> {
+    let Ok(file) = File::open(track_path) else { return Vec::new() };
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
     if let Some(ext) = track_path.extension() {
         hint.with_extension(ext.to_str().unwrap_or(""));
     }
-    let mut format = crate::codecs::probe()
-        .probe(&hint, mss, FormatOptions::default(), MetadataOptions::default())
-        .ok()?;
-
+    let Ok(mut format) = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()) else {
+        return Vec::new();
+    };
     // Every block, newest first: the oldest one (symphonia's `current()`) is
     // a trailing ID3v1/APE on an MP3 tagged both ways, which carries no
     // picture — the ID3v2 APIC is in a newer block.
-    crate::metadata::revisions_newest_first(format.as_mut())
-        .into_iter()
-        .find_map(|rev| rev.media.visuals.first().map(|v| v.data.to_vec()))
+    let revisions = crate::metadata::revisions_newest_first(format.as_mut());
+    let mut pictures: Vec<_> = revisions.iter().flat_map(|rev| &rev.media.visuals).collect();
+    pictures.sort_by_key(|v| v.usage != Some(StandardVisualKey::FrontCover));
+    pictures.into_iter().map(|v| v.data.to_vec()).collect()
 }
 
-fn read_sidecar(track_path: &Path) -> Option<Vec<u8>> {
-    let parent = track_path.parent()?;
+/// The cover files that may lie beside a track, best first.
+fn sidecars(track_path: &Path) -> impl Iterator<Item = PathBuf> + '_ {
     const NAMES: &[&str] = &[
         "cover.jpg", "cover.jpeg", "cover.png", "cover.webp",
         "folder.jpg", "folder.jpeg", "folder.png",
@@ -576,13 +574,7 @@ fn read_sidecar(track_path: &Path) -> Option<Vec<u8>> {
         "album.jpg", "album.jpeg", "album.png",
         "Cover.jpg", "Folder.jpg", "Front.jpg",
     ];
-    for name in NAMES {
-        let candidate = parent.join(name);
-        if let Some(bytes) = read_cover_file(&candidate) {
-            return Some(bytes);
-        }
-    }
-    None
+    track_path.parent().into_iter().flat_map(|parent| NAMES.iter().map(move |name| parent.join(name)))
 }
 
 /// Cache path for a remote-fetched cover: `<config>/covers/{artist} - {album}
@@ -627,7 +619,7 @@ fn fetch_itunes(artist: &str, album: &str) -> crate::lyrics::Lookup<Vec<u8>> {
     use crate::lyrics::Lookup;
     let query = format!("{} {}", artist, album);
     let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=album&limit=1",
+        "https://itunes.apple.com/search?term={}&media=music&entity=album&limit=10",
         urlencoded(&query),
     );
 
@@ -645,15 +637,7 @@ fn fetch_itunes(artist: &str, album: &str) -> crate::lyrics::Lookup<Vec<u8>> {
     };
     let Some(json) = json else { return Lookup::Failed };
     // No result: iTunes does not know the album.
-    let Some(art_url) = json
-        .get("results")
-        .and_then(|r| r.as_array())
-        .and_then(|r| r.first())
-        .and_then(|r| r.get("artworkUrl100"))
-        .and_then(|u| u.as_str())
-    else {
-        return Lookup::NotFound;
-    };
+    let Some(art_url) = itunes_artwork(&json, artist, album) else { return Lookup::NotFound };
 
     // Upgrade thumbnail URL to the largest standard size iTunes serves.
     let big_url = art_url.replacen("100x100", "600x600", 1);
@@ -663,6 +647,40 @@ fn fetch_itunes(artist: &str, album: &str) -> crate::lyrics::Lookup<Vec<u8>> {
             Err(_) => Lookup::Failed,
         },
         _ => Lookup::Failed,
+    }
+}
+
+/// The picture of the answer that is this album. iTunes answers something for
+/// almost anything, and the first of it was kept for good: another album's
+/// cover. The artists match when one name holds the other ("Beck & Friends").
+fn itunes_artwork<'a>(json: &'a serde_json::Value, artist: &str, album: &str) -> Option<&'a str> {
+    let (artist, album) = (name_key(artist), name_key(album_name(album)));
+    json.get("results")?.as_array()?.iter().find_map(|r| {
+        let field = |k: &str| r.get(k).and_then(|v| v.as_str());
+        let by = name_key(field("artistName")?);
+        let same = name_key(album_name(field("collectionName")?)) == album && (by.contains(&artist) || artist.contains(&by));
+        same.then(|| field("artworkUrl100")).flatten()
+    })
+}
+
+/// A name to compare: its letters and digits in lower case (a name with none,
+/// "( )", as it is).
+fn name_key(s: &str) -> String {
+    let key: String = s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    if key.is_empty() { s.trim().to_string() } else { key }
+}
+
+/// An album's name without what says which edition it is: "(Remastered)",
+/// "[Deluxe]", " - EP", " - Single".
+fn album_name(s: &str) -> &str {
+    let mut s = s.trim();
+    loop {
+        let open = if s.ends_with(')') { s.rfind('(') } else if s.ends_with(']') { s.rfind('[') } else { None };
+        let cut = open.map(|i| s[..i].trim_end()).or_else(|| s.strip_suffix(" - EP")).or_else(|| s.strip_suffix(" - Single"));
+        match cut {
+            Some(short) if !short.is_empty() => s = short,
+            _ => return s,
+        }
     }
 }
 
@@ -1301,5 +1319,77 @@ mod server_cover_tests {
         clear_session_covers(&dir);
         assert!(!found(CoverSize::CLASSIC));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The fixture MP3 behind an ID3v2.3 tag holding `pictures`
+    /// (APIC type, bytes).
+    fn mp3_with_pictures(path: &Path, pictures: &[(u8, &[u8])]) {
+        let mut frames = Vec::new();
+        for (kind, data) in pictures {
+            let body = [b"\0image/png\0".as_slice(), &[*kind, 0], data].concat();
+            frames.extend(b"APIC");
+            frames.extend((body.len() as u32).to_be_bytes());
+            frames.extend([0, 0]);
+            frames.extend(body);
+        }
+        let n = frames.len() as u32;
+        let mut file = b"ID3\x03\0\0".to_vec();
+        file.extend([(n >> 21) as u8 & 0x7F, (n >> 14) as u8 & 0x7F, (n >> 7) as u8 & 0x7F, n as u8 & 0x7F]);
+        file.extend(frames);
+        file.extend(std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/sine_lr.mp3")).unwrap());
+        std::fs::write(path, file).unwrap();
+    }
+
+    fn png(rgb: [u8; 3]) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(4, 4, image::Rgb(rgb));
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png).write_image(img.as_raw(), 4, 4, image::ExtendedColorType::Rgb8).unwrap();
+        png
+    }
+
+    #[test]
+    fn the_front_cover_comes_before_the_other_pictures() {
+        let f = std::env::temp_dir().join(format!("keet_front_{}.mp3", std::process::id()));
+        let (back, front) = (png([200, 0, 0]), png([0, 0, 200]));
+        mp3_with_pictures(&f, &[(4, &back), (3, &front)]);
+        let got = embedded_pictures(&f);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(got, [front, back]);
+    }
+
+    /// A picture no decoder here reads (a GIF, a damaged one) gives way to
+    /// the next source instead of hiding it.
+    #[test]
+    fn an_unreadable_embedded_picture_does_not_hide_the_sidecar() {
+        let d = std::env::temp_dir().join(format!("keet_badpic_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("a.mp3");
+        mp3_with_pictures(&f, &[(3, b"GIF89a not a picture")]);
+        let none = resolve_local(&f, None, None, CoverSize::CLASSIC, false).is_some();
+        std::fs::write(d.join("cover.jpg"), b"not one either").unwrap();
+        std::fs::write(d.join("folder.png"), png([0, 200, 0])).unwrap();
+        let found = resolve_local(&f, None, None, CoverSize::CLASSIC, false).is_some();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!((none, found), (false, true));
+    }
+
+    /// iTunes answers something for almost anything: only the album asked for
+    /// is taken, whatever edition it is listed as.
+    #[test]
+    fn only_the_album_asked_for_is_taken_from_itunes() {
+        let answer = serde_json::json!({"results": [
+            {"artistName": "Queen", "collectionName": "Greatest Hits II", "artworkUrl100": "2"},
+            {"artistName": "ABBA", "collectionName": "Greatest Hits", "artworkUrl100": "abba"},
+            {"artistName": "Queen", "collectionName": "Greatest Hits (Remastered) [Deluxe]", "artworkUrl100": "1"},
+            {"artistName": "Sigur Rós", "collectionName": "( )", "artworkUrl100": "sr"},
+            {"artistName": "Beck & Friends", "collectionName": "Sea Change - EP", "artworkUrl100": "beck"},
+        ]});
+        let art = |artist, album| itunes_artwork(&answer, artist, album);
+        assert_eq!(art("queen", "Greatest Hits"), Some("1"));
+        assert_eq!(art("Queen", "Greatest Hits II (2011 Remaster)"), Some("2"));
+        assert_eq!(art("Queen", "Jazz"), None);
+        assert_eq!(art("Sigur Rós", "( )"), Some("sr"));
+        assert_eq!(art("Beck", "Sea Change"), Some("beck"));
+        assert_eq!(art("Blur", "Sea Change"), None);
     }
 }

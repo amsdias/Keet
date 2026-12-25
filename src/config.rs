@@ -350,6 +350,13 @@ pub fn save_defaults(values: Vec<(&str, serde_json::Value)>) -> Result<std::path
     let text = merge_defaults(existing.as_deref(), values)?;
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     crate::playlist::write_atomic(&path, text.as_bytes()).map_err(|e| e.to_string())?;
+    // A new one is the user's alone: this is where a server's password goes.
+    // (An existing one keeps its permissions, `write_atomic`.)
+    #[cfg(unix)]
+    if existing.is_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
     Ok(path)
 }
 
@@ -374,12 +381,36 @@ fn merge_defaults(existing: Option<&str>, values: Vec<(&str, serde_json::Value)>
 /// Load `config.json` from the keet config dir. Returns defaults if the file is
 /// missing or can't be parsed.
 pub fn load() -> Config {
-    let Some(path) = crate::playlist::keet_config_dir().map(|d| d.join("config.json")) else {
-        return Config::default();
-    };
-    match std::fs::read_to_string(&path) {
-        Ok(s) => parse(&s),
-        Err(_) => Config::default(),
+    crate::playlist::keet_config_dir().map(|d| load_from(&d.join("config.json"))).unwrap_or_default()
+}
+
+fn load_from(path: &std::path::Path) -> Config {
+    match read_json_file(path) {
+        Ok(Some(s)) => parse(&s),
+        Ok(None) => Config::default(),
+        Err(e) => Config { problems: vec![format!("the whole file ({e})")], ..Config::default() },
+    }
+}
+
+/// A file mapping names to values, and whether it may be written.
+/// Entries are read one by one (a bad one is dropped, not the file); false when
+/// the file is there but cannot be read (locked, saved as UTF-16) or is not a
+/// JSON object at all, so it is never saved over.
+pub(crate) fn read_store<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> (std::collections::HashMap<String, T>, bool) {
+    match read_json_file(path) {
+        Ok(Some(text)) => parse_store(&text),
+        Ok(None) => (std::collections::HashMap::new(), true),
+        Err(_) => (std::collections::HashMap::new(), false),
+    }
+}
+
+pub(crate) fn parse_store<T: serde::de::DeserializeOwned>(text: &str) -> (std::collections::HashMap<String, T>, bool) {
+    match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::Object(o)) => {
+            let map = o.into_iter().filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?))).collect();
+            (map, true)
+        }
+        _ => (std::collections::HashMap::new(), false),
     }
 }
 
@@ -387,8 +418,17 @@ pub fn load() -> Config {
 /// without the UTF-8 byte-order mark Windows editors (Notepad) put in front:
 /// serde rejects it, and the file read as not JSON at all.
 pub(crate) fn read_json_text(path: &std::path::Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
-    Some(strip_bom(&text).to_string())
+    read_json_file(path).ok().flatten()
+}
+
+/// The same, telling a file that is not there (None) from one that cannot be
+/// read.
+fn read_json_file(path: &std::path::Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(strip_bom(&text).to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// JSON text without a leading UTF-8 byte order mark (Windows editors add
@@ -618,5 +658,33 @@ mod tests {
     fn downmix_parses() {
         assert_eq!(parse(r#"{"downmix":true}"#).downmix, Some(true));
         assert_eq!(parse("{}").downmix, None);
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_read_says_so() {
+        let f = std::env::temp_dir().join(format!("keet_cfg_utf16_{}.json", std::process::id()));
+        assert!(load_from(&f).problems.is_empty(), "no file is no problem");
+        std::fs::write(&f, b"\xFF\xFE{\0}\0").unwrap(); // saved as UTF-16
+        let c = load_from(&f);
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(c.problems.len(), 1, "{:?}", c.problems);
+    }
+
+    /// A store that is there but cannot be read is never saved over; one bad
+    /// value costs only itself.
+    #[test]
+    fn an_unreadable_store_is_not_an_empty_one() {
+        let f = std::env::temp_dir().join(format!("keet_store_{}.json", std::process::id()));
+        let read = |bytes: Option<&[u8]>| {
+            match bytes {
+                Some(b) => std::fs::write(&f, b).unwrap(),
+                None => drop(std::fs::remove_file(&f)),
+            }
+            let (map, writable) = read_store::<f64>(&f);
+            (map.len(), writable)
+        };
+        let got = [read(None), read(Some(b"\xFF\xFE{\0}\0")), read(Some(b"[1]")), read(Some(br#"{"/a": 0.5, "/b": "x"}"#))];
+        let _ = std::fs::remove_file(&f);
+        assert_eq!(got, [(0, true), (0, false), (0, false), (1, true)]);
     }
 }

@@ -733,6 +733,11 @@ impl VizAnalyser {
             let f_lo = bw[0];
             let f_hi = bw[1];
             let center_freq = ISO_CENTERS[band_idx];
+            // Nothing is up there at this rate (10k and above on a 16 kHz
+            // headset): dark, not a copy of the last bin.
+            if f_lo >= sample_rate as f32 / 2.0 {
+                continue;
+            }
 
             let bin_lo_exact = f_lo / bin_hz;
             let bin_hi_exact = f_hi / bin_hz;
@@ -4287,5 +4292,15 @@ mod analysis_tests {
         state.set_theme(crate::theme::ThemeKind::HiFi);
         analyser.process(&[0.9, -0.8, 0.1, 0.1], 2, &state);
         assert_eq!(state.take_raw_peaks(), (0.9, 0.8));
+    }
+
+    /// A 16 kHz stream (a headset in call mode) has nothing above 8 kHz: the
+    /// bars there stay dark instead of copying the last bin.
+    #[test]
+    fn bands_above_the_audios_range_are_dark() {
+        let b = bands_for(|t| 0.5 * (2.0 * std::f32::consts::PI * 7900.0 * t).sin(), 16_000);
+        let lit: Vec<f32> = ISO_CENTERS.iter().zip(b).filter(|(hz, v)| **hz >= 10_000.0 && *v > 0.0).map(|(hz, _)| *hz).collect();
+        assert!(lit.is_empty(), "{lit:?} Hz lit at 16 kHz");
+        assert!(b[ISO_CENTERS.iter().position(|hz| *hz == 8000.0).unwrap()] > 0.0, "8k still shows");
     }
 }

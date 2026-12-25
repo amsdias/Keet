@@ -21,7 +21,7 @@ use symphonia::core::codecs::CodecParameters;
 use symphonia::core::common::FourCc;
 use symphonia::core::errors::{Error, Result, SeekErrorKind};
 use symphonia::core::formats::{FormatInfo, SeekTo, SeekedTo, Track};
-use symphonia::core::io::{MediaSourceStream, ReadBytes};
+use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes};
 use symphonia::core::meta::MetadataLog;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Duration, TimeBase, Timestamp};
@@ -56,6 +56,8 @@ pub(crate) enum Interleave {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Layout {
     pub channels: u32,
+    /// Four channels are L R C LFE (DSF's channel type 5), not quad.
+    pub centre_bass: bool,
     pub rate: u32,
     /// DSD samples per channel.
     pub samples: u64,
@@ -132,7 +134,7 @@ impl<'s> DsdReader<'s> {
             .for_codec(CODEC_DSD)
             .with_sample_rate(layout.rate)
             .with_bits_per_sample(1)
-            .with_channels(dsd_channels(layout.channels))
+            .with_channels(dsd_channels(layout.channels, layout.centre_bass))
             .with_max_frames_per_packet(PACKET_BYTES as u64 * 8);
         let mut track = Track::new(0);
         track
@@ -140,7 +142,7 @@ impl<'s> DsdReader<'s> {
             .with_time_base(TimeBase::try_from_recip(layout.rate).ok_or(Error::DecodeError("dsd: rate 0"))?)
             .with_num_frames(layout.samples)
             .with_duration(Duration::new(layout.samples));
-        reader.seek(SeekFrom::Start(layout.data_start))?;
+        go_to(&mut reader, layout.data_start)?;
         Ok(Self {
             reader,
             info,
@@ -169,7 +171,7 @@ impl<'s> DsdReader<'s> {
                 let mut planar = vec![0u8; n * ch];
                 for c in 0..ch {
                     let at = group_start + c as u64 * block + in_block;
-                    self.reader.seek(SeekFrom::Start(at))?;
+                    go_to(&mut self.reader, at)?;
                     self.reader.read_buf_exact(&mut planar[c * n..(c + 1) * n])?;
                 }
                 for b in &mut planar {
@@ -180,7 +182,7 @@ impl<'s> DsdReader<'s> {
             Interleave::Byte => {
                 let n = (PACKET_BYTES as u64).min(self.total - self.pos) as usize;
                 self.raw.resize(n * ch, 0);
-                self.reader.seek(SeekFrom::Start(self.layout.data_start + self.pos * ch as u64))?;
+                go_to(&mut self.reader, self.layout.data_start + self.pos * ch as u64)?;
                 self.reader.read_buf_exact(&mut self.raw)?;
                 let mut planar = vec![0u8; n * ch];
                 for (i, b) in self.raw.iter().enumerate() {
@@ -206,19 +208,36 @@ impl<'s> DsdReader<'s> {
         if want < 0 || want as u64 > self.layout.samples {
             return Err(Error::SeekError(SeekErrorKind::OutOfRange));
         }
-        // To the byte holding the sample: 8 samples a byte.
-        self.pos = (want as u64 / 8).min(self.total);
+        // To the byte holding the sample (8 a byte), or the one before it: a
+        // DoP or native DSD frame is two, and half of one would be filled up.
+        let at = (want as u64 / 8).min(self.total) & !1;
+        if at < self.pos && !self.reader.is_seekable() {
+            return Err(Error::SeekError(SeekErrorKind::ForwardOnly));
+        }
+        self.pos = at;
         Ok(SeekedTo { track_id: 0, required_ts: required, actual_ts: Timestamp::new((self.pos * 8) as i64) })
     }
 }
 
+/// Seek only when not there already: a seek throws the read buffer away. A
+/// stream that cannot seek (a server that takes no ranges) reads on to `at`.
+pub(crate) fn go_to(reader: &mut MediaSourceStream<'_>, at: u64) -> std::io::Result<()> {
+    match at.checked_sub(reader.pos()) {
+        Some(0) => Ok(()),
+        Some(ahead) if !reader.is_seekable() => reader.ignore_bytes(ahead),
+        _ => reader.seek(SeekFrom::Start(at)).map(drop),
+    }
+}
+
 /// The channel set for `n` DSD channels (DSF/DFF order: L R, then C LFE Ls Rs).
-pub(crate) fn dsd_channels(n: u32) -> symphonia::core::audio::Channels {
+/// Four are quad, or with `centre_bass` L R C LFE.
+pub(crate) fn dsd_channels(n: u32, centre_bass: bool) -> symphonia::core::audio::Channels {
     use symphonia::core::audio::{Channels, Position};
     let positions = match n {
         1 => Position::FRONT_CENTER,
         2 => Position::FRONT_LEFT | Position::FRONT_RIGHT,
         3 => Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::FRONT_CENTER,
+        4 if centre_bass => Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::FRONT_CENTER | Position::LFE1,
         4 => Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::REAR_LEFT | Position::REAR_RIGHT,
         5 => Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::FRONT_CENTER | Position::REAR_LEFT | Position::REAR_RIGHT,
         _ => Position::FRONT_LEFT | Position::FRONT_RIGHT | Position::FRONT_CENTER | Position::LFE1 | Position::REAR_LEFT | Position::REAR_RIGHT,
@@ -359,8 +378,8 @@ pub fn native_caps_from(offers: impl Fn(NativeDsdFormat, u32) -> bool) -> Vec<Na
 }
 
 /// The rate a DSD track opens the output at, and how it plays: native when
-/// the device offers it; else DoP — exclusive mode, a device the user said
-/// takes DoP, stereo, and the DoP rate (`dsd_rate / 16`) among the device's
+/// the device offers it and the track is stereo; else DoP — exclusive mode, a
+/// device the user said takes DoP, stereo, and the DoP rate (`dsd_rate / 16`) among the device's
 /// exclusive rates (unknown rates: no DoP); else PCM at `pcm`. Whether the
 /// opened stream really runs at that rate with ≥ 24 exact bits is checked
 /// after the open (`after_failed_open`).
@@ -374,14 +393,16 @@ pub fn choose(
     native: &[NativeDsdCap],
     pcm: u32,
 ) -> (u32, PlayMode) {
-    if exclusive {
+    // Payload streams are stereo (their ring, the native outputs): a mono or
+    // surround file's interleave would play as noise.
+    if exclusive && channels == 2 {
         if let Some(n) = pick_native(native, dsd_rate) {
             // The stream's rate is the payload's (every clock in Keet counts
             // payload frames); the device opens at `n.word_rate`.
             return (dsd_rate / 16, PlayMode::NativeDsd(n));
         }
         let dop = dsd_rate / 16;
-        if dop_device && channels == 2 && caps.is_some_and(|c| c.offers(dop)) {
+        if dop_device && caps.is_some_and(|c| c.offers(dop)) {
             return (dop, PlayMode::Dop);
         }
     }
@@ -397,6 +418,12 @@ pub fn dop_matches(dop_devices: &[String], device: &str) -> bool {
             let n = n.trim().to_lowercase();
             !n.is_empty() && (n == dev || dev.contains(&n))
         })
+}
+
+/// Whether a stream in `mode` can only be opened by an ASIO driver.
+pub fn needs_asio(mode: PlayMode) -> bool {
+    use NativeDsdFormat::{Asio8Lsb, Asio8Msb};
+    matches!(mode, PlayMode::NativeDsd(NativeDsdCap { format: Asio8Msb | Asio8Lsb, .. }))
 }
 
 /// A DoP/native open that did what DSD needs: the stream runs at exactly
@@ -580,5 +607,72 @@ mod choose_tests {
         // Every cap the probe lists names the DSD rate it was listed for.
         let caps = native_caps_from(|_, _| true);
         assert!(caps.iter().all(|c| DSD_RATES.contains(&c.bit_rate())), "{caps:?}");
+    }
+
+    /// The ring and both native outputs are stereo: any other DSD file is
+    /// converted. Its interleave played as stereo payload is noise.
+    #[test]
+    fn native_dsd_is_stereo_only() {
+        let caps = [NativeDsdCap { format: NativeDsdFormat::U32Le, word_rate: 88_200 }];
+        assert_eq!(choose(2_822_400, 2, true, false, None, &caps, 88_200).1, PlayMode::NativeDsd(caps[0]), "stereo: native");
+        for ch in [1, 6] {
+            assert_eq!(choose(2_822_400, ch, true, false, None, &caps, 88_200).1, PlayMode::Pcm, "{ch} channels");
+        }
+    }
+
+    /// After ASIO gave way to WASAPI, native DSD in ASIO's formats was opened
+    /// there and played as PCM: hiss.
+    #[test]
+    fn asio_dsd_formats_open_only_through_asio() {
+        use super::{needs_asio, NativeDsdCap, NativeDsdFormat::*, PlayMode};
+        let native = |format| PlayMode::NativeDsd(NativeDsdCap { format, word_rate: 88_200 });
+        for f in [Asio8Msb, Asio8Lsb] {
+            assert!(needs_asio(native(f)), "{f:?}");
+        }
+        for f in [U32Be, U32Le, U16Be, U16Le, U8] {
+            assert!(!needs_asio(native(f)), "{f:?}: ALSA's");
+        }
+        assert!(!needs_asio(PlayMode::Pcm) && !needs_asio(PlayMode::Dop));
+    }
+}
+
+/// A format whose reader panics, as symphonia's do on some malformed files
+/// (built on `DsdReader` only for its reader methods).
+#[cfg(test)]
+pub(crate) mod crasher {
+    use symphonia::core::errors::Result;
+    use symphonia::core::formats::probe::{ProbeDataMatchSpec, ProbeFormatData, ProbeableFormat, Score, Scoreable};
+    use symphonia::core::formats::{FormatInfo, FormatOptions, FormatReader};
+    use symphonia::core::io::{MediaSourceStream, ScopedStream};
+
+    pub(crate) const FILE: &[u8] = b"KEETCRSH and nothing else of use, long enough for the probe to look at";
+
+    /// Never made: the probe panics first.
+    pub struct Crasher<'s>(#[allow(dead_code)] super::DsdReader<'s>);
+    super::delegate_reader!(Crasher);
+
+    const INFO: FormatInfo = FormatInfo {
+        format: symphonia::core::formats::FormatId::new(symphonia::core::common::FourCc::new(*b"crsh")),
+        short_name: "crsh",
+        long_name: "a crashing reader",
+    };
+
+    impl Scoreable for Crasher<'_> {
+        fn score(_src: ScopedStream<&mut MediaSourceStream<'_>>) -> Result<Score> {
+            Ok(Score::Supported(255))
+        }
+    }
+
+    impl ProbeableFormat<'_> for Crasher<'_> {
+        fn try_probe_new(_mss: MediaSourceStream<'_>, _opts: FormatOptions) -> Result<Box<dyn FormatReader + '_>> {
+            panic!("malformed")
+        }
+
+        fn probe_data() -> &'static [ProbeFormatData] {
+            &[ProbeFormatData {
+                spec: ProbeDataMatchSpec { extensions: &[], mime_types: &[], markers: &[b"KEETCRSH"] },
+                info: INFO,
+            }]
+        }
     }
 }

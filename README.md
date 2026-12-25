@@ -7,7 +7,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Switchable themes**: Three UI themes — **Classic** (the terminal's own colours, or truecolor ones of your choice), **Minimal** (warm-cyan editorial), **Hi-Fi** (an amber hi-fi stack: transport, peak meters, graphic EQ and tape-deck library, one unit above the other) — cycled at runtime with `T`, with a launch default via `--theme` or `~/.config/keet/config.json`. Every screen (Player, Library, Lyrics, EQ) is themed
 - **Multi-format support**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF — decoded by symphonia 0.6 with SIMD enabled — and DSD (DSF, DFF)
 - **DSD**: native in exclusive mode, bit-perfect — on Linux in ALSA's own DSD formats when the DAC's driver offers them (no setup), on Windows through the DAC's ASIO driver (`asio_devices`), else over DoP for a DAC you name in `config.json` `dop_devices` (or `--dop` for one run); everywhere else converted to PCM (`dsd_filter`, `dsd_pcm_rate`, `dsd_gain_db`), gapless across tracks
-- **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
+- **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). On Linux, name the card itself to get discrete surround (`--device hw:…`, see `--list-devices`): PipeWire and PulseAudio do not say how many speakers they play to, so through them surround is downmixed. The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
 - **Low CPU usage**: <0.5% total system CPU (release mode)
 - **64-bit filter math**: EQ and crossfeed biquads run in f64 internally. f32 coefficients disintegrate at low centre frequencies — a 20 Hz Q=10 +12 dB band at 192 kHz lands at +2.4 dB in f32 and +12.0 dB in f64
 - **Synced lyrics**: `.lrc` files beside the tracks, embedded lyrics, and automatic fetching from LRCLIB (~3M songs, optionally saved beside the track), with an adjustable sync offset kept per track
@@ -15,14 +15,14 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Audio effects**: Reverb, chorus, delay with built-in environment presets + custom JSON presets
 - **Gapless playback**: Sample-accurate track transitions with continuous audio stream
 - **ReplayGain**: Loudness normalization with peak-based clipping prevention (`--rg-mode track|album|off`)
-- **Crossfade**: Smooth equal-power crossfade between tracks (`--crossfade`)
+- **Crossfade**: Smooth equal-power crossfade between tracks, up to 30 seconds (`--crossfade`)
 - **Pre/post-fader metering**: Toggle between raw signal and volume-adjusted visualization
 - **Media controls**: AirPods stalk controls, Bluetooth headphone buttons, keyboard media keys, OS seek bar / skip-by seeking, and the album art in the OS's now-playing widget (macOS/Windows/Linux)
 - **Real-time visualizations**: VU meter, horizontal/vertical spectrum, oscilloscope, lissajous (vector scope), polar spectrum (each channel's bands round a circle), spectrogram, a high-resolution pixel-image analysis spectrogram (Kitty graphics / Sixel), a galaxy that moves with the music, and cymatics (Chladni sand patterns of the dominant frequency) — toggleable bars/dots styles
-- **Album cover art**: Auto-decoded from embedded tags or sidecar files; rendered via Kitty / iTerm2 / Sixel graphics protocols, with truecolor half-block fallback (used automatically for WezTerm on Windows, where ConPTY drops Kitty graphics)
+- **Album cover art**: Auto-decoded from embedded tags or sidecar files. For a track with neither, Keet asks Apple's iTunes Search API, which receives the artist and album names (`--no-cover` turns covers off, this lookup included). Rendered via Kitty / iTerm2 / Sixel graphics protocols, with truecolor half-block fallback (used automatically for WezTerm on Windows, where ConPTY drops Kitty graphics)
 - **Metadata display**: Reads artist/title/album/track number from ID3, Vorbis, and MP4 tags
 - **Format-colored icons**: File type indicated by icon color (green=MP3, cyan=FLAC, yellow=WAV, etc.)
-- **Output device selection**: `--device` selects by name, `--list-devices` enumerates
+- **Output device selection**: `--device` selects by name, `--list-devices` enumerates. If the device you named is unplugged, Keet plays on the default output and goes back to it once it is there again
 - **Exclusive mode**: Per-track sample rate matching and bit-perfect playback on macOS (hog mode), Linux (ALSA `hw:`) and Windows (WASAPI exclusive or ASIO) (`--exclusive`; see [Exclusive Mode, DoP and ASIO](#exclusive-mode-dop-and-asio))
 - **Headphone crossfeed**: Meier-style frequency-dependent crossfeed — three built-in presets plus custom JSON presets controlling level, corner frequency and interaural delay
 - **Balance control**: Stereo balance with `[`/`]` keys (5% steps, -100 to +100)
@@ -34,7 +34,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Music servers**: plays a Subsonic / OpenSubsonic server (Navidrome, Gonic, Airsonic, Ampache …) or one of its playlists as a source, with the same gapless playback, DSP chain and bit-perfect output as local files; covers and play counts come from the server (see [Music Servers](#music-servers-subsonic))
 - **Library browser**: The library (`L`) has a flat track list *and* an artist → album → track **tree** (`Tab` to switch) with live filtering (`/`), play-node (`Enter` plays a track / album / artist), and remove; folder sources auto-sort into artist → album order once tags load (when not shuffling; files you list keep your order)
 - **Playlist features**: Shuffle (toggling off restores the previous order — M3U order survives), repeat (all/one), recursive folder scanning, playlist view with search/sort/track durations/album column, page navigation (Home/End/PgUp/PgDn + vim `g`/`G`/Ctrl+U/D), tag-based sort (artist → album → disc → track), play queue (enqueue tracks after current), M3U import/export, folder rescan, multiple source paths with deduplication
-- **Resume playback**: Save and restore last session (track, position, volume, EQ — including an edited Custom parametric EQ, effects, crossfeed, balance, theme, device, exclusive) automatically
+- **Resume playback**: Save and restore last session (track, position, volume, EQ — including an edited Custom parametric EQ, effects, crossfeed, balance, theme, device, exclusive) automatically: at every track, every 30 seconds while playing, on quitting and when the window is closed
 - **HQ resampler mode**: Optional `--quality` flag for audiophile-grade resampling
 - **Resilient playback**: Skips missing/corrupt files with a status message, recovers from device disconnection (including USB DAC unplug)
 - **Mouse support**: Click or drag the progress bar to seek, click rows, key hints, tabs, EQ bands and presets, double-click to play, click / right-click the visualization to switch it, scroll with the wheel (`M` toggles it)
@@ -332,7 +332,7 @@ Set a launch default in priority order — `--theme` flag → config file → la
 keet ~/Music --theme hifi          # this launch only
 ```
 
-For a *persistent* default that applies on every launch (including with explicit paths), create `~/.config/keet/config.json` (`%APPDATA%\keet\config.json` on Windows). Every key is optional and applies on top of the resumed session (an explicit CLI flag still wins):
+For a *persistent* default that applies on every launch (including with explicit paths), create `~/.config/keet/config.json` (`%APPDATA%\keet\config.json` on Windows). Every key is optional and applies on top of the resumed session (an explicit CLI flag still wins). One exception: a session that ended on a **Custom** EQ keeps it, and `eq` is ignored until you pick a preset again:
 
 ```json
 {
@@ -355,13 +355,13 @@ For a *persistent* default that applies on every launch (including with explicit
 | `sixel_cell` | your terminal's cell size in pixels, `[width, height]`, for Sixel images (the analysis spectrogram, the cover). Keet never asks the terminal, so it assumes `[10, 20]` in Windows Terminal (which scales Sixel to its font) and `[8, 16]` elsewhere; set this when an image fills only part of its space. Never set it larger than the real cell: an image taller than its space makes the screen scroll on every frame |
 | `docked` | the panels docked into the player at startup: a list of `playlist` and/or `lyrics` (each shows only where the window has room for it; Hi-Fi docks the library by itself anyway) |
 | `rg_mode` | `track` \| `album` \| `off` |
-| `eq` | any preset name (built-in or custom) |
+| `eq` | any preset name (built-in or custom). A Custom EQ saved with the session wins over it |
 | `crossfeed` | `off` \| `light` \| `medium` \| `strong` \| any custom preset name |
 | `classic_use_truecolor` | `false` (default: Classic uses the terminal's ANSI green / yellow / red, which follow its colour scheme) \| `true` (use `classic_colors`) |
 | `classic_colors` | `{"highlight": "#7DD3B8", "warning": "#E9B65C", "error": "#F07A78"}` — any left out keep these defaults |
 | `save_lyrics_lrc` | `false` (default) \| `true`: save synced lyrics found on LRCLIB as a `.lrc` beside the track (`song.flac` → `song.lrc`), for other players too; never over a file already there |
 | `dop_devices` | the devices that take DSD over DoP, e.g. `["FIIO KA17"]` (matched like `--device`). In exclusive mode a DSD track on one of them plays natively, bit-perfect; anywhere else it is converted. No system reports DoP support, so Keet only sends it where you say |
-| `asio_devices` | Windows: the devices exclusive mode plays through their ASIO driver, e.g. `["FIIO KA17"]` (matched like `--device`; the installed driver is then found by name), or `--asio` for one run. ASIO switches rates on drivers that lock WASAPI exclusive to one, and plays DSD natively where the driver offers it. A driver that is missing or refuses falls back to WASAPI exclusive, with a notice |
+| `asio_devices` | Windows: the devices exclusive mode plays through their ASIO driver, e.g. `["FIIO KA17"]` (matched like `--device`; the installed driver whose name has the most words in common with it is used), or `--asio` for one run. ASIO switches rates on drivers that lock WASAPI exclusive to one, and plays DSD natively where the driver offers it. A driver that is missing or refuses falls back to WASAPI exclusive, with a notice |
 | `dsd_filter` | `precise` (default: flat to 20 kHz within ±0.01 dB, ≥ 140 dB rejection) \| `minimum` (the same, minimum phase: no pre-ringing) \| `standard` (one Kaiser halfband at every stage: about 120 dB, and three times the work) — for converted DSD |
 | `dsd_pcm_rate` | `88.2` (default) \| `176.4` \| `352.8` (kHz; 96/192/384 for 48 kHz-family DSD) — the rate converted DSD plays at |
 | `dsd_gain_db` | `0` (default) to `6`, in 0.5 dB steps — converted DSD's reference level is about −6 dBFS; overs go to the limiter |
@@ -528,7 +528,7 @@ Custom presets appear alongside the built-ins when cycling with `C`.
 
 ## Crossfade
 
-Use `--crossfade <seconds>` (or `-x`) to enable smooth crossfade between tracks:
+Use `--crossfade <seconds>` (or `-x`), a whole number from 0 to 30, to enable smooth crossfade between tracks:
 
 ```bash
 cargo run --release -- ~/Music/ --crossfade 3
@@ -711,7 +711,7 @@ Options:
   --quality, -q     HQ resampler (higher CPU, inaudible difference)
   --eq, -e <name>   Start with EQ preset by name or JSON file path
   --fx <name>       Start with effects preset by name or JSON file path
-  --crossfade, -x <secs>  Crossfade duration between tracks (0 = disabled)
+  --crossfade, -x <secs>  Crossfade duration between tracks (0-30, 0 = disabled)
   --rg-mode <mode>  ReplayGain mode: track (default), album, or off
   --device <name>   Select output device by name (substring match)
   --list-devices    List available output devices and exit
@@ -719,7 +719,7 @@ Options:
   --exclusive       Exclusive mode: per-track rate matching, bit-perfect output
   --dop             With --exclusive: this DAC takes DSD over DoP (this run only)
   --asio            With --exclusive: play through the device's ASIO driver (Windows, this run only)
-  --no-cover        Disable album cover display
+  --no-cover        Disable album cover display (and the iTunes lookup)
   --theme <name>    UI theme: classic (default), minimal, hifi
   --help, -h        Show the help (options and keys)
   --version, -V     Show the version

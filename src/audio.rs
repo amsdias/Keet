@@ -173,6 +173,20 @@ fn pick_device_id<T: Copy>(devices: &[(T, String)], wanted: &str) -> Option<T> {
         .map(|&(id, _)| id)
 }
 
+/// What the file says its audio is.
+fn file_params(path: &std::path::Path, ext: Option<&str>) -> Option<symphonia::core::codecs::audio::AudioCodecParameters> {
+    let file = File::open(path).ok()?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext {
+        hint.with_extension(ext);
+    }
+    let meta = MetadataOptions::default().limit_visual_bytes(symphonia::core::common::Limit::Maximum(0));
+    let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta).ok()?;
+    let track = format.default_track(symphonia::core::formats::TrackType::Audio)?;
+    track.codec_params.as_ref()?.audio().cloned()
+}
+
 /// The rate a track opens the output at, and how it plays: a PCM file at its
 /// own rate; a DSD file as `dsd::choose` decides for the device in use (the
 /// rate it is PLAYED at, never its 2.8 MHz).
@@ -183,19 +197,11 @@ pub fn track_playback(state: &PlayerState, track: &crate::track::Track) -> Optio
         // its format comes from the server's listing.
         crate::track::Track::Remote(r) => return Some(remote_playback(state, r)),
     };
-    let file = File::open(path).ok()?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
-    let mut hint = Hint::new();
-    if let Some(ext) = track.ext_hint() {
-        hint.with_extension(ext);
-    }
-    let meta = MetadataOptions::default().limit_visual_bytes(symphonia::core::common::Limit::Maximum(0));
-    let format = crate::codecs::probe().probe(&hint, mss, FormatOptions::default(), meta).ok()?;
-    let track = format.default_track(symphonia::core::formats::TrackType::Audio)?;
-    let p = track.codec_params.as_ref()?.audio()?;
+    // On a thread of its own: symphonia can panic on a malformed file, and a
+    // panic on main's ends Keet. The producer says what is wrong with it.
+    let p = std::thread::scope(|s| s.spawn(|| file_params(path, track.ext_hint())).join()).ok()??;
     let rate = p.sample_rate?;
     let channels = p.channels.as_ref().map_or(2, |c| c.count());
-    // The ring's width: the file's own channels when the device takes them.
     // The ring's layout: the file's own channels when the device takes them.
     let layout = ring_layout(state, crate::channels::file_positions(p.channels.as_ref(), channels));
     if p.codec != crate::dsd::CODEC_DSD {
@@ -222,9 +228,31 @@ pub fn track_playback(state: &PlayerState, track: &crate::track::Track) -> Optio
 fn ring_layout(state: &PlayerState, positions: Vec<crate::channels::Pos>) -> Vec<crate::channels::Pos> {
     let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
     // ASIO plays stereo (its first two outputs).
-    let device_channels = if state.asio_device.load(Ordering::Relaxed) { 2 } else { state.device_channels.load(Ordering::Relaxed) };
+    let device_channels = if state.asio_device.load(Ordering::Relaxed) {
+        2
+    } else {
+        open_width(state, &positions, state.device_channels.load(Ordering::Relaxed))
+    };
     let width = crate::channels::width_for(&positions, device_channels, &order, state.downmix.load(Ordering::Relaxed));
     if width > 2 { positions } else { crate::channels::STEREO.to_vec() }
+}
+
+/// How many channels to open the device with for a file with `positions`: the
+/// fewest its ALSA device lists that have a place for every one
+/// (`device_widths`), else the device's own count.
+fn open_width(state: &PlayerState, positions: &[crate::channels::Pos], device_channels: usize) -> usize {
+    let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
+    let widths = state.device_widths.lock().map(|w| w.clone()).unwrap_or_default();
+    widths
+        .into_iter()
+        .filter(|&w| positions.len() > 2 && crate::channels::route(positions, &order, w).is_some())
+        .min()
+        .unwrap_or(device_channels)
+}
+
+/// The channel count to open the stream with, for the ring as it is set.
+pub fn open_channels(state: &PlayerState, device_channels: u16) -> u16 {
+    open_width(state, &state.ring_layout(), usize::from(device_channels)) as u16
 }
 
 /// How a server's song plays, from what its listing says (OpenSubsonic
@@ -419,19 +447,52 @@ pub fn list_output_devices(host: &cpal::Host, verbose: bool) {
 /// name, e.g. `hw:CARD=0,DEV=0` — several PCMs of one card share its friendly
 /// name, so the id is the unambiguous handle), then a case-insensitive
 /// substring of the name.
-pub fn find_device_by_name(host: &cpal::Host, name: &str) -> Option<cpal::Device> {
+///
+/// `last`: the key (`device_key`) of the device last played on, which comes
+/// first while it answers to the name (two of one model share it).
+pub fn find_device_by_name(host: &cpal::Host, name: &str, last: Option<&str>) -> Option<cpal::Device> {
     let devices: Vec<cpal::Device> = host.output_devices().ok()?.collect();
-    if let Some(d) = devices.iter().find(|d| d.id().is_ok_and(|i| i.id() == name)) {
-        return Some(d.clone());
+    let known: Vec<KnownDevice> = devices.iter().map(KnownDevice::of).collect();
+    pick_named(&known, name, last).map(|i| devices[i].clone())
+}
+
+/// Whether `device` is one `--device` could mean by `wanted`.
+pub fn is_named(device: &cpal::Device, wanted: &str) -> bool {
+    KnownDevice::of(device).is_named(wanted)
+}
+
+/// What `pick_named` knows of a device.
+struct KnownDevice {
+    id: String,
+    key: String,
+    name: String,
+}
+
+impl KnownDevice {
+    fn of(d: &cpal::Device) -> Self {
+        KnownDevice {
+            id: d.id().map(|i| i.id().to_string()).unwrap_or_default(),
+            key: device_key(d).unwrap_or_default(),
+            name: d.description().map(|d| d.name().to_string()).unwrap_or_default(),
+        }
+    }
+
+    fn is_named(&self, wanted: &str) -> bool {
+        self.id == wanted || pick_device_id(&[((), self.name.clone())], wanted).is_some()
+    }
+}
+
+fn pick_named(devices: &[KnownDevice], wanted: &str, last: Option<&str>) -> Option<usize> {
+    if let Some(i) = devices.iter().position(|d| Some(d.key.as_str()) == last && d.is_named(wanted)) {
+        return Some(i);
+    }
+    if let Some(i) = devices.iter().position(|d| d.id == wanted) {
+        return Some(i);
     }
     // Then by name, exact before substring (see pick_device_id): taking the
     // first substring hit let "Speakers" pick "External Speakers".
-    let named: Vec<(usize, String)> = devices
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| d.description().ok().map(|desc| (i, desc.name().to_string())))
-        .collect();
-    pick_device_id(&named, name).map(|i| devices[i].clone())
+    let named: Vec<(usize, String)> = devices.iter().enumerate().map(|(i, d)| (i, d.name.clone())).collect();
+    pick_device_id(&named, wanted)
 }
 
 /// Query the maximum sample rate supported by a device
@@ -699,53 +760,56 @@ mod macos_audio {
         (status == 0 && pid >= 0).then_some(pid)
     }
 
-    pub fn set_hog_mode(device_id: u32) -> Result<(), String> {
+    /// Hand the device to this process, or give it back: writing the property
+    /// TOGGLES, whatever the value written (taken twice, it was free again),
+    /// and CoreAudio writes the new owner back into it. Returns the status.
+    fn toggle_hog_mode(device_id: u32) -> i32 {
+        let address = AudioObjectPropertyAddress {
+            mSelector: kAudioDevicePropertyHogMode,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain,
+        };
+        let mut pid = std::process::id() as i32;
         unsafe {
-            let address = AudioObjectPropertyAddress {
-                mSelector: kAudioDevicePropertyHogMode,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain,
-            };
-
-            if !hog_mode_settable(device_id) {
-                return Err("the device does not allow exclusive (hog) mode".to_string());
-            }
-
-            let pid = std::process::id() as i32;
-            let status = AudioObjectSetPropertyData(
+            AudioObjectSetPropertyData(
                 device_id, &address, 0, std::ptr::null(),
                 std::mem::size_of::<i32>() as u32,
-                &pid as *const i32 as *const c_void,
-            );
-            if status != 0 {
-                let code_bytes = status.to_be_bytes();
-                let fourcc: String = code_bytes.iter()
-                    .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
-                    .collect();
-                return Err(format!("CoreAudio error '{}' ({})", fourcc, status));
-            }
-            // Confirm it took: a success status is not proof, and "exclusive
-            // mode is on" must mean this process really owns the device.
-            match hog_owner(device_id) {
-                Some(owner) if owner == pid => Ok(()),
-                other => Err(format!("hog mode not granted (owner: {other:?})")),
-            }
+                &mut pid as *mut i32 as *const c_void,
+            )
+        }
+    }
+
+    fn hog_is_ours(device_id: u32) -> bool {
+        hog_owner(device_id) == Some(std::process::id() as i32)
+    }
+
+    pub fn set_hog_mode(device_id: u32) -> Result<(), String> {
+        if hog_is_ours(device_id) {
+            return Ok(());
+        }
+        if !hog_mode_settable(device_id) {
+            return Err("the device does not allow exclusive (hog) mode".to_string());
+        }
+        let status = toggle_hog_mode(device_id);
+        if status != 0 {
+            let code_bytes = status.to_be_bytes();
+            let fourcc: String = code_bytes.iter()
+                .map(|&b| if b.is_ascii_graphic() { b as char } else { '?' })
+                .collect();
+            return Err(format!("CoreAudio error '{}' ({})", fourcc, status));
+        }
+        // Confirm it took: a success status is not proof, and "exclusive
+        // mode is on" must mean this process really owns the device.
+        if hog_is_ours(device_id) {
+            Ok(())
+        } else {
+            Err(format!("hog mode not granted (owner: {:?})", hog_owner(device_id)))
         }
     }
 
     pub fn release_hog_mode(device_id: u32) {
-        unsafe {
-            let address = AudioObjectPropertyAddress {
-                mSelector: kAudioDevicePropertyHogMode,
-                mScope: kAudioObjectPropertyScopeGlobal,
-                mElement: kAudioObjectPropertyElementMain,
-            };
-            let pid: i32 = -1;
-            let _ = AudioObjectSetPropertyData(
-                device_id, &address, 0, std::ptr::null(),
-                std::mem::size_of::<i32>() as u32,
-                &pid as *const i32 as *const c_void,
-            );
+        if hog_is_ours(device_id) {
+            let _ = toggle_hog_mode(device_id);
         }
     }
 
@@ -910,8 +974,9 @@ pub fn probe_exclusive(device: &cpal::Device, state: &PlayerState) -> Option<Str
     note
 }
 
-/// Note the output device's channel count and speaker order, before an
-/// open: they decide whether a multichannel file plays discrete
+/// Note the output device's channel counts and speaker order, before an
+/// open (and with no stream of ours on it: a raw ALSA device opens once):
+/// they decide whether a multichannel file plays discrete
 /// (`track_playback`) and how the callback routes it.
 pub fn note_device_layout(state: &PlayerState, device: &cpal::Device, channels: u16) {
     state.device_channels.store(usize::from(channels), Ordering::Relaxed);
@@ -927,6 +992,20 @@ pub fn note_device_layout(state: &PlayerState, device: &cpal::Device, channels: 
     };
     if let Ok(mut o) = state.device_order.lock() {
         *o = order;
+    }
+    // cpal's default for an ALSA device is stereo whenever it offers that,
+    // so a receiver's other counts are read from its list — of a card's own
+    // PCM only: a sound-server route (`default`) or a plug takes any count
+    // and says nothing of the speakers behind it.
+    let own = cfg!(target_os = "linux") && device.id().is_ok_and(|i| i.id().starts_with("hw:") || i.id().starts_with("hdmi:"));
+    let mut widths: Vec<usize> = Vec::new();
+    if own {
+        widths.extend(device.supported_output_configs().into_iter().flatten().map(|c| usize::from(c.channels())).filter(|&c| c > 2));
+        widths.sort_unstable();
+        widths.dedup();
+    }
+    if let Ok(mut w) = state.device_widths.lock() {
+        *w = widths;
     }
 }
 
@@ -1169,11 +1248,22 @@ pub fn prepare_exclusive_device(host: &cpal::Host, device: &cpal::Device) -> Res
     Err("exclusive mode is not available on this platform yet".into())
 }
 
-/// Sample format (and the bits it carries exactly) to open the stream with.
-/// Float everywhere, except Linux exclusive mode, where a raw `hw:` device
-/// takes an integer format as-is. (bits 0 = not applicable / unknown.)
-pub fn output_format(device: &cpal::Device, rate: u32, channels: u16, exclusive: bool) -> (cpal::SampleFormat, u32) {
-    if !(exclusive && cfg!(target_os = "linux")) {
+/// Sample format (and the bits it carries exactly; 0 = not applicable /
+/// unknown) for an ALSA device: a raw one's most precise, float for one that
+/// takes it (a mixer), else its most precise too (`front:`, `hdmi:` reach the
+/// card with no conversion, and many cards take no float).
+fn pick_output_format(ranges: &[FormatRange], rate: u32, channels: u16, raw: bool) -> (cpal::SampleFormat, u32) {
+    let float = |r: &FormatRange| r.format == cpal::SampleFormat::F32 && r.channels == channels && (r.min..=r.max).contains(&rate);
+    if !raw && ranges.iter().any(float) {
+        return (cpal::SampleFormat::F32, 0);
+    }
+    choose_output_format(ranges, rate, channels).unwrap_or((cpal::SampleFormat::F32, 0))
+}
+
+/// The format to open the stream with: float everywhere but on Linux
+/// (`pick_output_format`), exclusive or not.
+pub fn output_format(device: &cpal::Device, rate: u32, channels: u16) -> (cpal::SampleFormat, u32) {
+    if !cfg!(target_os = "linux") {
         return (cpal::SampleFormat::F32, 0);
     }
     let ranges: Vec<FormatRange> = device
@@ -1188,11 +1278,65 @@ pub fn output_format(device: &cpal::Device, rate: u32, channels: u16, exclusive:
             .collect()
         })
         .unwrap_or_default();
-    choose_output_format(&ranges, rate, channels).unwrap_or((cpal::SampleFormat::F32, 0))
+    pick_output_format(&ranges, rate, channels, device.id().is_ok_and(|i| i.id().starts_with("hw:")))
 }
 
-/// A device held by another program, reported by an output Keet opens itself
-/// (WASAPI exclusive: AUDCLNT_E_DEVICE_IN_USE).
+/// Whether an ALSA device opens a card itself (`hw:`, `plughw:`, `front:` …)
+/// instead of going through the sound server. Never on other platforms.
+pub fn names_card(device: &cpal::Device) -> bool {
+    cfg!(target_os = "linux") && device.id().is_ok_and(|i| hw_pcm_id_for(i.id()).is_some())
+}
+
+/// Whether another program keeps `device` from opening now. Asked before
+/// playback goes to a card that is listed: a busy one is listed as well. Not
+/// by its holder alone: a PCM that mixes (`sysdefault:` through dmix) opens
+/// beside another program's. Linux only; elsewhere the open itself says so.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn held_elsewhere(device: &cpal::Device) -> bool {
+    #[cfg(target_os = "linux")]
+    let held = device.id().ok().and_then(|i| hw_pcm_id_for(i.id())).is_some_and(|hw| crate::reserve::held_by_another(&hw))
+        && device.default_output_config().is_err();
+    #[cfg(not(target_os = "linux"))]
+    let held = false;
+    held
+}
+
+/// Send alsa-lib's own error messages to the trace. It prints them to
+/// stderr, over the screen, for every PCM that does not open.
+#[cfg(target_os = "linux")]
+pub fn trace_alsa_messages() {
+    use std::ffi::{c_char, c_int, CStr};
+    /// alsa-lib's type is variadic (printf arguments after `fmt`). Declared
+    /// with the first of them: Rust cannot define a variadic function, and on
+    /// Linux's x86-64 and arm64 it arrives like a named one.
+    type Handler = unsafe extern "C" fn(*const c_char, c_int, *const c_char, c_int, *const c_char, *const c_char);
+    unsafe extern "C" {
+        fn snd_lib_error_set_handler(handler: Option<Handler>) -> c_int;
+    }
+    unsafe extern "C" fn handler(_: *const c_char, _: c_int, function: *const c_char, _: c_int, fmt: *const c_char, arg: *const c_char) {
+        if !crate::trace::on() || fmt.is_null() {
+            return;
+        }
+        let text = |p: *const c_char| if p.is_null() { "?".into() } else { unsafe { CStr::from_ptr(p) }.to_string_lossy() };
+        // Newer versions (seen: 1.2.16) format the message first and pass it
+        // as "%s". Any other format is shown as it is, its arguments unread.
+        let msg = if unsafe { CStr::from_ptr(fmt) } == c"%s" { text(arg) } else { text(fmt) };
+        crate::trace::trace!("alsa: {}: {}", text(function), msg.trim_end());
+    }
+    unsafe { snd_lib_error_set_handler(Some(handler)) };
+}
+
+/// The device shared mode plays on once the one asked for was refused: the
+/// one `selected`, not the raw `hw:` PCM exclusive mode made of it, which is
+/// as busy shared. One that names a card gives way to the default output
+/// (the card is what was refused).
+pub fn shared_instead(host: &cpal::Host, selected: &cpal::Device) -> cpal::Device {
+    let default = if names_card(selected) { host.default_output_device() } else { None };
+    default.unwrap_or_else(|| selected.clone())
+}
+
+/// A device held by another program: from an output Keet opens itself (WASAPI
+/// exclusive: AUDCLNT_E_DEVICE_IN_USE), or in `rebuild_stream`'s plain words.
 #[derive(Debug)]
 pub struct DeviceBusyError(pub String);
 
@@ -1720,6 +1864,13 @@ impl OutputSample for i32 {
     }
 }
 
+/// A full-scale i32 sample as 16 bits, rounded (exact for 16-bit sources,
+/// whose low 16 bits are 0): WASAPI exclusive and ASIO.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn round_to_i16(s: i32) -> i16 {
+    (s.saturating_add(0x8000) >> 16) as i16
+}
+
 /// Pack full-scale i32 samples (from `OutputRenderer::render::<i32>`) into a
 /// device buffer laid out as `store` bits per sample, `valid` of them used —
 /// the WASAPI exclusive layouts: 32/32, 24-in-32 (left-justified, unused low
@@ -1745,10 +1896,8 @@ pub(crate) fn pack_samples(samples: &[i32], store: u16, valid: u16, out: &mut [u
             }
         }
         _ => {
-            // 16-bit: round (exact for 16-bit sources, whose low 16 bits are 0).
             for (s, o) in samples.iter().zip(out.as_chunks_mut::<2>().0) {
-                let v = ((*s as i64 + 0x8000) >> 16).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
-                *o = v.to_le_bytes();
+                *o = round_to_i16(*s).to_le_bytes();
             }
         }
     }
@@ -1780,6 +1929,8 @@ pub(crate) struct OutputRenderer {
     /// per device channel, the ring channel that feeds it (None = silent),
     /// and each ring channel's share of the visualizations' stereo.
     wide: Option<Wide>,
+    /// The volume as it is heard, 0 in a pause.
+    level: crate::fade::Ramp,
 }
 
 /// Most channels a wide ring frame can have (a frame is gathered on the stack).
@@ -1806,6 +1957,13 @@ fn dop_sample(word: u32) -> f32 {
     ((word << 8) as i32 >> 8) as f32 / 8_388_608.0
 }
 
+/// Empty the ring without playing it.
+fn discard_all(consumer: &mut rtrb::Consumer<f32>) {
+    if let Ok(chunk) = consumer.read_chunk(consumer.slots()) {
+        chunk.commit_all();
+    }
+}
+
 impl OutputRenderer {
     pub(crate) fn new(
         consumer: Consumer<f32>,
@@ -1825,7 +1983,19 @@ impl OutputRenderer {
                 .unwrap_or_else(|| (0..channels).map(|d| (d < layout.len()).then_some(d)).collect());
             Wide { ring_ch: layout.len(), route, weights: layout.iter().map(|p| p.stereo_weights()).collect() }
         });
-        Self { consumer, viz_producer, state, channels, scratch: vec![0.0; RENDER_SCRATCH], dop, native, marker_odd: false, wide }
+        Self { consumer, viz_producer, state, channels, scratch: vec![0.0; RENDER_SCRATCH], dop, native, marker_odd: false, wide, level: Default::default() }
+    }
+
+    /// How many of `frames` queued frames to play, with `level` heading for
+    /// the volume, or for silence: a pause plays on until it is there.
+    fn frames_to_play(&mut self, frames: usize) -> usize {
+        let held = self.state.output_held();
+        let rate = self.state.output_rate.load(Ordering::Relaxed) as f32;
+        self.level.aim(if held { 0.0 } else { self.state.volume_gain() }, rate);
+        if frames == 0 {
+            self.level.cut();
+        }
+        if held { frames.min(self.level.left) } else { frames }
     }
 
     pub(crate) fn render_f32(&mut self, data: &mut [f32]) {
@@ -1838,17 +2008,10 @@ impl OutputRenderer {
             return self.render_wide(data);
         }
         let channels = self.channels;
-        let paused = self.state.output_held();
 
         // Check if seek happened - drain buffer immediately for instant response
-        if self.state.take_drain_request() {
-            // Drain all buffered samples instantly
-            let to_drain = self.consumer.slots();
-            if to_drain > 0 {
-                if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
-                    chunk.commit_all(); // Discard without processing
-                }
-            }
+        if self.state.take_drain_request(|| discard_all(&mut self.consumer)) {
+            self.level.cut();
             data.fill(0.0);
             return;
         }
@@ -1859,26 +2022,19 @@ impl OutputRenderer {
         // Update buffer level so main thread can detect track end
         self.state.buffer_level.store(available, Ordering::Relaxed);
 
-        if paused || available == 0 {
-            // Output silence
-            data.fill(0.0);
-            return;
-        }
-
         // Ring buffer always contains stereo (2ch) samples
-        // Guard: channels must be >= 1 to avoid division by zero
-        if channels == 0 {
+        let source_channels = 2usize; // Our ring buffer is always stereo
+        // (0 for a device without channels: silence)
+        let frames_needed = data.len().checked_div(channels).unwrap_or(0);
+        let samples_to_read = self.frames_to_play(frames_needed.min(available / source_channels)) * source_channels;
+        if samples_to_read == 0 {
             data.fill(0.0);
             return;
         }
-
-        let source_channels = 2usize; // Our ring buffer is always stereo
-        let frames_needed = data.len() / channels;
-        let samples_to_read = (frames_needed * source_channels).min(available);
 
         if let Ok(chunk) = self.consumer.read_chunk(samples_to_read) {
             let (first, second) = chunk.as_slices();
-            let gain = self.state.volume_gain();
+            let loudest = self.level.most();
 
             // Process both ring buffer slices sequentially (no heap allocation)
             // out_step: always need at least 2 free slots (L+R) even for mono downmix
@@ -1898,6 +2054,7 @@ impl OutputRenderer {
                 // Clamp post-gain to prevent DAC clipping. Producer only
                 // flags clipping (self.state.clipping) — can't scale there since
                 // volume may change between scan and this callback.
+                let gain = self.level.next();
                 let left = output_sample(slice[src_idx], gain);
                 let right = output_sample(slice[src_idx + 1], gain);
 
@@ -1925,7 +2082,7 @@ impl OutputRenderer {
 
             // What is playing now clips: the producer's own flag looks at audio
             // that plays seconds from now, at the volume of the moment it passed.
-            if gain > 1.0 && first.iter().chain(second).any(|s| s.abs() * gain > 1.0) {
+            if loudest > 1.0 && first.iter().chain(second).any(|s| s.abs() * loudest > 1.0) {
                 self.state.clipping.store(true, Ordering::Relaxed);
             }
 
@@ -1937,13 +2094,13 @@ impl OutputRenderer {
             let viz_samples = frames_written * 2; // stereo
             let pre_fader = self.state.is_pre_fader();
             if viz_samples > 0 {
-                if channels == 2 && !pre_fader && gain <= 1.0 && viz_samples <= data.len() {
+                if channels == 2 && !pre_fader && loudest <= 1.0 && viz_samples <= data.len() {
                     // Fast path: post-fader stereo bulk copy, nothing clipped
                     let _ = self.viz_producer.push_partial_slice(&data[..viz_samples]);
                 } else if self.viz_producer.slots() >= viz_samples {
                     if let Ok(mut vchunk) = self.viz_producer.write_chunk(viz_samples) {
                         let (vfirst, vsecond) = vchunk.as_mut_slices();
-                        let viz_gain = if pre_fader { 1.0 } else { gain };
+                        let viz_gain = if pre_fader { 1.0 } else { loudest };
                         let mut src = first.iter().chain(second);
                         let mut dst = vfirst.iter_mut().chain(vsecond);
                         for _ in 0..frames_written {
@@ -1972,31 +2129,23 @@ impl OutputRenderer {
     /// channels by position, volume and clamp as for stereo; the
     /// visualizations get its stereo downmix.
     fn render_wide(&mut self, data: &mut [f32]) {
-        let Some(w) = self.wide.as_ref() else { return };
+        let Some(rc) = self.wide.as_ref().map(|w| w.ring_ch) else { return };
         let ch = self.channels.max(1);
-        let rc = w.ring_ch;
-        if self.state.take_drain_request() {
-            let to_drain = self.consumer.slots();
-            if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
-                chunk.commit_all();
-            }
+        if self.state.take_drain_request(|| discard_all(&mut self.consumer)) {
+            self.level.cut();
             data.fill(0.0);
             return;
         }
         let available = self.consumer.slots();
         self.state.buffer_level.store(available, Ordering::Relaxed);
-        let frames = (data.len() / ch).min(available / rc);
-        if self.state.output_held() || frames == 0 {
-            data.fill(0.0);
-            return;
-        }
-        let Ok(chunk) = self.consumer.read_chunk(frames * rc) else {
+        let frames = self.frames_to_play((data.len() / ch).min(available / rc));
+        let (Some(w), Ok(chunk)) = (self.wide.as_ref(), self.consumer.read_chunk(frames * rc)) else {
             data.fill(0.0);
             return;
         };
         let (first, second) = chunk.as_slices();
-        let gain = self.state.volume_gain();
-        let viz_gain = if self.state.is_pre_fader() { 1.0 } else { gain };
+        let loudest = self.level.most();
+        let viz_gain = if self.state.is_pre_fader() { 1.0 } else { loudest };
         let viz = self.viz_producer.slots() >= frames * 2;
         let mut src = first.iter().chain(second);
         let mut frame = [0.0f32; MAX_RING_CHANNELS];
@@ -2005,6 +2154,7 @@ impl OutputRenderer {
             for s in &mut frame[..rc] {
                 *s = src.next().copied().unwrap_or(0.0);
             }
+            let gain = self.level.next();
             for (d, slot) in w.route.iter().enumerate().take(ch) {
                 data[f * ch + d] = slot.map_or(0.0, |i| output_sample(frame[i], gain));
             }
@@ -2032,12 +2182,7 @@ impl OutputRenderer {
         let ch = self.channels.max(1);
         let frames = data.len() / ch;
         let mut played = 0usize;
-        if self.state.take_drain_request() {
-            let to_drain = self.consumer.slots();
-            if let Ok(chunk) = self.consumer.read_chunk(to_drain) {
-                chunk.commit_all();
-            }
-        } else {
+        if !self.state.take_drain_request(|| discard_all(&mut self.consumer)) {
             let available = self.consumer.slots();
             self.state.buffer_level.store(available, Ordering::Relaxed);
             if !self.state.output_held() {
@@ -2557,9 +2702,79 @@ mod tests {
         assert_eq!(rate, crate::dsd::convert::pcm_rate_for(2_822_400, crate::dsd::decoder::pcm_settings().rate));
     }
 
+    /// A step in the level is a click: on quiet music a pause was one you
+    /// could hear. Settled, the output is the file's own samples again.
+    #[test]
+    fn pause_and_volume_move_without_a_step() {
+        for (layout, chans) in [(&crate::channels::STEREO[..], 2), (&crate::channels::STEREO[..], 1), (&FIVE_ONE[..], 6)] {
+            let st = Arc::new(PlayerState::new()); // 44.1 kHz
+            st.volume.store(100, Ordering::Relaxed);
+            st.set_ring(layout);
+            let sample = |f: u64| 0.5 + f as f32 * 1e-6; // says which frame it is
+            let (mut p, c) = rtrb::RingBuffer::<f32>::new(16_384 * layout.len());
+            for f in 0..16_384 {
+                (0..layout.len()).for_each(|_| p.push(sample(f)).unwrap());
+            }
+            let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
+            let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), chans);
+            let mut heard: Vec<f32> = Vec::new();
+            let mut play = |callbacks: usize| {
+                for _ in 0..callbacks {
+                    let mut out = vec![9.0f32; 128 * chans];
+                    r.render_f32(&mut out);
+                    heard.extend(out.chunks(chans).map(|f| f[0]));
+                }
+                (*heard.last().unwrap(), st.samples_played.load(Ordering::Relaxed))
+            };
+            assert_eq!(play(4), (sample(511), 512), "a stream starts at once, exactly");
+            st.toggle_pause();
+            let (level, stopped) = play(8);
+            assert_eq!(level, 0.0, "{chans} channels: paused");
+            assert!(stopped <= 512 + 441, "within 10 ms: {stopped}");
+            assert_eq!(play(4), (0.0, stopped), "the clock stands still");
+            st.toggle_pause();
+            assert_eq!(play(8), (sample(stopped + 1023), stopped + 1024), "on from where it was");
+            st.volume_down();
+            assert_eq!(play(8).0, sample(stopped + 2047) * 0.95);
+            st.volume_up();
+            assert_eq!(play(8).0, sample(stopped + 3071), "100% is the file again");
+            let step = heard.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+            assert!(step < 0.002, "{chans} channels: a step of {step}");
+        }
+    }
+
+    /// The fade is for music that was playing: what arrives in a pause waits.
+    #[test]
+    fn nothing_new_is_heard_in_a_pause() {
+        let st = Arc::new(PlayerState::new());
+        st.volume.store(100, Ordering::Relaxed);
+        let (mut p, c) = rtrb::RingBuffer::<f32>::new(4096);
+        let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
+        let mut r = OutputRenderer::new(c, vp, Arc::clone(&st), 2);
+        let mut out = [9.0f32; 128];
+        // Paused as the ring runs dry (a seek a moment before): then it fills.
+        p.push_entire_slice(&[0.5; 128]).unwrap();
+        r.render_f32(&mut out);
+        r.render_f32(&mut out);
+        st.toggle_pause();
+        p.push_entire_slice(&[0.5; 1024]).unwrap();
+        r.render_f32(&mut out);
+        assert_eq!((out, st.samples_played.load(Ordering::Relaxed)), ([0.0; 128], 64), "after an empty ring");
+        // A seek in the pause: the new place waits too, and fades in.
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        r.render_f32(&mut out);
+        p.push_entire_slice(&[0.5; 1024]).unwrap();
+        r.render_f32(&mut out);
+        assert_eq!((out, st.samples_played.load(Ordering::Relaxed)), ([0.0; 128], 64), "after a seek");
+        st.toggle_pause();
+        r.render_f32(&mut out);
+        assert!(out[0] < 0.01 && out[126] > out[0], "{} to {}", out[0], out[126]);
+    }
+
     #[test]
     fn a_held_output_counts_no_samples() {
         let st = Arc::new(PlayerState::new());
+        st.output_rate.store(100, Ordering::Relaxed); // fades of one frame
         st.volume.store(100, Ordering::Relaxed);
         let (mut p, c) = rtrb::RingBuffer::<f32>::new(64);
         let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
@@ -2780,6 +2995,7 @@ mod tests {
     fn the_output_callback_keeps_its_contract() {
         let setup = |chans: usize| {
             let st = Arc::new(PlayerState::new());
+            st.output_rate.store(100, Ordering::Relaxed); // fades of one frame
             st.volume.store(100, Ordering::Relaxed);
             let (mut p, c) = rtrb::RingBuffer::<f32>::new(64);
             let (vp, _vc) = rtrb::RingBuffer::<f32>::new(64);
@@ -2950,5 +3166,89 @@ mod tests {
         let mut many = [0u8; 9];
         pack_samples(&[1 << 8, 2 << 8, 3 << 8], 24, 24, &mut many);
         assert_eq!(many, [1, 0, 0, 2, 0, 0, 3, 0, 0]);
+    }
+
+    /// Taking hog mode twice keeps it and letting go twice does not take it
+    /// back: CoreAudio's property is a toggle. On an output that is not the
+    /// default, so nothing playing is interrupted.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[ignore = "requires audio hardware"]
+    fn hog_mode_is_held_and_released_not_toggled() {
+        use cpal::traits::HostTrait;
+        let default = macos_audio::get_default_device_id();
+        let id = cpal::default_host()
+            .output_devices()
+            .unwrap()
+            .filter_map(|d| coreaudio_device_id(&d))
+            .find(|&i| Some(i) != default && macos_audio::hog_mode_settable(i) && macos_audio::hog_owner(i).is_none())
+            .expect("an output that is not the default, free to hog");
+        let me = std::process::id() as i32;
+        macos_audio::set_hog_mode(id).expect("taken");
+        assert_eq!(macos_audio::hog_owner(id), Some(me));
+        let again = macos_audio::set_hog_mode(id);
+        let after_again = macos_audio::hog_owner(id);
+        macos_audio::release_hog_mode(id);
+        let after_release = macos_audio::hog_owner(id);
+        macos_audio::release_hog_mode(id);
+        let after_second = macos_audio::hog_owner(id);
+        if after_second == Some(me) {
+            macos_audio::release_hog_mode(id);
+        }
+        assert_eq!((again, after_again), (Ok(()), Some(me)), "asked for again, it stays ours");
+        assert_eq!((after_release, after_second), (None, None), "released twice, it stays free");
+    }
+
+    #[test]
+    fn a_lost_named_device_is_looked_for_where_it_was() {
+        let dev = |id: &str, name: &str| KnownDevice { id: id.into(), key: format!("k:{id}"), name: name.into() };
+        let all = [dev("spk", "Speakers"), dev("a", "USB DAC"), dev("b", "USB DAC")];
+        assert_eq!(pick_named(&all, "USB DAC", None), Some(1));
+        assert_eq!(pick_named(&all, "usb dac", Some("k:b")), Some(2), "the one it was playing on, not its twin");
+        assert_eq!(pick_named(&all, "USB", Some("k:b")), Some(2), "by part of the name too");
+        assert_eq!(pick_named(&all, "b", Some("k:b")), Some(2), "by its id");
+        assert_eq!(pick_named(&all, "USB DAC", Some("k:spk")), Some(1), "last on the default: not the one named");
+        assert_eq!(pick_named(&all[..2], "USB DAC", Some("k:b")), Some(1), "that one gone: the other one named so");
+        assert_eq!(pick_named(&all[..1], "USB DAC", Some("k:b")), None);
+    }
+
+    /// cpal's default for an ALSA device is stereo whenever it is offered, so
+    /// a 5.1 file on a receiver was folded to stereo.
+    #[test]
+    fn a_raw_alsa_device_opens_as_wide_as_the_file() {
+        use crate::channels::{DeviceOrder, Pos, STEREO};
+        let st = PlayerState::new();
+        *st.device_order.lock().unwrap() = DeviceOrder::Alsa;
+        st.device_channels.store(2, Ordering::Relaxed);
+        *st.device_widths.lock().unwrap() = vec![4, 6, 8];
+        assert_eq!(ring_layout(&st, FIVE_ONE.to_vec()), FIVE_ONE);
+        st.set_ring(&FIVE_ONE);
+        assert_eq!(open_channels(&st, 2), 6, "the fewest that hold it");
+        let five = [Pos::FL, Pos::FR, Pos::FC, Pos::BL, Pos::BR];
+        assert_eq!(ring_layout(&st, five.to_vec()), five);
+        st.set_ring(&five);
+        assert_eq!(open_channels(&st, 2), 6, "5.0 has its places in 5.1");
+        st.set_ring(&STEREO);
+        assert_eq!(open_channels(&st, 2), 2, "stereo opens as before");
+        st.downmix.store(true, Ordering::Relaxed);
+        assert_eq!(ring_layout(&st, FIVE_ONE.to_vec()), STEREO, "folded when asked to");
+        st.downmix.store(false, Ordering::Relaxed);
+        // The sound server's PCM takes any count and says nothing of the speakers.
+        st.device_widths.lock().unwrap().clear();
+        assert_eq!(ring_layout(&st, FIVE_ONE.to_vec()), STEREO);
+        assert_eq!(open_channels(&st, 8), 8);
+    }
+
+    #[test]
+    fn a_device_without_float_gets_a_format_it_lists() {
+        use cpal::SampleFormat as F;
+        let range = |format| FormatRange { format, channels: 2, min: 44_100, max: 192_000 };
+        let dac = [range(F::I16), range(F::I24)];
+        assert_eq!(pick_output_format(&dac, 48_000, 2, true), (F::I24, 24));
+        assert_eq!(pick_output_format(&dac, 48_000, 2, false), (F::I24, 24), "front: and hdmi: talk to the card too");
+        let both = [range(F::I32), range(F::F32)];
+        assert_eq!(pick_output_format(&both, 48_000, 2, true), (F::I32, 32), "raw: the most bits");
+        assert_eq!(pick_output_format(&both, 48_000, 2, false), (F::F32, 0), "a mixer takes float");
+        assert_eq!(pick_output_format(&[], 48_000, 2, false), (F::F32, 0), "nothing known: as everywhere");
     }
 }

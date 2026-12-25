@@ -153,6 +153,18 @@ pub fn find_tab(audio: &Path, title: Option<&str>, artist: Option<&str>) -> Opti
     }
     let artist = artist.map(norm).filter(|a| !a.is_empty());
     let both = format!("{}{title}", artist.as_deref().unwrap_or(""));
+    // Whether the title that ends `stem` starts a word there: "One" is no part
+    // of "Someone", and is one after a separator, a digit or a capital's start
+    // ("Metallica_-_One", "04One", "MetallicaOne").
+    let starts_word = |stem: &str| {
+        let mut left = title.chars().count();
+        let mut chars = stem.chars().rev();
+        let first = chars.by_ref().find(|c| {
+            left -= if c.is_alphanumeric() { c.to_lowercase().count().min(left) } else { 0 };
+            left == 0
+        });
+        chars.next().is_none_or(|before| !before.is_alphabetic() || (before.is_lowercase() && first.is_some_and(char::is_uppercase)))
+    };
     // Ranked: the stem is the title (or artist + title), ends with it, or merely contains it.
     let mut hits: Vec<(u8, bool, usize, PathBuf)> = std::fs::read_dir(dir)
         .ok()?
@@ -160,10 +172,11 @@ pub fn find_tab(audio: &Path, title: Option<&str>, artist: Option<&str>) -> Opti
         .map(|e| e.path())
         .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("gp")) && p.is_file())
         .filter_map(|p| {
-            let stem = norm(&p.file_stem()?.to_string_lossy());
+            let name = p.file_stem()?.to_string_lossy();
+            let stem = norm(&name);
             let rank = if stem == title || stem == both {
                 0
-            } else if stem.ends_with(&title) {
+            } else if stem.ends_with(&title) && starts_word(&name) {
                 1
             } else if stem.contains(&title) && title.chars().count() >= 4 {
                 2 // a short title inside a longer word is too likely another song
@@ -253,5 +266,20 @@ mod tests {
         let dir = tab_dir("none", &["a.flac", "notes.txt"]);
         assert_eq!(find_tab(&dir.join("a.flac"), Some("Velvet"), None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_short_title_is_not_the_end_of_another_word() {
+        let d = std::env::temp_dir().join(format!("keet_tab_short_{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let find = |name: &str| {
+            std::fs::write(d.join(name), b"x").unwrap();
+            let hit = find_tab(&d.join("01.flac"), Some("One"), Some("Metallica"));
+            std::fs::remove_file(d.join(name)).unwrap();
+            hit.is_some()
+        };
+        let got: Vec<bool> = ["Someone.gp", "Metallica_-_One.gp", "One.gp", "MetallicaOne.gp", "04One.gp"].iter().map(|n| find(n)).collect();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(got, [false, true, true, true, true]);
     }
 }

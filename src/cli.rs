@@ -1,5 +1,6 @@
 //! Command-line arguments, parsed by hand (no clap dependency).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use crate::state::RgMode;
@@ -75,11 +76,14 @@ impl Default for Options {
     }
 }
 
+/// The longest crossfade: its tail is held in memory (an hour was 1.4 GB).
+const MAX_CROSSFADE_SECS: u32 = 30;
+
 /// Parse `args` (including the program name at index 0). Sequential: an
 /// option's value is consumed with it and never read as a flag itself.
 /// `--help`, `--version`, `--list-devices` and `--list-servers` win wherever they appear,
 /// mistakes and all.
-pub fn parse(args: &[String]) -> Result<Options, String> {
+pub fn parse(args: &[OsString]) -> Result<Options, String> {
     let rest = args.get(1..).unwrap_or_default();
     let mut o = Options {
         help: rest.iter().any(|a| a == "--help" || a == "-h"),
@@ -95,8 +99,13 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
 
     let mut it = rest.iter();
     while let Some(arg) = it.next() {
-        let mut value = || it.next().cloned();
-        match arg.as_str() {
+        // A name that is not valid UTF-8 (Unix) is a file's, never an option.
+        let Some(text) = arg.to_str() else {
+            o.sources.push(arg.into());
+            continue;
+        };
+        let mut value = || it.next().map(|v| v.to_string_lossy().into_owned());
+        match text {
             "--shuffle" | "-s" => o.shuffle = true,
             "--repeat" | "-r" => o.repeat = true,
             "--quality" | "-q" => o.hq_resampler = true,
@@ -107,7 +116,11 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
             "--verbose" => {}
             "--eq" | "-e" => o.eq = value(),
             "--fx" => o.fx = value(),
-            "--crossfade" | "-x" => o.crossfade_secs = value().and_then(|v| v.parse().ok()).unwrap_or(0),
+            "--crossfade" | "-x" => {
+                let v = value().unwrap_or_default();
+                o.crossfade_secs = v.parse().ok().filter(|s| *s <= MAX_CROSSFADE_SECS)
+                    .ok_or_else(|| format!("--crossfade takes a whole number of seconds from 0 to {MAX_CROSSFADE_SECS}, not {v:?}"))?;
+            }
             "--rg-mode" => {
                 o.rg_mode = match value().map(|v| v.to_lowercase()).as_deref() {
                     Some("album") => RgMode::Album,
@@ -239,7 +252,7 @@ pub fn print_help() {
     println!("  -q, --quality          HQ resampler (higher CPU, inaudible difference)");
     println!("  -e, --eq <name|path>   Start with EQ preset by name or JSON file path");
     println!("      --fx <name|path>   Start with effects preset by name or JSON file path");
-    println!("  -x, --crossfade <secs> Crossfade duration between tracks (0 = disabled)");
+    println!("  -x, --crossfade <secs> Crossfade between tracks (0–30, 0 = off)");
     println!("      --rg-mode <mode>   ReplayGain: track (default), album, or off");
     println!("      --device <name>    Output device: its id (--list-devices), else its name");
     println!("                         (exact before part of it, any case)");
@@ -249,7 +262,7 @@ pub fn print_help() {
     if cfg!(target_os = "windows") {
         println!("{ASIO_HELP}");
     }
-    println!("      --no-cover         Disable album cover display");
+    println!("      --no-cover         Disable album cover display (and the iTunes lookup)");
     println!("      --theme <name>     UI theme: classic (default), minimal, hifi");
     println!("      --list-devices     List available output devices and exit");
     println!("      --verbose          With --list-devices: every device, with its formats");
@@ -283,7 +296,7 @@ mod tests {
     use super::*;
 
     fn opts(line: &str) -> Result<Options, String> {
-        let args: Vec<String> = std::iter::once("keet").chain(line.split_whitespace()).map(String::from).collect();
+        let args: Vec<OsString> = std::iter::once("keet").chain(line.split_whitespace()).map(OsString::from).collect();
         parse(&args)
     }
 
@@ -311,6 +324,17 @@ mod tests {
         assert!(o.shuffle && o.repeat && o.hq_resampler && o.exclusive && !o.cover && !o.resume);
     }
 
+    /// `keet /music/*.mp3` panicked on the first such name.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_name_that_is_not_utf8_is_a_source() {
+        use std::os::unix::ffi::OsStringExt;
+        let name = OsString::from_vec(b"caf\xe9.mp3".to_vec());
+        let o = parse(&["keet".into(), name.clone(), "-s".into(), "--eq".into(), name.clone()]).unwrap();
+        assert_eq!(o.sources, [PathBuf::from(name)]);
+        assert!(o.shuffle && o.eq.is_some());
+    }
+
     #[test]
     fn value_options_take_the_next_argument() {
         let o = opts("--eq Rock --fx Hall -x 5 --rg-mode ALBUM --device FiiO --theme hifi song.flac").unwrap();
@@ -334,8 +358,7 @@ mod tests {
 
     #[test]
     fn lenient_values_fall_back_to_defaults() {
-        let o = opts("-x soon --rg-mode loud --theme neon a.mp3").unwrap();
-        assert_eq!(o.crossfade_secs, 0);
+        let o = opts("--rg-mode loud --theme neon a.mp3").unwrap();
         assert_eq!(o.rg_mode, RgMode::Track);
         assert_eq!(o.theme, None);
         assert_eq!(o.unknown_theme.as_deref(), Some("neon"));
@@ -390,5 +413,14 @@ mod tests {
     fn dop_help_says_how_to_test_a_dac() {
         assert!(DOP_HELP.contains("--dop"));
         assert!(DOP_HELP.contains("a DAC that takes DoP shows DSD and plays music; one that does not plays a steady hiss"));
+    }
+
+    #[test]
+    fn a_crossfade_is_a_whole_number_of_seconds_up_to_30() {
+        let cross = |v: &[&str]| parse(&[&["keet", "-x"], v].concat().iter().map(OsString::from).collect::<Vec<_>>()).map(|o| o.crossfade_secs);
+        assert_eq!((cross(&["0"]), cross(&["30"])), (Ok(0), Ok(30)));
+        for bad in [["2.5"].as_slice(), &["3s"], &["31"], &["3600"], &["-1"], &[]] {
+            assert!(cross(bad).is_err_and(|e| e.contains("--crossfade")), "{bad:?}");
+        }
     }
 }

@@ -83,7 +83,9 @@ pub fn file_positions(ch: Option<&Channels>, count: usize) -> Vec<Pos> {
         5 => vec![FL, FR, FC, BL, BR],
         6 => vec![FL, FR, FC, Lfe, BL, BR],
         7 => vec![FL, FR, FC, Lfe, BC, SL, SR],
-        _ => vec![FL, FR, FC, Lfe, BL, BR, SL, SR],
+        8 => vec![FL, FR, FC, Lfe, BL, BR, SL, SR],
+        // More than a layout names: folded to stereo.
+        _ => vec![FL, FR],
     }
 }
 

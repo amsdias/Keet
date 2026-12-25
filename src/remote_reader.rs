@@ -118,9 +118,29 @@ fn request(url: &str, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failu
         .call()
         .map_err(|_| Failure::Network("the server does not answer".into()))?;
     match resp.status().as_u16() {
+        200 | 206 if is_message(&resp) => Err(refusal(resp)),
         200 | 206 => Ok(resp),
         404 => Err(Failure::NotFound),
         s => Err(Failure::Network(format!("the server answered HTTP {s}"))),
+    }
+}
+
+/// JSON or XML where a song was asked for: Subsonic sends its errors so, with
+/// HTTP 200. Only these two: servers name audio in all sorts of ways.
+fn is_message(resp: &ureq::http::Response<ureq::Body>) -> bool {
+    let kind = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    kind.split(';').next().is_some_and(|t| t.contains("json") || t.contains("xml"))
+}
+
+/// What such an answer says: the song is not there, or the server is in
+/// trouble (asked again, as when it is gone).
+fn refusal(resp: ureq::http::Response<ureq::Body>) -> Failure {
+    use crate::subsonic::{parse_response, ServerError};
+    let text = resp.into_body().with_config().limit(64 * 1024).read_to_string().unwrap_or_default();
+    match parse_response(&text) {
+        Err(ServerError::NotFound) => Failure::NotFound,
+        Err(e) => Failure::Network(e.to_string()),
+        Ok(_) => Failure::Network("the server sent no audio".into()),
     }
 }
 
@@ -456,6 +476,31 @@ mod tests {
         let r = reader(&fake.url()).unwrap();
         assert!(!r.is_seekable());
         assert_eq!(r.byte_len(), Some(100_000));
+    }
+
+    #[test]
+    fn an_error_sent_in_place_of_a_song_is_an_error() {
+        for (code, gone) in [(70, true), (40, false), (0, false)] {
+            let fake = FakeServer::start(move |_: &Req| Resp::refused(code));
+            let e = reader(&fake.url()).err().unwrap_or_else(|| panic!("error {code} opened as a song"));
+            assert_eq!((e.kind() == io::ErrorKind::NotFound, is_network_error(&e)), (gone, !gone), "error {code}: {e}");
+        }
+    }
+
+    #[test]
+    fn an_error_on_a_resume_is_asked_again() {
+        let data = body(3 << 20);
+        let (fake, _) = serve(data.clone(), true, |n, mut r| match n {
+            0 => {
+                r.close_after = Some(1 << 20);
+                r
+            }
+            1 => Resp::refused(0),
+            _ => r,
+        });
+        let mut got = Vec::new();
+        reader(&fake.url()).unwrap().read_to_end(&mut got).unwrap();
+        assert!(got == data, "{} bytes read of {}", got.len(), data.len());
     }
 
     #[test]

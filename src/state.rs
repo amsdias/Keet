@@ -11,9 +11,10 @@ pub const VIZ_BUFFER_SIZE: usize = 8192; // The viz tap's smallest ring
 /// drawn frame, so it holds a quarter-second of stereo — 2.5 frames at the
 /// slowest `viz_fps`. A fixed 8192 samples was under one frame at 10 fps
 /// (48 kHz: 9600) or a 192 kHz stream at 30 (12 800), and the tap dropped
-/// the rest every frame: everything timed by audio ran slow.
+/// the rest every frame: everything timed by audio ran slow. Whole frames:
+/// at 22.05 kHz the half is odd, and left and right swapped.
 pub fn viz_capacity_for(output_rate: u32) -> usize {
-    (output_rate as usize / 2).max(VIZ_BUFFER_SIZE)
+    (output_rate as usize / 4 * 2).max(VIZ_BUFFER_SIZE)
 }
 
 /// The most samples a ring holds (16 MB): native DSD512 runs its ring at
@@ -488,6 +489,8 @@ pub(crate) enum AfterPlayOut {
     Play(Pick),
     /// Repeat-one: the track heard once more.
     Repeat,
+    /// `←`/`→`: the track heard goes on from here, in seconds.
+    Seek(f64),
 }
 
 /// A track as main named it to the producer: its position in the playlist at
@@ -743,6 +746,9 @@ pub struct PlayerState {
     /// The output device's channel count and order (set at every open).
     pub device_channels: AtomicUsize,
     pub device_order: Mutex<crate::channels::DeviceOrder>,
+    /// The channel counts above two a card's own ALSA device takes (Linux;
+    /// empty elsewhere, and for a sound-server route, which takes any).
+    pub device_widths: Mutex<Vec<usize>>,
     /// `config.json` `downmix`: always stereo.
     pub downmix: AtomicBool,
     /// Native DSD formats the exclusive device offers (Linux, part 3).
@@ -877,6 +883,7 @@ impl PlayerState {
             next_track_layout: Mutex::new(crate::channels::STEREO.to_vec()),
             device_channels: AtomicUsize::new(2),
             device_order: Mutex::new(crate::channels::DeviceOrder::platform()),
+            device_widths: Mutex::new(Vec::new()),
             downmix: AtomicBool::new(false),
             native_dsd: Mutex::new(Vec::new()),
             stream_mode: Mutex::new(crate::dsd::PlayMode::Pcm),
@@ -932,12 +939,30 @@ impl PlayerState {
             && !self.skip_next.load(Ordering::Relaxed)
     }
 
+    /// A seek pressed while a track heard to its end plays out before a rate
+    /// change: the producer has ended, main takes it. (One on a track `↑` has
+    /// left is dropped, as at any track start.)
+    pub(crate) fn seek_before_rate_change(&self) -> bool {
+        self.rate_change_after_end.load(Ordering::Relaxed) && self.seek_request.load(Ordering::Relaxed) != 0
+    }
+
     /// Main, once the wait before a rate change is over: what comes next.
     /// The producer has ended, so the keys pressed since are taken here.
     pub(crate) fn after_play_out(&self) -> AfterPlayOut {
         let ended = self.rate_change_after_end.load(Ordering::Relaxed);
+        let seek = if self.seek_before_rate_change() { self.take_seek() } else { 0.0 };
         if self.take_skip_next() {
             self.pending_track_after_heard().map_or(AfterPlayOut::Leave { again: !ended }, AfterPlayOut::Play)
+        } else if seek != 0.0 {
+            match crate::decode::audible_seek_target(self, seek) {
+                Some(target) => AfterPlayOut::Seek(target),
+                // Past its end: what follows it, at once.
+                None => match self.pending_track() {
+                    Some(front) => AfterPlayOut::Play(front),
+                    None if self.repeats_before_rate_change() => AfterPlayOut::Repeat,
+                    None => AfterPlayOut::Leave { again: false },
+                },
+            }
         } else if self.repeats_before_rate_change() {
             AfterPlayOut::Repeat
         } else if ended {
@@ -1396,18 +1421,22 @@ impl PlayerState {
     }
 
     /// The consumer's one way to take a drain request (`reset_consumer_counter`):
-    /// true = discard the ring now. Counts the drain, so every track queued
-    /// before it — its audio discarded — is dropped unseen (`promote_due`).
-    pub(crate) fn take_drain_request(&self) -> bool {
+    /// `discard` what is in the ring, if asked to (true). Counts the drain, so
+    /// every track queued before it — its audio discarded — is dropped unseen
+    /// (`promote_due`).
+    pub(crate) fn take_drain_request(&self, discard: impl FnOnce()) -> bool {
         // The epoch moves BEFORE the flag clears: the producer queues its next
         // track once it sees the flag clear, and that track must land in the
         // new epoch (bumped after, it was retired with the audio it follows).
+        // The ring is emptied before too, or a callback held up between the
+        // two threw away what the producer had pushed since.
         // Safe as load-then-clear: the one consumer takes it, and whoever set
         // it waits for it to clear before setting it again.
         if !self.reset_consumer_counter.load(Ordering::Acquire) {
             return false;
         }
         self.drain_epoch.fetch_add(1, Ordering::AcqRel);
+        discard();
         self.reset_consumer_counter.store(false, Ordering::Release);
         true
     }
@@ -1759,11 +1788,28 @@ impl PlayerState {
     }
 }
 
+/// An item of the library tree by name, to find it again in a rebuilt one.
+pub struct TreeItem {
+    pub artist: String,
+    pub album: Option<String>,
+    /// A track's row: its place in the playlist, and the track.
+    pub track: Option<(usize, crate::track::Track)>,
+}
+
 /// The tab worker's answer: its load's generation, and the file and its
 /// score, or why not (empty: no file).
 pub type TabAnswer = (u64, Result<(PathBuf, crate::tab::Score), String>);
-/// The beat worker's answer: the load's generation, the track's onset curve.
-pub type BeatAnswer = (u64, Result<Vec<f32>, String>);
+/// The beat worker's answer: the track's onset curve.
+pub type BeatAnswer = Result<Vec<f32>, String>;
+/// A track being decoded for its onset curve. Dropped, the worker sees `_live`
+/// gone and stops.
+pub struct BeatJob {
+    pub audio: PathBuf,
+    pub answer: std::sync::mpsc::Receiver<BeatAnswer>,
+    pub _live: std::sync::Arc<()>,
+}
+/// The beat tracker's corrections (`tab_sync::track_beats`), still to come.
+pub type TrackerAnswer = std::sync::mpsc::Receiver<Vec<(f64, f64)>>;
 /// What the tracker's corrections were worked out from: the tab load's
 /// generation, the marks, and whether the onsets were in.
 pub type TrackerKey = (u64, Vec<(usize, f64)>, bool);
@@ -1984,8 +2030,15 @@ pub struct UiState {
     pub output_opened_at: Option<Instant>,
     /// A rescan in progress on a worker thread (see `ui::poll_rescan`).
     pub rescan_receiver: Option<std::sync::mpsc::Receiver<crate::playlist::RescanResult>>,
-    /// A server source being listed on a worker thread (`ui::poll_source`).
+    /// A source being read on a worker thread (`ui::poll_source`).
     pub source_receiver: Option<SourceListing>,
+    /// The native folder picker (`p`), open on a thread of its own.
+    pub picker_receiver: Option<std::sync::mpsc::Receiver<Option<PathBuf>>>,
+    /// The `playlist_gen` the library tree was built for (its rows hold
+    /// positions in that list), and what its highlight was on when an edit
+    /// moved the list on from it.
+    pub tree_gen: u64,
+    pub tree_keep: Option<TreeItem>,
     /// The lyrics panel's first screen row, as the last frame drew it.
     pub lyrics_scroll: usize,
     /// Rows the user scrolled (w/s, the wheel) since the last frame, applied
@@ -2030,10 +2083,12 @@ pub struct UiState {
     /// The kick-drum onsets of a track (`tab_sync::onset_curve`), with the
     /// track they belong to: decoded once, tracked again on every mark change.
     pub tab_onsets: Option<(PathBuf, Vec<f32>)>,
-    pub tab_beat_receiver: Option<std::sync::mpsc::Receiver<BeatAnswer>>,
+    pub tab_beats: Option<BeatJob>,
     /// The tracker's corrections with what they came from: a nudge or a part
     /// switch reuses them, a mark change or the onsets' arrival does not.
     pub tab_corrections: Option<(TrackerKey, Vec<(f64, f64)>)>,
+    /// The tracker at work, and on what (the corrections above serve meanwhile).
+    pub tab_tracker: Option<(TrackerKey, TrackerAnswer)>,
 
     /// Currently-resolved album cover (half-block pre-rendered lines if decoded).
     pub cover: Option<crate::cover::CoverImage>,
@@ -2272,6 +2327,9 @@ impl UiState {
             lyrics_offsets: Default::default(),
             rescan_receiver: None,
             source_receiver: None,
+            picker_receiver: None,
+            tree_gen: 0,
+            tree_keep: None,
             recovery_retry_at: None,
             recovery_failures: 0,
             output_opened_at: None,
@@ -2298,8 +2356,9 @@ impl UiState {
             tab_gen: 0,
             tab_onsets: None,
             tab_cleared: None,
-            tab_beat_receiver: None,
+            tab_beats: None,
             tab_corrections: None,
+            tab_tracker: None,
             cover: None,
             cover_block_intact: false,
             cover_dirty_frame: true,
@@ -2406,6 +2465,15 @@ impl UiState {
         }
     }
 
+    /// The notice that begins with `start` is over, if it is the one up: what
+    /// happens next can be said.
+    pub fn end_notice(&mut self, start: &str) {
+        if matches!(&self.status_message, Some((m, _)) if m.starts_with(start)) {
+            self.status_message = None;
+            self.dirty = true;
+        }
+    }
+
     /// A notice the frame just drawn did not show (HiFi's status row is off
     /// a short window): its time starts again, so it runs only while it can
     /// be read — it ran out unseen. A routine message just goes.
@@ -2484,6 +2552,23 @@ mod state_tests {
             assert!(viz_capacity_for(rate) >= frame * 2, "{rate} Hz at {} fps", VIZ_FPS_RANGE.0);
         }
         assert!(viz_capacity_for(8_000) >= VIZ_BUFFER_SIZE);
+    }
+
+    /// The DAC unplugged within 5 s of its open: the retry played on the
+    /// default output under "retrying in 1 s", the move never said.
+    #[test]
+    fn a_retry_that_moves_the_output_says_so() {
+        use std::time::Duration;
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        ui.set_status_for("the output stopped, retrying in 1 s".into(), Duration::from_secs(3));
+        ui.end_notice("the output stopped");
+        ui.set_status("output moved to Sonar".into());
+        assert_eq!(ui.active_status().as_deref(), Some("output moved to Sonar"));
+        // Any other notice stays up.
+        ui.set_status_for("KA17 is gone".into(), Duration::from_secs(3));
+        ui.end_notice("the output stopped");
+        ui.set_status("output moved to Sonar".into());
+        assert_eq!(ui.active_status().as_deref(), Some("KA17 is gone"));
     }
 
     #[test]
@@ -2674,7 +2759,7 @@ mod state_tests {
         let st = PlayerState::new();
         st.queue_track_start(pick(1), details(44_100, 1), true, 24_000, 0);
         st.reset_consumer_counter.store(true, Ordering::Release);
-        assert!(st.take_drain_request());
+        assert!(st.take_drain_request(|| ()));
         st.samples_played.fetch_add(48_000, Ordering::Relaxed);
         assert!(!st.promote_due(), "its audio was discarded: never shown");
         assert!(st.pending_track().is_none());
@@ -2731,7 +2816,7 @@ mod state_tests {
         st.queue_track_start(pick(1), details(48_000, 1_000), true, 24_000, 0);
         st.reset_consumer_counter.store(true, Ordering::Release);
         st.queue_track_start(pick(2), details(48_000, 1_000), true, 30_000, 0);
-        assert!(st.take_drain_request());
+        assert!(st.take_drain_request(|| ()));
         assert_eq!(st.reported_pick().map(|p| p.index), Some(2), "shown once the drain is due");
         assert!(st.pending_track().is_none());
     }
@@ -2878,5 +2963,24 @@ mod state_tests {
         s.nudge_eq_q(99, 1);
         s.nudge_eq_freq(99, 1);
         s.reset_eq_band(99);
+    }
+
+    /// The tap writes stereo frames: an odd ring split one at 22.05 kHz, and
+    /// left and right swapped in the meters.
+    #[test]
+    fn the_viz_ring_holds_whole_stereo_frames() {
+        for rate in [22_050, 44_100, 48_000, 176_400] {
+            assert_eq!(viz_capacity_for(rate) % 2, 0, "{rate} Hz");
+        }
+    }
+
+    #[test]
+    fn a_drain_is_confirmed_once_it_is_done() {
+        // The producer pushes the new audio as soon as the request is gone.
+        let st = PlayerState::new();
+        st.reset_consumer_counter.store(true, Ordering::Release);
+        assert!(st.take_drain_request(|| assert!(st.reset_consumer_counter.load(Ordering::Acquire))));
+        assert!(!st.reset_consumer_counter.load(Ordering::Acquire));
+        assert!(!st.take_drain_request(|| panic!("asked once")));
     }
 }

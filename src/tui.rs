@@ -47,7 +47,12 @@ pub struct KeetBackend {
 }
 
 /// A terminal for the current window. Creating one writes nothing.
+///
+/// crossterm honours NO_COLOR by writing an EMPTY colour, `ESC[;m`, which a
+/// terminal reads as "reset": the reverse video or bold just set was gone.
+/// `term::strip_colour` is the one filter, so crossterm always writes colours.
 pub fn terminal() -> io::Result<Term> {
+    crossterm::style::force_color_output(true);
     ratatui::Terminal::new(KeetBackend { inner: CrosstermBackend::new(crate::term::Writer) })
 }
 

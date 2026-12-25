@@ -623,6 +623,8 @@ pub fn source_line(lyrics: &Lyrics, source: Option<LyricsSource>) -> String {
 #[derive(Default)]
 pub struct OffsetStore {
     map: Option<std::collections::HashMap<String, f64>>,
+    /// The file is there but could not be read: never saved over.
+    readonly: bool,
 }
 
 impl OffsetStore {
@@ -636,10 +638,9 @@ impl OffsetStore {
 
     fn map(&mut self) -> &mut std::collections::HashMap<String, f64> {
         self.map.get_or_insert_with(|| {
-            Self::file()
-                .and_then(|f| crate::config::read_json_text(&f))
-                .and_then(|t| serde_json::from_str(&t).ok())
-                .unwrap_or_default()
+            let (map, writable) = Self::file().map_or_else(Default::default, |f| crate::config::read_store(&f));
+            self.readonly = !writable;
+            map
         })
     }
 
@@ -651,7 +652,7 @@ impl OffsetStore {
     /// Remember `secs` for `track` and save. Zero forgets it.
     pub fn set(&mut self, track: &crate::track::Track, secs: f64) {
         set_offset(self.map(), &track.saved_key(), secs);
-        if let (Some(f), Some(map)) = (Self::file(), self.map.as_ref()) {
+        if let (Some(f), Some(map), false) = (Self::file(), self.map.as_ref(), self.readonly) {
             if let Some(dir) = f.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }

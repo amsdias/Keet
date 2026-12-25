@@ -17,6 +17,8 @@ pub fn probe() -> &'static Probe {
         symphonia::default::register_enabled_formats(&mut probe);
         probe.register_format::<crate::dsd::dsf::DsfReader<'_>>();
         probe.register_format::<crate::dsd::dff::DffReader<'_>>();
+        #[cfg(test)]
+        probe.register_format::<crate::dsd::crasher::Crasher<'_>>();
         probe
     })
 }

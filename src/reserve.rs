@@ -114,8 +114,11 @@ pub fn hold(hw_id: &str) -> Result<(), String> {
             .ok()
     };
     crate::trace::trace!("reserve: card {card} is ours; waiting for it to close");
-    wait_closed(card, dev);
-    crate::trace::trace!("reserve: card {card} closed");
+    if wait_closed(card, dev) {
+        crate::trace::trace!("reserve: card {card} closed");
+    } else {
+        crate::trace::trace!("reserve: card {card} still open after {} s: another program has it", TIMEOUT.as_secs());
+    }
     *held = Some(Held { card, name, conn, stop, thread });
     Ok(())
 }
@@ -173,15 +176,45 @@ fn error(msg: &Message, name: &'static str) -> Message {
 
 /// The server closes the card after answering, not always before: the
 /// open would meet it still busy. Wait (bounded) for its playback stream to
-/// read "closed".
-fn wait_closed(card: u32, dev: u32) {
+/// read "closed"; false when it never did.
+fn wait_closed(card: u32, dev: u32) -> bool {
     let status = format!("/proc/asound/card{card}/pcm{dev}p/sub0/status");
     let start = Instant::now();
     while start.elapsed() < TIMEOUT {
         match std::fs::read_to_string(&status) {
             Ok(s) if s.trim() != "closed" => std::thread::sleep(Duration::from_millis(50)),
-            _ => return,
+            _ => return true,
         }
+    }
+    false
+}
+
+/// Whether a program other than Keet and the sound server has the card of
+/// `hw_id` open. The sound server gives it up when asked (`hold`); any other
+/// program keeps it until it is done.
+pub fn held_by_another(hw_id: &str) -> bool {
+    let Some((card, dev)) = card_and_device(hw_id) else { return false };
+    let Ok(status) = std::fs::read_to_string(format!("/proc/asound/card{card}/pcm{dev}p/sub0/status")) else { return false };
+    another_holds(&status, std::process::id(), |tid| {
+        // The status names the THREAD that opened the card.
+        let of = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
+        let pid = of.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()?;
+        let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+        Some((pid, name.trim().to_string()))
+    })
+}
+
+/// `held_by_another` on a card's `status` text; `process`: the process (id,
+/// name) a thread belongs to. An open card whose holder cannot be read is
+/// another program's.
+fn another_holds(status: &str, me: u32, process: impl Fn(u32) -> Option<(u32, String)>) -> bool {
+    if status.trim() == "closed" {
+        return false;
+    }
+    let owner = status.lines().find_map(|l| l.strip_prefix("owner_pid")?.trim_start().strip_prefix(':')?.trim().parse().ok());
+    match owner.and_then(process) {
+        Some((pid, name)) => pid != me && name != "pipewire" && name != "pulseaudio",
+        None => true,
     }
 }
 
@@ -217,6 +250,21 @@ fn parse_hw(hw_id: &str) -> Option<(String, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_another_program_keeps_a_card_from_keet() {
+        let open = "state: RUNNING\nowner_pid   : 1768\ntrigger_time: 2385.98\n";
+        let by = |pid: u32, name: &str| {
+            let name = name.to_string();
+            another_holds(open, 42, move |tid| (tid == 1768).then(|| (pid, name.clone())))
+        };
+        assert!(by(1768, "aplay"));
+        assert!(by(1700, "keet"), "another Keet");
+        assert!(!by(42, "keet"), "Keet's own stream, opened on one of its threads");
+        assert!(!by(1768, "pipewire") && !by(1768, "pulseaudio"), "given up when asked");
+        assert!(another_holds(open, 42, |_| None), "open, by nobody we can read");
+        assert!(!another_holds("closed\n", 42, |_| None));
+    }
 
     #[test]
     fn a_hw_id_names_its_card_and_device() {

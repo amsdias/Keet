@@ -6,6 +6,7 @@
 
 use std::cell::UnsafeCell;
 use std::ffi::c_void;
+use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -112,6 +113,10 @@ pub fn switch_note(mode: PlayMode, rate: u32) -> Option<String> {
 /// the device, the device is gone, or Keet quits.
 pub fn release(state: &PlayerState) {
     state.asio_device.store(false, Ordering::Relaxed);
+    // Its DSD formats go with it: WASAPI took them for PCM and played hiss.
+    if let Ok(mut native) = state.native_dsd.lock() {
+        native.clear();
+    }
     let old = IN_USE.lock().ok().and_then(|mut d| d.take());
     drop(old);
 }
@@ -305,7 +310,7 @@ fn driver_thread(make: Make, rx: Receiver<Cmd>, ready: Sender<Result<(), String>
     };
     note_clock(&driver);
     let _ = ready.send(Ok(()));
-    let mut current: Option<Box<Callback>> = None;
+    let mut current: Option<Held> = None;
     let mut watched = Instant::now();
     let mut first_traced = false;
     loop {
@@ -530,6 +535,34 @@ struct Callback {
     started: AtomicU64,
 }
 
+/// A stream's `Callback`, owned as the raw pointer `ACTIVE` hands to the
+/// driver's threads, and a box again only to be freed. Never held as a `Box`:
+/// moving one tells the compiler that nothing else reaches what it owns.
+struct Held(NonNull<Callback>);
+
+impl Held {
+    fn new(cb: Callback) -> Held {
+        Held(NonNull::from(Box::leak(Box::new(cb))))
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Callback;
+    fn deref(&self) -> &Callback {
+        // SAFETY: alive until `drop`; only ever shared, here and in `with_active`.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        // SAFETY: from a box (`new`), freed once. Dropped only where no callback
+        // can reach it: never put in `ACTIVE`, or taken out by `close_stream`,
+        // which then waits for the callbacks inside.
+        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+    }
+}
+
 static ACTIVE: AtomicPtr<Callback> = AtomicPtr::new(std::ptr::null_mut());
 /// Callbacks between taking `ACTIVE` and done with it — a COUNT: a driver can
 /// send a message from one thread while a buffer switch runs on another.
@@ -605,8 +638,8 @@ extern "C" fn asio_message(selector: i32, value: i32, _message: *mut c_void, _op
 
 /// A driver that stopped calling: its stream is lost (once per open).
 fn watchdog(cb: &Callback) {
-    // Saturating: a switch landing between the two reads is newer than "now".
-    let silent = (cb.epoch.elapsed().as_millis() as u64).saturating_sub(cb.last_switch.load(Ordering::Relaxed));
+    let now = cb.epoch.elapsed().as_millis() as u64;
+    let silent = asio_logic::silent_ms(now, cb.started.load(Ordering::Relaxed), cb.last_switch.load(Ordering::Relaxed));
     if silent > SILENT_LIMIT_MS && !cb.tripped.swap(true, Ordering::Relaxed) {
         cb.state.lose_stream(StreamLoss::AsioSilent);
         let message = LAST_MESSAGE.load(Ordering::Relaxed);
@@ -666,18 +699,17 @@ fn fill(cb: &Callback, index: usize) {
 }
 
 /// Stop the stream and free what the callback used, once no callback holds it.
-fn close_stream(d: &Driver, current: &mut Option<Box<Callback>>) {
+fn close_stream(d: &Driver, current: &mut Option<Held>) {
     let Some(cb) = current.take() else { return };
     d.stop();
     // Only this stream's: a driver left behind (it did not answer) can
     // finish its open while another driver's stream holds ACTIVE.
-    let mine: *const Callback = &*cb;
-    let _ = ACTIVE.compare_exchange(mine.cast_mut(), std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst);
+    let _ = ACTIVE.compare_exchange(cb.0.as_ptr(), std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst);
     let t = Instant::now();
     while callbacks_inside() {
         if t.elapsed() > Duration::from_millis(100) {
             // A callback that never returns: leaking beats freeing under it.
-            Box::leak(cb);
+            std::mem::forget(cb);
             d.dispose_buffers();
             return;
         }
@@ -687,7 +719,7 @@ fn close_stream(d: &Driver, current: &mut Option<Box<Callback>>) {
     drop(cb);
 }
 
-fn open(d: &Driver, req: OpenReq) -> Result<(Box<Callback>, u32), String> {
+fn open(d: &Driver, req: OpenReq) -> Result<(Held, u32), String> {
     let dsd = match req.state.stream_mode() {
         PlayMode::NativeDsd(c) if matches!(c.format, NativeDsdFormat::Asio8Msb | NativeDsdFormat::Asio8Lsb) => Some(c),
         _ => None,
@@ -704,7 +736,7 @@ fn open(d: &Driver, req: OpenReq) -> Result<(Box<Callback>, u32), String> {
     result
 }
 
-fn open_in_format(d: &Driver, req: OpenReq, dsd: Option<NativeDsdCap>) -> Result<(Box<Callback>, u32), String> {
+fn open_in_format(d: &Driver, req: OpenReq, dsd: Option<NativeDsdCap>) -> Result<(Held, u32), String> {
     let mut rate = dsd.map_or(f64::from(req.rate), |c| asio_logic::dsd_driver_rate(c.word_rate));
     let mut stream_rate = req.rate;
     let current = d.sample_rate();
@@ -747,7 +779,7 @@ fn open_in_format(d: &Driver, req: OpenReq, dsd: Option<NativeDsdCap>) -> Result
     let per_half = if matches!(kind, Kind::Dsd(_)) { half_bytes * 8 } else { frames }.max(1);
     let relock_halves = if changed { (rate as u64 * RELOCK_MS / 1000).div_ceil(per_half as u64) as usize } else { 0 };
     let renderer = OutputRenderer::new(req.consumer, req.viz_producer, Arc::clone(&req.state), 2);
-    let mut cb = Box::new(Callback {
+    let mut cb = Callback {
         renderer: UnsafeCell::new(renderer),
         bufs: [[std::ptr::null_mut(); 2]; 2],
         half_bytes,
@@ -764,7 +796,7 @@ fn open_in_format(d: &Driver, req: OpenReq, dsd: Option<NativeDsdCap>) -> Result
         switches: AtomicU64::new(0),
         first_switch: AtomicU64::new(u64::MAX),
         started: AtomicU64::new(0),
-    });
+    };
     let mut infos = [0, 1].map(|ch| sys::AsioBufferInfo { is_input: 0, channel_num: ch, buffers: [std::ptr::null_mut(); 2] });
     // SAFETY: CALLBACKS is static; the buffers are disposed before `cb` is freed.
     let r = unsafe { d.create_buffers(&mut infos, preferred, &CALLBACKS) };
@@ -775,9 +807,10 @@ fn open_in_format(d: &Driver, req: OpenReq, dsd: Option<NativeDsdCap>) -> Result
     for (c, info) in infos.iter().enumerate() {
         cb.bufs[c] = info.buffers.map(|b| b.cast::<u8>());
     }
+    let cb = Held::new(cb);
     // Another driver's stream already plays (this open finished after Keet
     // stopped waiting for it and went on): leave that one alone.
-    if ACTIVE.compare_exchange(std::ptr::null_mut(), &mut *cb, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+    if ACTIVE.compare_exchange(std::ptr::null_mut(), cb.0.as_ptr(), Ordering::SeqCst, Ordering::SeqCst).is_err() {
         d.dispose_buffers();
         return Err("another ASIO stream is playing".into());
     }
@@ -1065,6 +1098,25 @@ mod tests {
         assert!(ACTIVE.load(Ordering::SeqCst).is_null());
     }
 
+    /// The callback's memory is freed by hand (`Held`): what it holds goes with
+    /// a stream that closed, and with an open that found another one playing.
+    #[test]
+    fn a_stream_frees_what_its_callback_held() {
+        let _serial = one_at_a_time();
+        let load = || Arc::new(AsioDriver::load_fake(Fake::driver(FakeCfg::default()).0).unwrap());
+        let (a, b) = (load(), load());
+        let (first, second) = (Arc::new(PlayerState::new()), Arc::new(PlayerState::new()));
+        let (c, vp) = ring_of(&[(5, 5); 64]);
+        let out = AsioOutput::start(&a, 48_000, c, vp, Arc::clone(&first)).unwrap();
+        assert!(Arc::strong_count(&first) > 1, "the playing stream holds it");
+        let (c, vp) = ring_of(&[(5, 5); 64]);
+        let refused = AsioOutput::start(&b, 48_000, c, vp, Arc::clone(&second)).err().expect("one stream at a time");
+        assert!(refused.to_string().contains("another ASIO stream"), "{refused}");
+        assert_eq!(Arc::strong_count(&second), 1, "the refused open let go of it");
+        drop(out);
+        assert_eq!(Arc::strong_count(&first), 1, "the closed stream let go of it");
+    }
+
     #[test]
     fn pause_resume_quit_calls_the_driver_once_each() {
         let _serial = one_at_a_time();
@@ -1129,6 +1181,25 @@ mod tests {
         st.stream_error.store(false, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(600));
         assert!(!st.stream_error.load(Ordering::Relaxed));
+        drop(out);
+    }
+
+    #[test]
+    fn a_slow_start_is_no_silence() {
+        let _serial = one_at_a_time();
+        let cfg = FakeCfg {
+            start_takes: Duration::from_millis(1_200),
+            first_switch_after: Duration::from_millis(300),
+            ..FakeCfg::default()
+        };
+        let (driver, seen) = Fake::driver(cfg);
+        let d = Arc::new(AsioDriver::load_fake(driver).unwrap());
+        let (c, vp) = ring_of(&[(1, 1); 64]);
+        let st = Arc::new(PlayerState::new());
+        let out = AsioOutput::start(&d, 48_000, c, vp, Arc::clone(&st)).unwrap();
+        wait_for(|| seen.played_bytes() > 0);
+        std::thread::sleep(WATCH_EVERY * 2);
+        assert!(!st.stream_error.load(Ordering::Relaxed), "lost while it was starting");
         drop(out);
     }
 
@@ -1291,6 +1362,10 @@ mod tests {
             pub refuse_rates: bool,
             /// `set_sample_rate` takes this long (a Scarlett changing its clock).
             pub rate_delay: std::time::Duration,
+            /// `start` takes this long, and the first buffer switch comes
+            /// this long after it.
+            pub start_takes: std::time::Duration,
+            pub first_switch_after: std::time::Duration,
         }
 
         impl Default for FakeCfg {
@@ -1311,6 +1386,8 @@ mod tests {
                     stop_after: None,
                     refuse_rates: false,
                     rate_delay: std::time::Duration::ZERO,
+                    start_takes: std::time::Duration::ZERO,
+                    first_switch_after: std::time::Duration::ZERO,
                 }
             }
         }
@@ -1415,6 +1492,8 @@ mod tests {
         unsafe extern "system" fn start(this: *mut c_void) -> i32 {
             log(this, "start".into());
             let f = me(this);
+            std::thread::sleep(f.cfg.start_takes);
+            let first_switch_after = f.cfg.first_switch_after;
             let mut inner = f.inner.lock().unwrap();
             inner.running.store(true, Ordering::SeqCst);
             let running = Arc::clone(&inner.running);
@@ -1428,6 +1507,7 @@ mod tests {
             inner.thread = Some(std::thread::spawn(move || {
                 // SAFETY: set by create_buffers from the host's static callbacks.
                 let cbs = unsafe { &*(cbs as *const AsioCallbacks) };
+                std::thread::sleep(first_switch_after);
                 let mut half = 0;
                 let mut switches = 0;
                 while running.load(Ordering::SeqCst) {

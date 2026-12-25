@@ -2,14 +2,12 @@
 //! byte-interleaved; `PROP` holds `FS`, `CHNL`, `CMPR` (only uncompressed
 //! `DSD `; DST is refused); an `ID3 ` chunk carries tags.
 
-use std::io::{Seek, SeekFrom};
-
 use symphonia::core::errors::{Error, Result};
 use symphonia::core::formats::probe::{ProbeDataMatchSpec, ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia::core::formats::{FormatId, FormatInfo, FormatOptions, FormatReader};
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, ScopedStream};
 
-use super::{refuse, DsdReader, Interleave, Layout, MAX_ID3};
+use super::{go_to, refuse, DsdReader, Interleave, Layout, MAX_ID3};
 
 const INFO: FormatInfo = FormatInfo {
     format: FormatId::new(symphonia::core::common::FourCc::new(*b"DFF ")),
@@ -23,6 +21,8 @@ pub struct DffReader<'s>(DsdReader<'s>);
 impl<'s> DffReader<'s> {
     pub fn try_new(mut mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         let file_len = mss.byte_len();
+        // Where the DFF itself starts: behind a tag someone put in front of it.
+        let base = mss.pos();
         if mss.read_quad_bytes()? != *b"FRM8" {
             return refuse("dff: not a DFF file");
         }
@@ -32,13 +32,13 @@ impl<'s> DffReader<'s> {
         }
         // Never past the file: some files overstate FRM8 (the dff crate's
         // own 1kHz.dff) while every chunk inside is whole.
-        let end = 12u64.saturating_add(frm_size).min(file_len.unwrap_or(u64::MAX));
+        let end = (base + 12).saturating_add(frm_size).min(file_len.unwrap_or(u64::MAX));
         let (mut rate, mut channels, mut compressed) = (None, None, None);
         let (mut data, mut id3) = (None, None);
         // Top-level chunks, then PROP's.
-        let mut pos = 16u64;
-        while pos + 12 <= end {
-            mss.seek(SeekFrom::Start(pos))?;
+        let mut pos = base + 16;
+        while pos.saturating_add(12) <= end {
+            go_to(&mut mss, pos)?;
             let id = mss.read_quad_bytes()?;
             let size = mss.read_be_u64()?;
             let body = pos + 12;
@@ -49,8 +49,8 @@ impl<'s> DffReader<'s> {
                         return refuse("dff: PROP is not SND");
                     }
                     let mut p = body + 4;
-                    while p + 12 <= body + size {
-                        mss.seek(SeekFrom::Start(p))?;
+                    while p.saturating_add(12) <= body + size {
+                        go_to(&mut mss, p)?;
                         let sid = mss.read_quad_bytes()?;
                         let ssize = mss.read_be_u64()?;
                         match &sid {
@@ -59,10 +59,18 @@ impl<'s> DffReader<'s> {
                             b"CMPR" => compressed = Some(mss.read_quad_bytes()?),
                             _ => {}
                         }
-                        p = p.checked_add(12 + ssize + (ssize & 1)).ok_or(Error::DecodeError("dff: chunk size"))?;
+                        // Each sum checked: a size that wraps walked the
+                        // same chunk for ever.
+                        p = [12, ssize, ssize & 1].iter().try_fold(p, |p, n| p.checked_add(*n)).ok_or(Error::DecodeError("dff: chunk size"))?;
                     }
                 }
-                b"DSD " => data = Some((body, size)),
+                b"DSD " => {
+                    data = Some((body, size));
+                    // No way back to the audio from what follows it (tags).
+                    if !mss.is_seekable() {
+                        break;
+                    }
+                }
                 b"DST " => compressed = Some(*b"DST "),
                 b"ID3 " if size <= MAX_ID3 => {
                     let mut tag = vec![0u8; size as usize];
@@ -84,7 +92,7 @@ impl<'s> DffReader<'s> {
             return refuse("dff: missing FS, CHNL or the DSD data");
         };
         let samples = if channels == 0 { 0 } else { data_len / u64::from(channels) * 8 };
-        let layout = Layout { channels, rate, samples, data_start, data_len, interleave: Interleave::Byte };
+        let layout = Layout { channels, centre_bass: false, rate, samples, data_start, data_len, interleave: Interleave::Byte };
         layout.check(file_len, "dff")?;
         let metadata = opts.external_data.metadata.unwrap_or_default();
         Ok(Self(DsdReader::new(mss, &INFO, layout, metadata, id3)?))
@@ -115,6 +123,7 @@ impl ProbeableFormat<'_> for DffReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Seek, SeekFrom};
     use symphonia::core::formats::{SeekMode, SeekTo};
     use symphonia::core::units::Timestamp;
 
@@ -218,5 +227,57 @@ mod tests {
             _ => None,
         });
         assert_eq!(title.as_deref(), Some("Goldberg"));
+    }
+
+    #[test]
+    fn a_tag_in_front_moves_every_chunk() {
+        use super::super::dsf::tests::{audio, id3_title, probed, titles};
+        let file = make_dff(2, 2_822_400, 20_000, b"DSD ", |c, i| (i * 7) as u8 ^ c as u8, Some(&id3_title("Goldberg")));
+        let plain = audio(&mut open(file.clone()).unwrap());
+        // An odd length: chunks are aligned to the file they were written in.
+        let mut r = probed([id3_title("In front"), file].concat(), "dff", false).unwrap();
+        assert!(audio(r.as_mut()) == plain, "the same audio");
+        assert!(titles(r.as_mut()).contains(&"Goldberg".to_string()), "{:?}", titles(r.as_mut()));
+    }
+
+    #[test]
+    fn a_one_way_stream_plays_without_what_follows_the_audio() {
+        use super::super::dsf::tests::{audio, id3_title, probed};
+        let file = make_dff(2, 2_822_400, 300_000, b"DSD ", |c, i| (i * 7) as u8 ^ c as u8, Some(&id3_title("Goldberg")));
+        let plain = audio(&mut open(file.clone()).unwrap());
+        assert!(audio(probed(file, "dff", true).unwrap().as_mut()) == plain);
+    }
+
+    /// Fails after `LIMIT` seeks, so an endless walk ends the test instead of hanging it.
+    const LIMIT: usize = 5_000;
+    struct Counted(std::io::Cursor<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl std::io::Read for Counted {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) }
+    }
+    impl Seek for Counted {
+        fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+            if self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed) > LIMIT { return Err(std::io::Error::other("endless walk")); }
+            self.0.seek(to)
+        }
+    }
+    impl symphonia::core::io::MediaSource for Counted {
+        fn is_seekable(&self) -> bool { true }
+        fn byte_len(&self) -> Option<u64> { Some(self.0.get_ref().len() as u64) }
+    }
+
+    #[test]
+    fn a_wrapping_prop_chunk_size_is_refused() {
+        let mut f = b"FRM8".to_vec();
+        f.extend(4096u64.to_be_bytes());
+        f.extend(b"DSD PROP");
+        f.extend(64u64.to_be_bytes());
+        f.extend(b"SND JUNK");
+        f.extend(0xFFFF_FFFF_FFFF_FFF4u64.to_be_bytes()); // 12 + size wraps to 0
+        f.resize(4096, 0);
+        let seeks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mss = MediaSourceStream::new(Box::new(Counted(std::io::Cursor::new(f), std::sync::Arc::clone(&seeks))), Default::default());
+        assert!(DffReader::try_new(mss, FormatOptions::default()).is_err());
+        let seeks = seeks.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(seeks < 100, "{seeks} seeks for one chunk");
     }
 }

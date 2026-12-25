@@ -115,6 +115,8 @@ pub struct Player {
     /// (`watch_exclusive_home`), and the last look.
     exclusive_home: Option<(String, String)>,
     last_home_poll: Instant,
+    /// When the session was last saved (`SAVE_EVERY`).
+    last_save: Instant,
     /// When recovery first missed the exclusive device (see `HOME_GRACE`).
     home_missing_since: Option<Instant>,
     /// The ASIO driver of the exclusive device would not reload (`home_look`).
@@ -128,6 +130,8 @@ pub struct Player {
     liveness: Liveness,
     /// The device came back: the next recovery opens it exclusively.
     returning_home: Option<cpal::Device>,
+    /// Shared mode and the device `--device` names.
+    named: Named,
     /// When to look whether an ASIO open re-created the device's endpoint
     /// (`follow_recreated_device`).
     device_check_at: Option<Instant>,
@@ -144,6 +148,8 @@ pub struct Player {
     /// Where the next producer starts, to the sample (a held track taken up
     /// again); `resume_position` is whole seconds.
     start_exact: Option<f64>,
+    /// When the last producer's ring had played out (`let_tail_out`).
+    ended_at: Option<Instant>,
     /// Media-key now-playing throttle (see `render_frame`).
     pub last_mk_push: Instant,
     pub last_mk_paused: bool,
@@ -199,6 +205,10 @@ impl Player {
         let stream_rate = s.stream_rate;
         let exclusive_id = if s.state.exclusive.load(Ordering::Relaxed) { audio::device_key(&s.device) } else { None };
         let stream_endpoint = audio::device_key(&s.device);
+        let named = match &s.device_arg {
+            Some(name) if audio::is_named(&s.device, name) => Named::Playing,
+            _ => Named::No,
+        };
         // Startup's open may have changed an ASIO driver's clock too.
         let device_check_at = (s.state.exclusive.load(Ordering::Relaxed) && s.state.asio_device.load(Ordering::Relaxed))
             .then(|| Instant::now() + DEVICE_SETTLE);
@@ -244,11 +254,13 @@ impl Player {
             dop_flag: s.dop_flag,
             exclusive_home: None,
             last_home_poll: Instant::now(),
+            last_save: Instant::now(),
             home_missing_since: None,
             asio_lost: false,
             stream_endpoint,
             liveness: Liveness::default(),
             returning_home: None,
+            named,
             device_check_at,
             server_hold: ServerHold::default(),
             server_check: None,
@@ -256,6 +268,7 @@ impl Player {
             play_starts: 0,
             scrobble: None,
             start_exact: None,
+            ended_at: None,
             last_mk_push: Instant::now() - Duration::from_secs(2),
             last_mk_paused: false,
             producer: None,
@@ -311,7 +324,8 @@ impl Player {
     }
 
     /// Queue a resume-state save (written off the main thread).
-    fn save(&self) {
+    fn save(&mut self) {
+        self.last_save = Instant::now();
         if let Some(tx) = &self.save_tx {
             let mut rs = build_resume_state(
                 &self.ui, &self.playlist, &self.state,
@@ -484,6 +498,8 @@ impl Player {
         // (start-of-track buffering, a rate change, the repeat-all rebuild)
         // takes effect then, not after it.
         pump_media_keys(&self.state, &mut self.ui);
+        // Keys edit the list in a wait too: its tree is drawn as it is now.
+        poll_library_tree(&mut self.ui, &self.playlist);
         crate::term::out!("\x1B[?2026h");
         self.repaint_screen();
         self.draw_status();
@@ -573,6 +589,9 @@ impl Player {
             return Flow::Quit;
         }
         if self.ui.current >= self.playlist.len() && !self.repeat_cycle() {
+            self.let_tail_out();
+            // Played to its end: the next launch starts at the top.
+            self.save();
             return Flow::Quit;
         }
 
@@ -619,6 +638,7 @@ impl Player {
                 }
             }
             let (target, mode, layout) = output;
+            self.let_tail_out();
             state.set_stream_mode(mode);
             state.set_ring(&layout);
             // Stream first, then the rate (see handle_rate_change): no stream
@@ -626,6 +646,8 @@ impl Player {
             self.stream = None;
             self.reopen_output(self.stream_rate, target, false);
         }
+
+        self.ended_at = None;
 
         // Resume (the saved session, every recovery): the producer opens the
         // track there. Sent as a seek once it was open, it came after the
@@ -642,14 +664,27 @@ impl Player {
         let transitions = state.track_transition_count.load(Ordering::Acquire);
         self.spawn_producer(start_at);
 
-        // Stage 1: wait for the producer to open the file and publish track info
-        // (fast, usually < 50ms). Once this is set, sample rate / bits / duration
-        // are available so we can build track_info and show the new status line
-        // while the buffer fills underneath us.
+        // Stage 1: wait for the producer to open the file and publish track info.
+        // Once this is set, sample rate / bits / duration are available so we can
+        // build track_info and show the new status line while the buffer fills
+        // underneath us. A file on disk usually takes < 50 ms: nothing is drawn.
+        // A slow server (or disk) takes seconds, and the screen must follow the
+        // keys meanwhile: a second Esc quit with "Quit?" never shown.
+        let opening = Instant::now();
+        let remote = track_path.local_path().is_none();
         while awaiting_open(&state) {
             poll_input(&state, &mut self.ui, &mut self.playlist);
-            pump_media_keys(&state, &mut self.ui); // every wait pumps them (see paint_wait_frame)
-            thread::sleep(Duration::from_millis(10));
+            if opening.elapsed() < OPEN_UNSEEN {
+                pump_media_keys(&state, &mut self.ui); // every wait pumps them (see paint_wait_frame)
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+            if remote {
+                self.ui.set_status_brief("connecting…".to_string(), Duration::from_millis(300));
+            }
+            self.reload_cover_if_resized();
+            self.paint_wait_frame();
+            thread::sleep(Duration::from_millis(20));
         }
 
         if unopened_for_the_loop(&state) {
@@ -684,6 +719,7 @@ impl Player {
         self.track_info = self.build_track_info();
         self.format_for = Some(track_path.clone());
         self.note_dsd_conversion();
+        self.save();
 
         // Load lyrics off the main thread so skip stays responsive.
         let dur = { let t = state.total_secs(); if t > 0.0 { Some(t as u32) } else { None } };
@@ -887,6 +923,15 @@ impl Player {
     /// was working: an unplug right after it is an ordinary loss, recovered
     /// at once, not a failed open retried after a backoff.
     fn reopen_output(&mut self, current_rate: u32, target: u32, by_recovery: bool) {
+        let shown = self.announce_reopen(self.state.stream_mode(), target, by_recovery);
+        self.open_announced(current_rate, target, by_recovery, shown);
+    }
+
+    /// The frame before an open at `target` in `mode`; what the screen said of
+    /// the output before it. At a natural track change this comes before the
+    /// new mode is stored: the frame still shows the track that ended, and a
+    /// DSD one read "DSD → PCM".
+    fn announce_reopen(&mut self, mode: crate::dsd::PlayMode, target: u32, by_recovery: bool) -> Shown {
         // The open blocks this thread while an ASIO driver changes its clock
         // (seconds on a Scarlett): say why the screen stands still. Brief,
         // so a slow switch has outlived it when it ends, and routine, so a
@@ -895,12 +940,15 @@ impl Player {
         // in a recovery, and a native DSD stream counts payload frames.
         #[cfg(target_os = "windows")]
         let note = if self.state.exclusive.load(Ordering::Relaxed) {
-            crate::asio_out::switch_note(self.state.stream_mode(), target)
+            crate::asio_out::switch_note(mode, target)
         } else {
             None
         };
         #[cfg(not(target_os = "windows"))]
-        let note: Option<String> = None;
+        let note: Option<String> = {
+            let _ = mode;
+            None
+        };
         let shown = Shown::of(&self.state);
         if announce_open(&self.state, target, by_recovery, note.is_some()) {
             if let Some(note) = note {
@@ -908,6 +956,10 @@ impl Player {
             }
             self.paint_wait_frame();
         }
+        shown
+    }
+
+    fn open_announced(&mut self, current_rate: u32, target: u32, by_recovery: bool, shown: Shown) {
         self.stream_endpoint = audio::device_key(&self.device);
         let opened = open_output(&self.device, current_rate, target, self.out_channels, self.buffer_size, &self.state);
         // DoP the device refused, or that does not run at the DoP rate
@@ -1074,6 +1126,9 @@ impl Player {
         }
         self.update_buffering();
         self.update_scrobble();
+        if self.last_save.elapsed() >= SAVE_EVERY && !self.state.is_paused() {
+            self.save();
+        }
 
         self.collect_background();
         if std::mem::take(&mut self.ui.save_defaults) {
@@ -1103,7 +1158,7 @@ impl Player {
             crate::tab_panel::moving(&self.ui),
         );
         // A tab loop (`r`) seeks back at its end.
-        if let Some(by) = crate::tab_panel::loop_seek(&mut self.ui, self.state.time_secs()) {
+        if let Some(by) = crate::tab_panel::loop_seek(&mut self.ui, self.state.time_secs(), self.state.total_secs()) {
             self.state.seek_to_offset(by);
             self.ui.dirty = true;
         }
@@ -1144,7 +1199,7 @@ impl Player {
     /// Time until a tab moving with the song steps a cell (the frame drawn
     /// last says when), while playing.
     fn tab_step(&self) -> Option<Duration> {
-        let next = [self.ui.tab_next_step, crate::tab_panel::loop_end(&self.ui)].into_iter().flatten().reduce(f64::min);
+        let next = [self.ui.tab_next_step, crate::tab_panel::loop_end(&self.ui, self.state.total_secs())].into_iter().flatten().reduce(f64::min);
         let t = next.filter(|_| crate::tab_panel::moving(&self.ui) && !self.state.is_paused())?;
         Some(Duration::from_secs_f64((t - self.state.time_secs()).max(0.0)))
     }
@@ -1245,6 +1300,23 @@ impl Player {
     /// Whether the ring (its producer end home) holds audio not played yet.
     fn ring_used(&self) -> bool {
         self.prod.as_ref().is_some_and(|p| p.slots() < p.buffer().capacity())
+    }
+
+    /// Before the output closes: the last of a finished list is still in the
+    /// device's own buffer. An output that plays on needs no wait (a repeated
+    /// list paused for it every time round).
+    fn let_tail_out(&mut self) {
+        if let Some(t) = self.ended_at.take() {
+            thread::sleep(DEVICE_TAIL.saturating_sub(t.elapsed()));
+        }
+    }
+
+    /// Discard what the ring still holds (the producer has ended).
+    fn drop_ring(&self) {
+        if self.ring_used() {
+            self.state.reset_consumer_counter.store(true, Ordering::Release);
+            await_consumer_drain(&self.state);
+        }
     }
 
     /// Skip-prev or jump: join the producer, drain the ring, restart there.
@@ -1474,8 +1546,8 @@ impl Player {
         // quit is handled at the top of the next pass, and the stream
         // error by the recovery handler, which restarts the current track
         // where it was.
-        // `↑`, `↓` and a jump end it too: the producer that would have taken
-        // them has ended.
+        // `↑`, `↓`, a seek and a jump end it too: the producer that would
+        // have taken them has ended.
         while playing_out(&state, self.prod.as_ref()) {
             // Tracks queued before the one at the new rate (short ones) are
             // shown as they play out.
@@ -1485,6 +1557,11 @@ impl Player {
             thread::sleep(Duration::from_millis(20));
         }
         if state.should_quit() || state.stream_error.load(Ordering::Relaxed) {
+            // Asked for again: recovery may keep the stream as it is
+            // (`Invalidated::PlayOn`), and with the producer ended nothing
+            // else would start the next track. A restart of the track
+            // forgets it (`forget_last_producer`).
+            state.rate_change_needed.store(true, Ordering::Relaxed);
             return Flow::Continue;
         }
         self.show_due_tracks();
@@ -1514,17 +1591,25 @@ impl Player {
             // end: it plays again, at the rate it played at. The producer had
             // ended when it asked for the change, so nothing else could take
             // the key.
-            state::AfterPlayOut::Repeat => return Flow::NextTrack, // ui.current is the track heard
+            // (A seek past its end is one too, with some of it left.)
+            state::AfterPlayOut::Repeat => {
+                self.drop_ring();
+                return Flow::NextTrack; // ui.current is the track heard
+            }
+            // `←`/`→`: the track heard goes on from there, at the rate it
+            // played at; the switch comes when it ends.
+            state::AfterPlayOut::Seek(target) => {
+                self.drop_ring();
+                self.start_exact = Some(target);
+                return Flow::NextTrack;
+            }
             // The track heard was left: the one the change is for goes on the
             // screen first, and `start_track` opens the output for it. Opened
             // here, under the old title, `↑` meant the track about to start
             // and went past it. The stream may be kept (`settle_skip`), so
             // what is left in the ring is drained.
             state::AfterPlayOut::Leave { again } => {
-                if self.ring_used() {
-                    state.reset_consumer_counter.store(true, Ordering::Release);
-                    await_consumer_drain(&state);
-                }
+                self.drop_ring();
                 self.advance_to_change(change_to);
                 if again {
                     if let Some(track) = self.playlist.get(self.ui.current).cloned() {
@@ -1554,10 +1639,11 @@ impl Player {
         } else {
             self.stream_rate
         };
+        let shown = self.announce_reopen(mode, target_rate, false);
         state.set_stream_mode(mode);
         let layout = state.next_track_layout.lock().map(|l| l.clone()).unwrap_or_else(|_| crate::channels::STEREO.to_vec());
         state.set_ring(&layout);
-        self.reopen_output(self.stream_rate, target_rate, false);
+        self.open_announced(self.stream_rate, target_rate, false, shown);
 
         // The keys pressed while the open held this thread, with the track
         // that ended still on the screen: `↑` is for the one about to start,
@@ -1633,14 +1719,17 @@ impl Player {
             && state.stream_loss_is(state::StreamLoss::StreamInvalidated)
         {
             let default_now = self.host.default_output_device().and_then(|d| audio::device_key(&d));
-            match on_invalidated(self.stream_endpoint.as_deref(), default_now.as_deref()) {
+            let away = self.exclusive_home.as_ref().map(|(id, _)| id.as_str());
+            match on_invalidated(self.stream_endpoint.as_deref(), default_now.as_deref(), away) {
                 Invalidated::PlayOn => {
                     let _ = state.take_stream_loss();
-                    crate::trace::trace!("recovery: stream invalidated, its device is still the default: playing on");
+                    crate::trace::trace!("recovery: stream invalidated, playing on (default {default_now:?}, away {:?})", self.exclusive_home);
                     self.liveness.arm(state.callback_runs.load(Ordering::Relaxed), Instant::now());
                     return Flow::Continue;
                 }
-                Invalidated::Follow => follow = true,
+                // Not for a device of its own (`--device`): that one really
+                // lost its stream, a failed open included.
+                Invalidated::Follow => follow = self.named != Named::Playing,
             }
         }
         // Died right after it opened: a failed attempt, retried after its
@@ -1649,10 +1738,12 @@ impl Player {
             let after = self.ui.output_opened_at.take().map_or(0, |t| t.elapsed().as_millis());
             crate::trace::trace!("recovery: the output stopped {after} ms after opening ({})", state.take_stream_loss());
             let wait = schedule_retry(&mut self.ui, &state);
-            self.ui.set_status_for(format!("the output stopped right after opening — retrying in {} s", wait.as_secs()), Duration::from_secs(3));
+            self.ui.set_status_for(format!("{STOPPED_EARLY} — retrying in {} s", wait.as_secs()), Duration::from_secs(3));
             return Flow::Continue;
         }
         self.ui.recovery_retry_at = None;
+        // The retry it announced is now: still up, it hid "output moved to …".
+        self.ui.end_notice(STOPPED_EARLY);
         self.liveness = Liveness::default();
         crate::trace::trace!(
             "recovery: start ({}; exclusive {}, ASIO {}, returning {})",
@@ -1673,11 +1764,15 @@ impl Player {
         // returns to the device, exclusively, when it is back
         // (`watch_exclusive_home`).
         let mut left_home = None;
+        // The device to play on is there, but another program has it.
+        let mut busy = None;
         // Its ASIO driver was in use (reloaded below; see `driver_lost`).
         let mut asio_was_in_use = false;
         let returned = self.returning_home.is_some();
         let replacement = if let Some(home) = self.returning_home.take() {
             state.exclusive.store(true, Ordering::Relaxed);
+            // Still marked as gone, it was reopened every 2 s.
+            self.named = self.named.after_return();
             Some(home)
         } else if state.exclusive.load(Ordering::Relaxed) {
             // Still there? By its lasting key: by cpal's id, a card number the
@@ -1686,6 +1781,9 @@ impl Player {
                 Some(key) => audio::find_by_key(&self.host, key),
                 None => audio::pin_device(&self.host, &self.device),
             };
+            // Listed but taken by another program meanwhile: as good as gone.
+            busy = found.as_ref().filter(|d| audio::held_elsewhere(d)).map(|_| self.ui.device_name.clone());
+            let found = found.filter(|_| busy.is_none());
             // Playing through ASIO, the driver is the device: a Focusrite's
             // driver re-creates the Windows device when its clock changes, so
             // the device can be missing for a moment while the interface is
@@ -1737,7 +1835,19 @@ impl Player {
                 }
             }
         } else {
-            self.host.default_output_device()
+            // The device `--device` names while it is there; the default when
+            // it is gone, until it is back. Not while exclusive mode's device
+            // is away: that one comes back on its own (`watch_exclusive_home`).
+            // Not while another program has it either: every retry went back
+            // to it, in silence, with a default output that worked.
+            let named = self.device_arg.as_deref().filter(|_| self.exclusive_home.is_none())
+                .and_then(|name| audio::find_device_by_name(&self.host, name, self.stream_endpoint.as_deref()));
+            busy = named.as_ref().filter(|d| audio::held_elsewhere(d))
+                .map(|d| d.description().map(|d| crate::ansi::sanitize_display(d.name())).unwrap_or_default());
+            let named = named.filter(|_| busy.is_none());
+            self.named = self.named.after_loss(named.is_some());
+            self.last_home_poll = Instant::now();
+            named.or_else(|| self.host.default_output_device())
         };
         crate::trace::trace!("recovery: replacement chosen ({}, left home: {})", replacement.is_some(), left_home.is_some());
         let Some(new_device) = replacement else {
@@ -1798,8 +1908,11 @@ impl Player {
             let say_moved = says_output_moved(moved, returned, &self.ui.device_name, &shown);
             self.ui.device_name = shown;
             if let Some(gone) = &left_home {
-                let back = if self.exclusive_home.is_some() { "; exclusive again when it is back" } else { "" };
-                self.ui.set_status_for(format!("{gone} is gone: shared mode on {new_name}{back}"), Duration::from_secs(8));
+                let (is, back) = if busy.is_some() { ("busy", "free") } else { ("gone", "back") };
+                let back = if self.exclusive_home.is_some() { format!("; exclusive again when it is {back}") } else { String::new() };
+                self.ui.set_status_for(format!("{gone} is {is}: shared mode on {new_name}{back}"), Duration::from_secs(8));
+            } else if let Some(asked) = &busy {
+                self.ui.set_status_for(crate::refused_note(false, asked, &new_name, true, ""), Duration::from_secs(8));
             } else if say_moved {
                 self.ui.set_status(format!("output moved to {new_name}"));
             }
@@ -1911,8 +2024,7 @@ impl Player {
         if !played_out(self.prod.as_ref(), self.state.buffer_level.load(Ordering::Relaxed)) {
             return Flow::Continue;
         }
-        thread::sleep(Duration::from_millis(200));
-        self.save();
+        self.ended_at = Some(Instant::now());
         match ui::next_after_end(&self.state, &self.ui, &self.playlist, self.state.reported_pick().as_ref()) {
             Some(next) => ui::advance_to(&mut self.ui, &self.state, next),
             None => self.ui.current = self.playlist.len(), // Will trigger repeat-cycle or exit
@@ -1925,6 +2037,7 @@ impl Player {
     /// frame.
     fn collect_background(&mut self) {
         self.watch_exclusive_home();
+        self.watch_named_device();
         self.follow_recreated_device();
         self.follow_default_device();
 
@@ -2080,7 +2193,8 @@ impl Player {
         crate::trace::trace!("watch: listing devices");
         let found = audio::find_by_key(&self.host, &id);
         crate::trace::trace!("watch: listed ({})", if found.is_some() { "found" } else { "not there" });
-        let Some(found) = found else {
+        // Busy, it waits: going back would only end the music on the default.
+        let Some(found) = found.filter(|d| !audio::held_elsewhere(d)) else {
             return;
         };
         let Ok(home) = audio::prepare_exclusive_device(&self.host, &found) else { return };
@@ -2090,6 +2204,26 @@ impl Player {
         self.ui.recovery_failures = 0;
         self.ui.output_opened_at = None;
         self.ui.set_status_for(format!("{name} is back: exclusive mode"), Duration::from_secs(4));
+        self.state.lose_stream(crate::state::StreamLoss::HomeBack);
+    }
+
+    /// The same in shared mode for the device `--device` names: back, a
+    /// recovery takes playback to it ("output moved to …"). It stayed on the
+    /// default for the rest of the session.
+    fn watch_named_device(&mut self) {
+        let exclusive = self.state.exclusive.load(Ordering::Relaxed);
+        if !looks_for_named(self.named, exclusive, self.exclusive_home.is_some()) || self.last_home_poll.elapsed() < HOME_POLL {
+            return;
+        }
+        self.last_home_poll = Instant::now();
+        let Some(name) = &self.device_arg else { return };
+        // Back, but another program has it: not yet.
+        if audio::find_device_by_name(&self.host, name, None).is_none_or(|d| audio::held_elsewhere(&d)) {
+            return;
+        }
+        self.ui.recovery_retry_at = None;
+        self.ui.recovery_failures = 0;
+        self.ui.output_opened_at = None;
         self.state.lose_stream(crate::state::StreamLoss::HomeBack);
     }
 
@@ -2132,19 +2266,25 @@ impl Player {
                 // The stream moved with the default (CoreAudio reroutes it).
                 self.stream_endpoint = audio::device_key(&d);
                 self.device = d;
+                self.follow_layout();
             }
         }
         // Exclusive mode is pinned to its device, so the system default moving
         // (which Keet's own hog mode causes) is not our output moving —
         // relabelling to it announced "output now on MacBook speakers" while
         // playback stayed on the DAC.
-        if self.device_arg.is_none()
+        if self.named != Named::Playing
             && !self.state.exclusive.load(Ordering::Relaxed)
             && (rerouted || self.last_device_poll.elapsed() >= Duration::from_secs(1))
         {
             self.last_device_poll = Instant::now();
+            // Not exclusive mode's device, back and the default again: Windows
+            // leaves the stream where it is until exclusive mode takes that
+            // one (`on_invalidated`).
+            let away = self.exclusive_home.as_ref().filter(|_| cfg!(target_os = "windows")).map(|(id, _)| id);
             let current = self.host
                 .default_output_device()
+                .filter(|d| away.is_none() || audio::device_key(d).as_ref() != away)
                 .and_then(|d| d.description().ok().map(|desc| desc.name().to_string()));
             if let Some(name) = current {
                 if default_renamed(&self.ui.device_name, &name) {
@@ -2152,6 +2292,22 @@ impl Player {
                     self.ui.set_status(format!("output now on {name}"));
                 }
             }
+        }
+    }
+
+    /// The stream moved to another device by itself: that one's channels and
+    /// speaker order from now on, and a new stream when the surround one
+    /// playing no longer fits it.
+    fn follow_layout(&mut self) {
+        let layout = |state: &PlayerState| {
+            let order = state.device_order.lock().map(|o| o.clone()).unwrap_or(crate::channels::DeviceOrder::Wave);
+            (order, state.device_channels.load(Ordering::Relaxed))
+        };
+        let was = layout(&self.state);
+        self.out_channels = self.device.default_output_config().map_or(2, |c| c.channels()).max(1);
+        audio::note_device_layout(&self.state, &self.device, self.out_channels);
+        if misrouted(&self.state.ring_layout(), &was, &layout(&self.state)) {
+            self.state.lose_stream(state::StreamLoss::Device);
         }
     }
 }
@@ -2249,6 +2405,58 @@ const DEVICE_SETTLE: Duration = Duration::from_secs(3);
 
 /// How often an unplugged exclusive-mode device is looked for.
 const HOME_POLL: Duration = Duration::from_secs(2);
+
+/// How long a device may still play once the ring has played out.
+const DEVICE_TAIL: Duration = Duration::from_millis(200);
+
+/// How the notice of an output lost within `OUTPUT_PROVEN_AFTER` begins.
+const STOPPED_EARLY: &str = "the output stopped right after opening";
+
+/// Where shared mode stands with the device `--device` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Named {
+    /// None named, or it was not there at startup: the default output.
+    No,
+    Playing,
+    /// Unplugged, or taken by another program: on the default until it is
+    /// back and free (`watch_named_device`).
+    Gone,
+}
+
+impl Named {
+    /// After a lost stream: `found`, whether the named device is listed and
+    /// no other program has it.
+    fn after_loss(self, found: bool) -> Named {
+        match self {
+            _ if found => Named::Playing,
+            Named::No => Named::No,
+            _ => Named::Gone,
+        }
+    }
+
+    /// Exclusive mode took its device back.
+    fn after_return(self) -> Named {
+        match self {
+            Named::Gone => Named::Playing,
+            _ => self,
+        }
+    }
+}
+
+/// Whether shared mode looks for the device `--device` names
+/// (`watch_named_device`).
+fn looks_for_named(named: Named, exclusive: bool, home_away: bool) -> bool {
+    named == Named::Gone && !exclusive && !home_away
+}
+
+/// Whether a surround stream the system moved to another device (`was` →
+/// `now`: speaker order, channel count) sends its channels to the wrong
+/// speakers, or to none.
+fn misrouted(ring: &[crate::channels::Pos], was: &(crate::channels::DeviceOrder, usize), now: &(crate::channels::DeviceOrder, usize)) -> bool {
+    let route = |(order, channels): &(crate::channels::DeviceOrder, usize)| crate::channels::route(ring, order, *channels);
+    ring.len() > 2 && route(was) != route(now)
+}
+
 /// What recovery does about its exclusive-mode device (`home_check`).
 #[derive(Debug, PartialEq, Eq)]
 enum Home {
@@ -2323,9 +2531,13 @@ enum Invalidated {
 /// (SteelSeries GG setting its own default again after an unplug) — and the
 /// stream plays on its own device: WASAPI never rebinds it. `stream_device`
 /// is the endpoint the stream opened on, `default_now` the default's.
-fn on_invalidated(stream_device: Option<&str>, default_now: Option<&str>) -> Invalidated {
+///
+/// `away`: the exclusive-mode device being waited for. Back, Windows can make
+/// it the default at once; the stream plays on where it is until exclusive
+/// mode takes the device (`watch_exclusive_home`), or it moved twice.
+fn on_invalidated(stream_device: Option<&str>, default_now: Option<&str>, away: Option<&str>) -> Invalidated {
     match (stream_device, default_now) {
-        (Some(ours), Some(now)) if ours == now => Invalidated::PlayOn,
+        (Some(ours), Some(now)) if ours == now || away == Some(now) => Invalidated::PlayOn,
         _ => Invalidated::Follow,
     }
 }
@@ -2378,6 +2590,14 @@ const TICK: Duration = Duration::from_millis(50);
 /// A still screen (no visualization moving) is redrawn this often: enough
 /// for the clock and for status messages to come and go on time.
 const IDLE_FRAME: Duration = Duration::from_millis(250);
+
+/// A track opening for longer than this shows its title meanwhile; quicker,
+/// it would only flash without its format.
+const OPEN_UNSEEN: Duration = Duration::from_millis(100);
+
+/// While playing, the session is saved this often (and at every track start):
+/// what a crash or a power cut can lose of it.
+const SAVE_EVERY: Duration = Duration::from_secs(30);
 
 /// After a pause the visualization keeps its frame rate this long, so bars
 /// and peaks fall smoothly to rest.
@@ -2613,6 +2833,7 @@ fn playing_out(state: &PlayerState, producer: Option<&rtrb::Producer<f32>>) -> b
     !decode::producer_should_unstick(state) // quit, `↓`, a jump
         && !state.stream_error.load(Ordering::Relaxed)
         && !state.skip_next.load(Ordering::Relaxed)
+        && !state.seek_before_rate_change()
         && (paused_in_it || !played_out(producer, state.buffer_level.load(Ordering::Relaxed)))
 }
 
@@ -2746,6 +2967,7 @@ mod tests {
         assert!(!pressed(|s| s.prev()), "`↓` was forgotten: the next track came anyway");
         assert!(!pressed(|s| s.jump_to(5)), "a jump waited for the track's end and the switch");
         assert!(!pressed(|s| s.quit()));
+        assert!(!pressed(|s| s.seek(-10)), "`←` did nothing: the track played on to its end");
     }
 
     /// `↑` while paused, the next track at another rate: the track is left at
@@ -3062,7 +3284,7 @@ mod tests {
             thread::spawn(move || {
                 let t = Instant::now();
                 while t.elapsed() < Duration::from_millis(300) {
-                    if t.elapsed() > Duration::from_millis(30) && state.take_drain_request() {
+                    if t.elapsed() > Duration::from_millis(30) && state.take_drain_request(|| ()) {
                         return;
                     }
                     thread::sleep(Duration::from_millis(1));
@@ -3152,10 +3374,17 @@ mod tests {
     #[test]
     fn an_invalidated_stream_plays_on_while_its_device_is_the_default() {
         let sonar = Some("wasapi:{sonar}");
-        assert_eq!(on_invalidated(sonar, sonar), Invalidated::PlayOn);
-        assert_eq!(on_invalidated(sonar, Some("wasapi:{arctis}")), Invalidated::Follow, "the default moved: follow it");
-        assert_eq!(on_invalidated(sonar, None), Invalidated::Follow, "no default: recovery waits for one");
-        assert_eq!(on_invalidated(None, sonar), Invalidated::Follow, "unknown: rebuild, as before");
+        let arctis = Some("wasapi:{arctis}");
+        assert_eq!(on_invalidated(sonar, sonar, None), Invalidated::PlayOn);
+        assert_eq!(on_invalidated(sonar, arctis, None), Invalidated::Follow, "the default moved: follow it");
+        assert_eq!(on_invalidated(sonar, None, None), Invalidated::Follow, "no default: recovery waits for one");
+        assert_eq!(on_invalidated(None, sonar, None), Invalidated::Follow, "unknown: rebuild, as before");
+        // Exclusive mode's device is back and the default again: exclusive
+        // mode takes it in a moment, so shared mode does not move there first.
+        let ka17 = Some("wasapi:{ka17}");
+        assert_eq!(on_invalidated(sonar, ka17, ka17), Invalidated::PlayOn, "two switches for one return");
+        assert_eq!(on_invalidated(sonar, arctis, ka17), Invalidated::Follow, "another default while it is away");
+        assert_eq!(on_invalidated(sonar, None, ka17), Invalidated::Follow);
     }
 
     #[test]
@@ -3314,5 +3543,44 @@ mod tests {
         assert_eq!(st.viz_frame(), Duration::from_micros(16_666), "capped at 60");
         st.set_viz_fps(0);
         assert_eq!(st.viz_frame(), Duration::from_millis(100), "at least 10");
+    }
+
+    #[test]
+    fn a_named_device_is_left_only_while_it_is_gone() {
+        use super::Named::*;
+        assert_eq!(Playing.after_loss(true), Playing, "a format change: it is still there");
+        assert_eq!(Playing.after_loss(false), Gone);
+        assert_eq!(Gone.after_loss(false), Gone, "the default lost too: still looked for");
+        assert_eq!(Gone.after_loss(true), Playing);
+        assert_eq!(No.after_loss(false), No, "never there: nothing to go back to");
+        assert_eq!(No.after_loss(true), Playing);
+    }
+
+    /// `--device KA17 --exclusive`, the KA17 being Windows' default too:
+    /// unplugged and back, it was reopened every 2 s for good. (Back, it is
+    /// the default again, and shared mode moved to it first, which left it
+    /// marked as gone.)
+    #[test]
+    fn a_device_back_in_exclusive_mode_is_no_longer_looked_for() {
+        use super::{looks_for_named, Named::*};
+        let away = Playing.after_loss(false);
+        assert!(!looks_for_named(away, false, true), "exclusive mode looks for it itself");
+        assert!(!looks_for_named(away.after_return(), false, false), "back: nothing is missing");
+        assert!(!looks_for_named(away, true, false), "never while exclusive mode plays");
+        assert!(looks_for_named(away, false, false), "shared mode goes back to it");
+        assert_eq!(No.after_return(), No, "none was named");
+    }
+
+    /// AirPods connecting while 5.1 plays on eight speakers: macOS moves the
+    /// stream, and only the front pair was heard.
+    #[test]
+    fn a_surround_stream_moved_to_other_speakers_is_reopened() {
+        use crate::channels::{DeviceOrder::*, Pos::*, STEREO};
+        let ring = [FL, FR, FC, Lfe, BL, BR];
+        let was = (Wave, 8);
+        assert!(super::misrouted(&ring, &was, &(Wave, 2)), "the centre and the surrounds are lost");
+        assert!(super::misrouted(&ring, &was, &(Alsa, 8)), "other places");
+        assert!(!super::misrouted(&ring, &was, &(Wave, 8)), "the same places");
+        assert!(!super::misrouted(&STEREO, &was, &(Wave, 2)), "stereo plays on");
     }
 }

@@ -154,7 +154,9 @@ pub fn mark_now(sync: &mut TrackSync, map: &TimeMap, score: &Score, now: f64) {
     let start = |i: usize| map.secs(score.bars[i].start_q).map_or(f64::MAX, |t| (t - now).abs());
     let bar = if b + 1 < score.bars.len() && start(b + 1) < start(b) { b + 1 } else { b };
     sync.marks.retain(|m| m.0 != bar);
-    sync.marks.push((bar, now));
+    // The nudge goes on top of every mark (`secs`): off again here, or the bar
+    // started that much after now.
+    sync.marks.push((bar, now - sync.nudge));
 }
 
 /// `,` / `.`: move the mark made last `by` bars (it snapped to the wrong
@@ -184,18 +186,6 @@ pub fn undo_mark(sync: &mut TrackSync) {
     sync.marks.pop();
 }
 
-/// Entries read one by one (a bad one is dropped, not the file); false when
-/// the file is not a JSON object at all, so it is never saved over.
-fn parse_store(text: &str) -> (HashMap<String, TrackSync>, bool) {
-    match serde_json::from_str::<serde_json::Value>(text) {
-        Ok(serde_json::Value::Object(o)) => {
-            let map = o.into_iter().filter_map(|(k, v)| Some((k, serde_json::from_value(v).ok()?))).collect();
-            (map, true)
-        }
-        _ => (HashMap::new(), false),
-    }
-}
-
 /// Per-track sync, remembered in `tab_sync.json` (audio path → sync).
 #[derive(Default)]
 pub struct SyncStore {
@@ -214,9 +204,7 @@ impl SyncStore {
     }
 
     pub fn load() -> Self {
-        let (map, writable) = Self::file()
-            .and_then(|f| crate::config::read_json_text(&f))
-            .map_or((HashMap::new(), true), |t| parse_store(&t));
+        let (map, writable) = Self::file().map_or((HashMap::new(), true), |f| crate::config::read_store(&f));
         SyncStore { map, readonly: !writable }
     }
 
@@ -368,8 +356,8 @@ fn settle(found: Vec<(f64, f64, bool)>) -> Vec<(f64, f64)> {
 /// playback does), at most `max_secs` of it, channels averaged, and averaged
 /// down to about 2 kHz (by a whole factor of the rate, so time stays exact;
 /// the kick band is far below it) — a 30-minute 192 kHz file would otherwise
-/// be over a gigabyte.
-pub fn decode_mono(path: &Path, max_secs: f64) -> Result<(Vec<f32>, u32), String> {
+/// be over a gigabyte. Ends with an error once `stopped`.
+pub fn decode_mono(path: &Path, max_secs: f64, stopped: &dyn Fn() -> bool) -> Result<(Vec<f32>, u32), String> {
     use symphonia::core::codecs::audio::AudioDecoderOptions;
     use symphonia::core::formats::probe::Hint;
     use symphonia::core::formats::{FormatOptions, TrackType};
@@ -401,6 +389,9 @@ pub fn decode_mono(path: &Path, max_secs: f64) -> Result<(Vec<f32>, u32), String
     let limit = (max_secs * rate as f64) as usize / factor;
     let (mut out, mut tmp, mut acc, mut n) = (Vec::new(), Vec::new(), 0.0f32, 0);
     while out.len() < limit {
+        if stopped() {
+            return Err("stopped".into());
+        }
         let pkt = match format.next_packet() {
             Ok(Some(p)) => p,
             Ok(None) => break,
@@ -597,9 +588,9 @@ mod tests {
     #[test]
     fn a_damaged_store_keeps_the_good_entries_and_is_never_overwritten() {
         let good = serde_json::to_string(&sync(&[(0, 1.0)], 0.0)).unwrap();
-        let (m, w) = parse_store(&format!(r#"{{"/a": {good}, "/b": {{"nudge": "x"}}}}"#));
+        let (m, w) = crate::config::parse_store::<TrackSync>(&format!(r#"{{"/a": {good}, "/b": {{"nudge": "x"}}}}"#));
         assert!(w && m.len() == 1 && m.contains_key("/a"));
-        let (m, w) = parse_store("not json");
+        let (m, w) = crate::config::parse_store::<TrackSync>("not json");
         assert!(m.is_empty() && !w);
     }
 
@@ -754,14 +745,15 @@ mod tests {
     #[test]
     fn decoding_drops_aac_priming_and_averages_down_to_about_2_khz() {
         let f = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sine_aac_editlist.m4a");
-        let (mono, rate) = decode_mono(&f, 60.0).unwrap();
+        let (mono, rate) = decode_mono(&f, 60.0, &|| false).unwrap();
         assert_eq!(rate, 2100, "44.1 kHz / 21");
         // 1 s of sine after 1024 priming frames (and some padding): with the
         // priming the first ~49 ms would be the encoder's silence.
         assert!((2100..2150).contains(&mono.len()), "{}", mono.len());
         assert!(mono[..20].iter().any(|x| x.abs() > 0.05), "the sine from the start");
-        assert!(decode_mono(&f, 0.5).unwrap().0.len() <= 1050, "max_secs caps it");
-        assert!(decode_mono(Path::new("/no/such.flac"), 60.0).is_err());
+        assert!(decode_mono(&f, 0.5, &|| false).unwrap().0.len() <= 1050, "max_secs caps it");
+        assert!(decode_mono(Path::new("/no/such.flac"), 60.0, &|| false).is_err());
+        assert!(decode_mono(&f, 60.0, &|| true).is_err(), "stopped when nobody waits for it");
     }
 
     /// A real score against its recording: `KEET_TAB_GP=<file.gp>
@@ -780,7 +772,7 @@ mod tests {
         };
         let s = crate::gp::read_score(Path::new(&gp)).unwrap();
         let t0 = std::time::Instant::now();
-        let (mono, rate) = decode_mono(Path::new(&audio), 30.0 * 60.0).unwrap();
+        let (mono, rate) = decode_mono(Path::new(&audio), 30.0 * 60.0, &|| false).unwrap();
         let decoded = t0.elapsed();
         let onsets = onset_curve(&mono, rate);
         let y = sync(&[(0, bar1.parse().unwrap())], 0.0);
@@ -806,5 +798,17 @@ mod tests {
             let (m, f) = (map.secs(q).unwrap(), fixed.secs(q).unwrap());
             println!("bar {:4}  q {q:7.1}  map {m:7.2} s  tracked {f:7.2} s  drift {:+.2} s", b + 1, f - m);
         }
+    }
+
+    #[test]
+    fn enter_puts_the_bar_at_now_with_a_nudge_set() {
+        let bars = (0..80).map(|i| crate::tab::Bar { start_q: 4.0 * i as f64, len_q: 4.0, time_sig: (4, 4), tempos: vec![(0.0, 120.0)], section: None }).collect();
+        let s = Score { title: String::new(), artist: String::new(), bars, parts: vec![], lyrics: vec![] };
+        let mut y = TrackSync { nudge: 0.2, marks: vec![(0, 0.0)], ..Default::default() };
+        let m = TimeMap::new(&s, &y, &[]);
+        mark_now(&mut y, &m, &s, 81.0); // bar 40 is drawn at 80.2 and really starts now
+        assert!(y.marks.iter().any(|m| m.0 == 40), "{:?}", y.marks);
+        let at = TimeMap::new(&s, &y, &[]).secs(160.0).unwrap();
+        assert!((at - 81.0).abs() < 1e-6, "Enter at 81.0 put bar 40 at {at}");
     }
 }

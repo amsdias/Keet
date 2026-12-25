@@ -5,11 +5,9 @@
 use symphonia::core::errors::Result;
 use symphonia::core::formats::probe::{ProbeDataMatchSpec, ProbeFormatData, ProbeableFormat, Score, Scoreable};
 use symphonia::core::formats::{FormatId, FormatInfo, FormatOptions, FormatReader};
-use std::io::{Seek, SeekFrom};
-
 use symphonia::core::io::{MediaSource, MediaSourceStream, ReadBytes, ScopedStream};
 
-use super::{refuse, DsdReader, Interleave, Layout, MAX_ID3};
+use super::{go_to, refuse, DsdReader, Interleave, Layout, MAX_ID3};
 
 const INFO: FormatInfo = FormatInfo {
     format: FormatId::new(symphonia::core::common::FourCc::new(*b"DSF ")),
@@ -23,6 +21,8 @@ pub struct DsfReader<'s>(DsdReader<'s>);
 impl<'s> DsfReader<'s> {
     pub fn try_new(mut mss: MediaSourceStream<'s>, opts: FormatOptions) -> Result<Self> {
         let file_len = mss.byte_len();
+        // Where the DSF itself starts: behind a tag someone put in front of it.
+        let base = mss.pos();
         if mss.read_quad_bytes()? != *b"DSD " {
             return refuse("dsf: not a DSF file");
         }
@@ -35,7 +35,7 @@ impl<'s> DsfReader<'s> {
         let fmt_size = mss.read_u64()?;
         let _version = mss.read_u32()?;
         let format_id = mss.read_u32()?;
-        let _channel_type = mss.read_u32()?;
+        let channel_type = mss.read_u32()?;
         let channels = mss.read_u32()?;
         let rate = mss.read_u32()?;
         let bits = mss.read_u32()?;
@@ -54,18 +54,21 @@ impl<'s> DsfReader<'s> {
         let data_size = mss.read_u64()?;
         let layout = Layout {
             channels,
+            centre_bass: channel_type == 5,
             rate,
             samples,
-            data_start: 28 + 52 + 12,
+            data_start: base + 28 + 52 + 12,
             data_len: data_size.checked_sub(12).ok_or(symphonia::core::errors::Error::DecodeError("dsf: damaged data chunk"))?,
             interleave: Interleave::Block { block },
         };
         layout.check(file_len, "dsf")?;
-        // The ID3 tag at the metadata offset, if it is inside the file.
+        // The ID3 tag at the metadata offset, if it is inside the file (and
+        // there is a way back from it to the audio).
+        let tag_at = base.saturating_add(meta_at);
         let id3 = match file_len {
-            Some(len) if meta_at > 0 && meta_at < len && len - meta_at <= MAX_ID3 => {
-                mss.seek(SeekFrom::Start(meta_at))?;
-                let mut tag = vec![0u8; (len - meta_at) as usize];
+            Some(len) if meta_at > 0 && tag_at < len && len - tag_at <= MAX_ID3 && mss.is_seekable() => {
+                go_to(&mut mss, tag_at)?;
+                let mut tag = vec![0u8; (len - tag_at) as usize];
                 mss.read_buf_exact(&mut tag).ok().map(|_| tag)
             }
             _ => None,
@@ -99,6 +102,7 @@ impl ProbeableFormat<'_> for DsfReader<'_> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use symphonia::core::errors::{Error, SeekErrorKind};
     use symphonia::core::formats::{SeekMode, SeekTo};
     use symphonia::core::units::Timestamp;
 
@@ -160,6 +164,52 @@ pub(crate) mod tests {
     pub(crate) fn open(bytes: Vec<u8>) -> Result<DsfReader<'static>> {
         let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes)), Default::default());
         DsfReader::try_new(mss, FormatOptions::default())
+    }
+
+    /// A stream that only goes forward: a server that takes no ranges.
+    struct OneWay(std::io::Cursor<Vec<u8>>);
+    impl std::io::Read for OneWay {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Seek for OneWay {
+        fn seek(&mut self, _: std::io::SeekFrom) -> std::io::Result<u64> {
+            Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "one way"))
+        }
+    }
+    impl symphonia::core::io::MediaSource for OneWay {
+        fn is_seekable(&self) -> bool {
+            false
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.0.get_ref().len() as u64)
+        }
+    }
+
+    /// `file` opened through Keet's probe, as a track is.
+    pub(crate) fn probed(file: Vec<u8>, ext: &str, one_way: bool) -> Result<Box<dyn FormatReader>> {
+        let cursor = std::io::Cursor::new(file);
+        let source: Box<dyn MediaSource> = if one_way { Box::new(OneWay(cursor)) } else { Box::new(cursor) };
+        let mut hint = symphonia::core::formats::probe::Hint::new();
+        hint.with_extension(ext);
+        crate::codecs::probe().probe(&hint, MediaSourceStream::new(source, Default::default()), Default::default(), Default::default())
+    }
+
+    /// Every packet's bytes, one after another.
+    pub(crate) fn audio(r: &mut dyn FormatReader) -> Vec<u8> {
+        std::iter::from_fn(|| r.next_packet().unwrap()).flat_map(|p| p.data.to_vec()).collect()
+    }
+
+    pub(crate) fn titles(r: &mut dyn FormatReader) -> Vec<String> {
+        crate::metadata::revisions_newest_first(r)
+            .iter()
+            .flat_map(|r| r.media.tags.iter())
+            .filter_map(|t| match &t.std {
+                Some(symphonia::core::meta::StandardTag::TrackTitle(s)) => Some(s.to_string()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn params(r: &DsfReader) -> symphonia::core::codecs::audio::AudioCodecParameters {
@@ -235,6 +285,44 @@ pub(crate) mod tests {
         assert_eq!(title.as_deref(), Some("Aria"));
     }
 
+    /// Some taggers put an ID3v2 tag before the format's own header: read from
+    /// the start of the file, the tag played as noise.
+    #[test]
+    fn a_tag_in_front_moves_the_audio_and_the_end_tag() {
+        let file = make_dsf(2, 2_822_400, 100_000, 4096, |c, at| (at * 7) as u8 ^ c as u8, Some(&id3_title("Aria")));
+        let plain = audio(&mut open(file.clone()).unwrap());
+        let mut r = probed([id3_title("Front"), file].concat(), "dsf", false).unwrap();
+        assert!(audio(r.as_mut()) == plain, "the same audio");
+        assert!(titles(r.as_mut()).contains(&"Aria".to_string()), "{:?}", titles(r.as_mut()));
+    }
+
+    /// The tag at the end is read only where the way back is open: looking
+    /// for it on a server that takes no ranges refused the whole file.
+    #[test]
+    fn a_one_way_stream_plays_without_its_end_tag() {
+        let file = make_dsf(2, 2_822_400, 8 * 300_000, 4096, |c, at| (at * 7) as u8 ^ c as u8, Some(&id3_title("Aria")));
+        let plain = audio(&mut open(file.clone()).unwrap());
+        assert!(audio(probed(file.clone(), "dsf", true).unwrap().as_mut()) == plain);
+        // A seek goes forward by reading on; back is refused, not taken and
+        // then failed on by the next read.
+        let mut r = probed(file, "dsf", true).unwrap();
+        let mut to = |byte: i64| r.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(byte * 8), track_id: 0 }).map(|_| r.next_packet());
+        assert_eq!(to(200_000).unwrap().unwrap().unwrap().data[0], ((200_000u32 * 7) as u8).reverse_bits());
+        assert!(matches!(to(0), Err(Error::SeekError(SeekErrorKind::ForwardOnly))));
+    }
+
+    /// Two four-channel layouts: 4 is quad, 5 is L R C LFE.
+    #[test]
+    fn the_channel_type_tells_quad_from_centre_and_bass() {
+        use symphonia::core::audio::{Channels, Position};
+        let front = Position::FRONT_LEFT | Position::FRONT_RIGHT;
+        for (kind, rest) in [(4, Position::REAR_LEFT | Position::REAR_RIGHT), (5, Position::FRONT_CENTER | Position::LFE1)] {
+            let mut f = make_dsf(4, 2_822_400, 10_000, 4096, |_, _| 0x69, None);
+            f[48] = kind;
+            assert_eq!(params(&open(f).unwrap()).channels, Some(Channels::Positioned(front | rest)), "type {kind}");
+        }
+    }
+
     /// The real files (`KEET_DSD_DIR=~/Music/local cargo test real_files_open -- --ignored`).
     #[test]
     #[ignore]
@@ -257,5 +345,47 @@ pub(crate) mod tests {
             println!("{}: {packets} packets", p.display());
             assert!(packets > 0);
         }
+    }
+
+    #[test]
+    fn a_seek_lands_on_a_whole_payload_frame() {
+        // DoP and native DSD frames are two bytes.
+        let mut r = open(make_dsf(2, 2_822_400, 100_000, 4096, |_, at| at as u8, None)).unwrap();
+        let s = r.seek(SeekMode::Accurate, SeekTo::Timestamp { ts: Timestamp::new(70_008), track_id: 0 }).unwrap();
+        assert_eq!(s.actual_ts.get(), 70_000);
+        assert_eq!(r.next_packet().unwrap().unwrap().data.len() % 4, 0);
+    }
+
+    /// A source counting the reads that reach it.
+    struct Counted(std::io::Cursor<Vec<u8>>, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+    impl std::io::Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.0.read(buf)
+        }
+    }
+    impl std::io::Seek for Counted {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+    impl symphonia::core::io::MediaSource for Counted {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.0.get_ref().len() as u64)
+        }
+    }
+
+    #[test]
+    fn reading_on_keeps_the_read_buffer() {
+        let file = make_dsf(2, 2_822_400, 8 * 4096 * 256, 4096, |_, at| at as u8, None);
+        let (len, reads) = (file.len(), std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+        let mss = MediaSourceStream::new(Box::new(Counted(std::io::Cursor::new(file), reads.clone())), Default::default());
+        let mut r = DsfReader::try_new(mss, FormatOptions::default()).unwrap();
+        while r.next_packet().unwrap().is_some() {}
+        let reads = reads.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(reads < len / 16_384, "{reads} reads for {len} bytes");
     }
 }

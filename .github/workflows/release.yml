@@ -17,14 +17,18 @@ env:
   RUST_VERSION: "1.98.1"
 
 jobs:
-  # A tag is no reason to ship untested code.
+  # A tag is no reason to ship untested code. On every OS that is built for:
+  # platform code only compiles, and its tests only run, where it runs.
   test:
-    name: Test
+    name: Test (${{ matrix.os }})
     # Only in the public repo: Actions there are free, and every change lands
     # there. The private copy would spend its minutes (macOS counts 10x) on
     # the same runs. Build and publish need this job, so they are skipped with it.
     if: github.repository == 'amsdias/Keet'
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -34,10 +38,14 @@ jobs:
           toolchain: ${{ env.RUST_VERSION }}
 
       - name: Install Linux deps
+        if: runner.os == 'Linux'
         uses: ./.github/actions/linux-deps
 
+      # --locked, here and below: a Cargo.lock that no longer matches
+      # Cargo.toml (a tag with no version bump) stops the release instead of
+      # being rewritten in silence.
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
   build:
     name: Build (${{ matrix.target }})
@@ -93,7 +101,7 @@ jobs:
         uses: ./.github/actions/linux-deps
 
       - name: Build
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Prepare artifact
         run: |
@@ -120,7 +128,7 @@ jobs:
       - name: Build and compress the second macOS target
         if: matrix.extra_target
         run: |
-          cargo build --release --target ${{ matrix.extra_target }}
+          cargo build --release --locked --target ${{ matrix.extra_target }}
           mkdir dist/extra
           cp target/${{ matrix.extra_target }}/release/${{ matrix.bin }} LICENSE THIRD_PARTY_LICENSES dist/extra/
           tar -czf dist/${{ matrix.extra_out }}.tar.gz -C dist/extra ${{ matrix.bin }} LICENSE THIRD_PARTY_LICENSES

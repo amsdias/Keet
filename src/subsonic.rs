@@ -145,7 +145,10 @@ impl Client {
     /// carries every field the server sends (path, genre, dates …), and its
     /// leftovers held tens of MB after listing a large library. An answer
     /// that is not `ok`, or not shaped as expected, goes the general way.
-    fn song_list(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<Vec<Song>, ServerError> {
+    ///
+    /// Also how many entries were LISTED: one that does not read as a song is
+    /// left out, and a page is the last one by what it listed, not by that.
+    fn song_list(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<(Vec<Song>, usize), ServerError> {
         #[derive(serde::Deserialize)]
         struct Envelope {
             #[serde(rename = "subsonic-response")]
@@ -174,7 +177,8 @@ impl Client {
         match serde_json::from_str::<Envelope>(&text) {
             Ok(Envelope { r }) if r.status == "ok" => {
                 let list = r.search.map(|s| s.song).or(r.playlist.map(|p| p.entry)).unwrap_or_default();
-                Ok(list.into_iter().filter_map(|s| s.0).collect())
+                let listed = list.len();
+                Ok((list.into_iter().filter_map(|s| s.0).collect(), listed))
             }
             _ => parse_response(&text).map(|r| songs_at(&r, &[if endpoint == "search3" { "searchResult3" } else { "playlist" }, if endpoint == "search3" { "song" } else { "entry" }])),
         }
@@ -201,7 +205,7 @@ impl Client {
 }
 
 /// The `subsonic-response` of an answer's text, if it says `ok`.
-fn parse_response(text: &str) -> Result<serde_json::Value, ServerError> {
+pub(crate) fn parse_response(text: &str) -> Result<serde_json::Value, ServerError> {
     let mut v: serde_json::Value =
         serde_json::from_str(text).map_err(|_| ServerError::Protocol("not a Subsonic server".into()))?;
     let r = v.get_mut("subsonic-response").map(serde_json::Value::take)
@@ -244,11 +248,11 @@ impl Client {
                     let (offset, count) = ((page * PAGE).to_string(), PAGE.to_string());
                     let got = self
                         .song_list("search3", &[("query", ""), ("songCount", &count), ("songOffset", &offset), ("artistCount", "0"), ("albumCount", "0")]);
-                    if got.as_ref().map_or(true, |s| s.len() < PAGE) {
+                    if got.as_ref().map_or(true, |(_, listed)| *listed < PAGE) {
                         end.fetch_min(page, Ordering::Relaxed);
                     }
                     if let Ok(mut p) = pages.lock() {
-                        p.insert(page, got);
+                        p.insert(page, got.map(|(songs, _)| songs));
                     }
                 });
             }
@@ -278,7 +282,7 @@ impl Client {
 
     /// A playlist's songs, in its order.
     pub fn playlist(&self, id: &str) -> Result<Vec<Song>, ServerError> {
-        self.song_list("getPlaylist", &[("id", id)])
+        self.song_list("getPlaylist", &[("id", id)]).map(|(songs, _)| songs)
     }
 
     /// The song's own file, never a transcode.
@@ -297,10 +301,11 @@ impl Client {
     }
 }
 
-/// The songs under `path` in a response; a song that does not read is left out.
-fn songs_at(r: &serde_json::Value, path: &[&str]) -> Vec<Song> {
+/// The songs under `path` in a response (one that does not read is left out),
+/// and how many entries were listed there.
+fn songs_at(r: &serde_json::Value, path: &[&str]) -> (Vec<Song>, usize) {
     let list = path.iter().try_fold(r, |v, k| v.get(*k)).and_then(|v| v.as_array());
-    list.map(|l| l.iter().filter_map(song_of).collect()).unwrap_or_default()
+    list.map(|l| (l.iter().filter_map(song_of).collect(), l.len())).unwrap_or_default()
 }
 
 /// A song from one listed entry: an object that reads as one, else nothing
@@ -514,7 +519,7 @@ mod tests {
     fn subsonic_home_scrobbles() {
         let c = home_client();
         let r = c.call("search3", &[("query", ""), ("songCount", "1"), ("artistCount", "0"), ("albumCount", "0")]).unwrap();
-        let id = songs_at(&r, &["searchResult3", "song"])[0].id.clone();
+        let id = songs_at(&r, &["searchResult3", "song"]).0[0].id.clone();
         let plays = || c.call("getSong", &[("id", &id)]).unwrap()["song"]["playCount"].as_i64().unwrap_or(0);
         let before = plays();
         c.scrobble(&id, false);
@@ -580,5 +585,20 @@ mod tests {
             }
             println!("{suffix}: {:.1} s long; seek to {mid:.2} s and the {decoded} packets after it in {:?}", secs.unwrap_or(0.0), t.elapsed());
         }
+    }
+
+    /// 1234 songs, one of them (in the first page) with a track number that is
+    /// not one: only that song is lost, not every page after it.
+    #[test]
+    fn one_damaged_entry_does_not_end_the_listing() {
+        let fake = FakeServer::start(|r: &Req| {
+            let off: usize = r.query["songOffset"].parse().unwrap();
+            let count: usize = r.query["songCount"].parse().unwrap();
+            let songs: Vec<String> = (off..(off + count).min(1234))
+                .map(|i| format!(r#"{{"id":"{i}","suffix":"flac","track":{}}}"#, if i == 7 { -1 } else { 1 }))
+                .collect();
+            Resp::ok(format!(r#"{{"subsonic-response":{{"status":"ok","searchResult3":{{"song":[{}]}}}}}}"#, songs.join(",")))
+        });
+        assert_eq!(client(&fake.url()).songs().unwrap().len(), 1233, "only the damaged song is lost");
     }
 }

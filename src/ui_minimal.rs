@@ -105,7 +105,10 @@ fn draw_player(f: &mut Frame, cx: &mut Ctx) {
     // progress bar and total time hold still while the cover and SIGNAL come
     // and go in the space to their right.
     let cover_size = crate::cover::CoverSize::MINIMAL;
-    let (ident_w, show_signal, show_cover, gap) = minimal_layout(term_w, cx.ui.cover_enabled);
+    // The cover needs its rows too, and one spare below (a Sixel image at the
+    // screen's last row scrolls it).
+    let cover_fits = y + SIGNAL_TOP + cover_size.rows as usize <= (area.height as usize).saturating_sub(1);
+    let (ident_w, show_signal, show_cover, gap) = minimal_layout(term_w, cx.ui.cover_enabled && cover_fits);
 
     // Build the SIGNAL pairs up front.
     let vol = state.volume.load(Ordering::Relaxed);

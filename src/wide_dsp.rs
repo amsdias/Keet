@@ -12,11 +12,13 @@ use crate::eq::EqChain;
 const LIMITER_RELEASE_SECS: f32 = 2000.0 / 44_100.0;
 
 pub struct WideDsp {
-    channels: usize,
+    pub channels: usize,
     positions: Vec<Pos>,
     /// One EQ per pair of channels (the last pair padded with silence).
     eqs: Vec<EqChain>,
     pair: Vec<f32>,
+    balance: crate::fade::Balance,
+    rate: f32,
     limiter_gain: f32,
     limiter_release: f32,
 }
@@ -30,20 +32,28 @@ impl WideDsp {
             eqs: vec![eq.clone(); channels.div_ceil(2)],
             positions,
             pair: Vec::new(),
+            balance: Default::default(),
+            rate: rate as f32,
             limiter_gain: 1.0,
             limiter_release: 1.0 - (-1.0 / (LIMITER_RELEASE_SECS * rate.max(1) as f32)).exp(),
         }
     }
 
-    /// The EQ changed: every pair takes it (its filters start fresh).
-    pub fn resync_eq(&mut self, eq: &EqChain) {
-        for e in &mut self.eqs {
-            *e = eq.clone();
-        }
+    /// The EQ changed: `load` it into every pair's (which fades to it, as the
+    /// stereo one does).
+    pub fn load_eq(&mut self, load: impl Fn(&mut EqChain)) {
+        self.eqs.iter_mut().for_each(load);
     }
 
-    /// Run the chain in place over interleaved frames.
-    pub fn process(&mut self, frames: &mut [f32], rg_linear: f32, balance: i32) {
+    /// The audio jumps (a seek, a skip): nothing of what came before stays.
+    pub fn reset(&mut self) {
+        self.eqs.iter_mut().for_each(EqChain::reset);
+        self.limiter_gain = 1.0;
+    }
+
+    /// Run the chain in place over interleaved frames. Returns the peak before
+    /// the limiter (for the clip lamp).
+    pub fn process(&mut self, frames: &mut [f32], rg_linear: f32, balance: i32) -> f32 {
         let ch = self.channels;
         let n = frames.len() / ch;
         // EQ, pair by pair (channel 2k with 2k+1, the last padded).
@@ -69,20 +79,19 @@ impl WideDsp {
         if rg_linear != 1.0 {
             frames.iter_mut().for_each(|s| *s *= rg_linear);
         }
-        if balance != 0 {
-            let left = ((100 - balance) as f32 / 100.0).clamp(0.0, 1.0);
-            let right = ((100 + balance) as f32 / 100.0).clamp(0.0, 1.0);
-            for (c, pos) in self.positions.iter().enumerate() {
-                let g = match pos {
-                    Pos::FL | Pos::BL | Pos::SL => left,
-                    Pos::FR | Pos::BR | Pos::SR => right,
-                    _ => continue,
-                };
-                for f in 0..n {
-                    frames[f * ch + c] *= g;
+        if self.balance.aim(balance, self.rate) {
+            for frame in frames.chunks_exact_mut(ch) {
+                let (left, right) = self.balance.next();
+                for (s, pos) in frame.iter_mut().zip(&self.positions) {
+                    match pos {
+                        Pos::FL | Pos::BL | Pos::SL => *s *= left,
+                        Pos::FR | Pos::BR | Pos::SR => *s *= right,
+                        _ => {}
+                    }
                 }
             }
         }
+        let peak_in = crate::decode::chain_peak(frames);
         // The limiter: one gain for the whole frame, never clipping.
         for frame in frames.chunks_mut(ch) {
             for s in frame.iter_mut() {
@@ -104,6 +113,7 @@ impl WideDsp {
         if self.limiter_gain > 0.9999 {
             self.limiter_gain = 1.0;
         }
+        peak_in
     }
 }
 
@@ -156,6 +166,20 @@ mod tests {
     }
 
     #[test]
+    fn a_balance_change_moves_without_a_step() {
+        let mut d = WideDsp::new(FIVE_ONE.to_vec(), 48_000, &flat());
+        let mut right = Vec::new();
+        for balance in [0, -50, 0] {
+            let mut x = [0.5f32; 6 * 1024];
+            d.process(&mut x, 1.0, balance);
+            right.extend(x.chunks(6).map(|f| f[1]));
+        }
+        assert_eq!((right[1023], right[2047], right[3071]), (0.5, 0.25, 0.5));
+        let step = right.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0, f32::max);
+        assert!(step < 0.001, "a step of {step}");
+    }
+
+    #[test]
     fn the_eq_reaches_every_pair() {
         let mut eq = EqChain::new();
         eq.load_preset(&crate::eq::builtin_presets()[1], 48_000.0);
@@ -168,5 +192,33 @@ mod tests {
             let changed = (0..4800).any(|f| (x[f * 6 + c] - tone[f * 6 + c]).abs() > 1e-4);
             assert!(changed, "channel {c} equalised");
         }
+    }
+
+    #[test]
+    fn an_eq_change_goes_on_from_the_filters_as_they_are() {
+        let rate = 48_000u32;
+        let bass = &crate::eq::builtin_presets()[1];
+        let mut eq = EqChain::new();
+        eq.load_preset(bass, rate as f32);
+        // Stopped at the crest of a 40 Hz tone (300 frames = a quarter wave).
+        let tone = |from: usize, n: usize| -> Vec<f32> {
+            (from..from + n).flat_map(|i| [0.2 * (std::f32::consts::TAU * 40.0 * i as f32 / rate as f32).sin(); 6]).collect()
+        };
+        let run = |after: &dyn Fn(&mut WideDsp)| {
+            let mut dsp = WideDsp::new(FIVE_ONE.to_vec(), rate, &eq);
+            dsp.process(&mut tone(0, rate as usize + 300), 1.0, 0);
+            after(&mut dsp);
+            let mut next = tone(rate as usize + 300, 480);
+            dsp.process(&mut next, 1.0, 0);
+            next
+        };
+        let on = run(&|_| {});
+        let same = run(&|d| d.load_eq(|e| e.load_preset(bass, rate as f32)));
+        let worst = on.iter().zip(&same).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max);
+        assert!(worst < 1e-4, "the same EQ moved the output by {worst}");
+        // A jump in the audio, on the other hand, starts it afresh.
+        let mut fresh = tone(rate as usize + 300, 480);
+        WideDsp::new(FIVE_ONE.to_vec(), rate, &eq).process(&mut fresh, 1.0, 0);
+        assert_eq!(run(&|d| d.reset()), fresh);
     }
 }

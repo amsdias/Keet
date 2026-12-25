@@ -1,22 +1,8 @@
 fn main() {
-    // Emit GIT_VERSION from `git describe --tags --always`, falling back to Cargo version.
-    let version = std::process::Command::new("git")
-        .args(["describe", "--tags", "--always"])
-        .output()
-        .ok()
-        .and_then(|o| if o.status.success() { Some(o.stdout) } else { None })
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
-    println!("cargo:rustc-env=GIT_VERSION={version}");
-    // Re-run when the version can change: HEAD moving to another branch or
-    // commit, the current branch getting a new commit (its ref file — HEAD
-    // itself does not change on a commit), a tag, or refs being packed. Paths
-    // come from git itself (`rev-parse --git-path`): in a worktree or a
-    // submodule `.git` is a file pointing elsewhere, and hard-coded `.git/…`
-    // paths watched nothing there.
-    let git = |args: &[&str]| {
+    // git, only when the repository is Keet's own: a source archive unpacked
+    // inside another one (an AUR clone, a home folder kept in git) reported
+    // THAT repository's version.
+    let run_git = |args: &[&str]| {
         std::process::Command::new("git")
             .args(args)
             .output()
@@ -26,6 +12,20 @@ fn main() {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
     };
+    let here = std::env::var("CARGO_MANIFEST_DIR").ok().and_then(|d| std::fs::canonicalize(d).ok());
+    let top = run_git(&["rev-parse", "--show-toplevel"]).and_then(|d| std::fs::canonicalize(d).ok());
+    let own = here.is_some() && here == top;
+    let git = |args: &[&str]| if own { run_git(args) } else { None };
+    // Emit GIT_VERSION from `git describe --tags --always`, falling back to Cargo version.
+    let version = git(&["describe", "--tags", "--always"])
+        .unwrap_or_else(|| format!("v{}", env!("CARGO_PKG_VERSION")));
+    println!("cargo:rustc-env=GIT_VERSION={version}");
+    // Re-run when the version can change: HEAD moving to another branch or
+    // commit, the current branch getting a new commit (its ref file — HEAD
+    // itself does not change on a commit), a tag, or refs being packed. Paths
+    // come from git itself (`rev-parse --git-path`): in a worktree or a
+    // submodule `.git` is a file pointing elsewhere, and hard-coded `.git/…`
+    // paths watched nothing there.
     //
     // A path that does not exist is not watched (cargo would rerun the
     // script on every build), with one exception: the branch's loose ref is

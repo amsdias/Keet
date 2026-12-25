@@ -26,13 +26,15 @@ pub struct Gapless {
 impl Gapless {
     /// With no recorded length, work it out from the container's frame count:
     /// what is left after the priming and the padding. An iTunSMPB with a
-    /// length field of 0 left the priming inside the track's duration.
+    /// length field of 0 left the priming inside the track's duration; one
+    /// longer than the file itself is corrupt, and counts as none.
     pub fn with_length_from(self, container_frames: u64) -> Self {
         let derived = (container_frames > 0)
             .then(|| container_frames.checked_sub(self.delay + self.padding))
             .flatten()
             .filter(|&l| l > 0);
-        Self { length: self.length.or(derived), ..self }
+        let recorded = self.length.filter(|&l| container_frames == 0 || l <= container_frames);
+        Self { length: recorded.or(derived), ..self }
     }
 }
 
@@ -76,6 +78,10 @@ pub fn from_itunsmpb(value: &str) -> Option<Gapless> {
         .collect::<Option<_>>()?;
     let [_, delay, padding, length] = fields[..] else { return None };
     if delay == 0 && length == 0 && padding == 0 {
+        return None;
+    }
+    // No encoder adds a second or more: a corrupt value trimmed the whole track.
+    if delay.max(padding) > 0xFFFF {
         return None;
     }
     Some(Gapless { delay, length: (length > 0).then_some(length), padding })
@@ -140,7 +146,15 @@ pub fn from_mp4_edit_list(f: &mut dyn MediaSource, sample_rate: u32, track_id: O
             return None;
         }
         let frames = |units: u128, ts: u32| (units * sample_rate as u128 / ts as u128) as u64;
-        let length = frames(segment as u128, movie_ts);
+        // That timescale is often coarse (600 or 1000 a second: up to 1.7 ms
+        // gained or lost at a join). The media header counts samples: within
+        // one movie tick of the edit it is the same length, exactly.
+        let from_media = duration(&mut *f, mdhd).and_then(|d| d.checked_sub(media_time as u64));
+        let tick = |media: u64| (media as u128 * movie_ts as u128).abs_diff(segment as u128 * media_ts as u128) <= media_ts as u128;
+        let length = match from_media.filter(|&m| tick(m)) {
+            Some(media) => frames(media as u128, media_ts),
+            None => frames(segment as u128, movie_ts),
+        };
         return Some(Gapless { delay: frames(media_time as u128, media_ts), length: (length > 0).then_some(length), padding: 0 });
     }
     None
@@ -167,11 +181,11 @@ fn children(f: &mut dyn MediaSource, start: u64, end: u64) -> Vec<([u8; 4], u64,
             },
             n => (n as u64, 8),
         };
-        if size < header || pos + size > end {
-            break; // corrupt: stop rather than wander
-        }
-        out.push((kind, pos + header, pos + size));
-        pos += size;
+        // Corrupt: stop rather than wander (a size that wraps went back to
+        // atoms already read, for ever).
+        let Some(next) = pos.checked_add(size).filter(|&n| size >= header && n <= end) else { break };
+        out.push((kind, pos + header, next));
+        pos = next;
     }
     out
 }
@@ -183,6 +197,14 @@ fn timescale(f: &mut dyn MediaSource, body: (u64, u64)) -> Option<u32> {
     let at = if version == 1 { body.0 + 20 } else { body.0 + 12 };
     let b = read_at(f, at, 4)?;
     Some(u32::from_be_bytes(b[..].try_into().ok()?))
+}
+
+/// The duration field after that timescale (64-bit in version 1).
+fn duration(f: &mut dyn MediaSource, body: (u64, u64)) -> Option<u64> {
+    if read_at(f, body.0, 1)?[0] == 1 {
+        return Some(u64::from_be_bytes(read_at(f, body.0 + 24, 8)?[..].try_into().ok()?));
+    }
+    Some(u32::from_be_bytes(read_at(f, body.0 + 16, 4)?[..].try_into().ok()?).into())
 }
 
 /// `n` bytes at `pos`. Unbuffered on purpose: the walk reads a few 8-byte headers per level
@@ -241,5 +263,80 @@ mod tests {
         let one = from_mp4_edit_list(&mut *open("sine_aac_editlist.m4a"), 44_100, Some(1));
         assert_eq!(one.map(|g| g.delay), Some(1024));
         assert_eq!(from_mp4_edit_list(&mut *open("sine_aac_editlist.m4a"), 44_100, Some(2)), None);
+    }
+
+    /// Fails after 5,000 seeks, so an endless walk ends the test (and its memory) early.
+    struct Counted(std::io::Cursor<Vec<u8>>, usize);
+    impl std::io::Read for Counted {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> { self.0.read(b) }
+    }
+    impl std::io::Seek for Counted {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            self.1 += 1;
+            if self.1 > 5_000 { return Err(std::io::Error::other("endless walk")); }
+            self.0.seek(to)
+        }
+    }
+    impl MediaSource for Counted {
+        fn is_seekable(&self) -> bool { true }
+        fn byte_len(&self) -> Option<u64> { Some(self.0.get_ref().len() as u64) }
+    }
+
+    #[test]
+    fn a_wrapping_atom_size_stops_the_walk() {
+        let mut f = Vec::new();
+        for kind in [b"ftyp", b"mdat"] {
+            f.extend(16u32.to_be_bytes());
+            f.extend(kind);
+            f.extend([0; 8]);
+        }
+        f.extend(1u32.to_be_bytes()); // a 64-bit size follows
+        f.extend(b"free");
+        f.extend(0xFFFF_FFFF_FFFF_FFF0u64.to_be_bytes()); // 32 + size wraps to 16: back at mdat
+        let mut src = Counted(std::io::Cursor::new(f), 0);
+        assert_eq!(from_mp4_edit_list(&mut src, 44_100, None), None);
+        assert!(src.1 < 100, "{} seeks for three atoms", src.1);
+    }
+
+    /// An atom around `body`.
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut a = (body.len() as u32 + 8).to_be_bytes().to_vec();
+        a.extend(kind);
+        a.extend(body);
+        a
+    }
+
+    /// One audio track: movie timescale 1000, media 44,100, an edit of
+    /// `segment` ms from `delay`, `media` samples in the media header.
+    fn mp4(segment: u32, delay: u32, media: u32) -> Vec<u8> {
+        let head = |ts: u32, dur: u32| [[0; 12].as_slice(), &ts.to_be_bytes(), &dur.to_be_bytes()].concat();
+        let hdlr = atom(b"hdlr", &[[0; 8].as_slice(), b"soun"].concat());
+        let mdia = atom(b"mdia", &[atom(b"mdhd", &head(44_100, media)), hdlr].concat());
+        let elst = [[0, 0, 0, 0, 0, 0, 0, 1].as_slice(), &segment.to_be_bytes(), &delay.to_be_bytes(), &[0, 1, 0, 0]].concat();
+        let trak = atom(b"trak", &[atom(b"edts", &atom(b"elst", &elst)), mdia].concat());
+        atom(b"moov", &[atom(b"mvhd", &head(1000, segment)), trak].concat())
+    }
+
+    /// The edit's length counts the movie's milliseconds, 44 samples each:
+    /// the media header's, within one of them, is the exact one.
+    #[test]
+    fn a_coarse_edit_length_takes_the_media_headers_exact_one() {
+        let read = |m: Vec<u8>| from_mp4_edit_list(&mut std::io::Cursor::new(m), 44_100, None);
+        let exact = 100_017; // 2267.96 ms: the edit says 2267 or 2268
+        for ms in [2267, 2268] {
+            assert_eq!(read(mp4(ms, 1024, 1024 + exact)), Some(Gapless { delay: 1024, length: Some(100_017), padding: 0 }), "{ms} ms");
+        }
+        // A media header that counts the padding too is no better: the edit's.
+        assert_eq!(read(mp4(2000, 1024, 1024 + 88_200 + 700)).unwrap().length, Some(88_200));
+    }
+
+    /// Values no file can mean are not the track's extent.
+    #[test]
+    fn a_corrupt_itunsmpb_is_held_to_the_files_own_length() {
+        let long = from_itunsmpb(" 00000000 00000840 0000037C FFFFFFFFFFFFFFFF").unwrap();
+        assert_eq!(long.with_length_from(100_000).length, Some(100_000 - 2112 - 892));
+        // No encoder delays the audio by a second or more.
+        assert_eq!(from_itunsmpb(" 00000000 FFFFFFFFFFFFFFFF 00000002 0000000000000100"), None);
+        assert_eq!(from_itunsmpb(" 00000000 00000840 FFFFFFFFFFFFFFFF 0000000000000100"), None);
     }
 }

@@ -402,6 +402,8 @@ pub struct EffectsChain {
     reverb: Option<Freeverb>,
     chorus: Option<Chorus>,
     delay: Option<Delay>,
+    /// The balance stage's gains, here to live as long as the producer.
+    pub(crate) balance: crate::fade::Balance,
     /// Smoothed safety-limiter gain (1.0 = no reduction). Persisted across buffers
     /// so the gain doesn't jump discontinuously between `process_stereo` calls.
     limiter_gain: f32,
@@ -414,7 +416,7 @@ impl EffectsChain {
         // Lazy: skip the ~44KB reverb/chorus/delay allocations until a preset that
         // needs them is loaded. The "None" preset keeps this at zero overhead.
         let limiter_release = 1.0 - (-1.0 / (LIMITER_RELEASE_SECS * sample_rate.max(1.0))).exp();
-        Self { xfade: Default::default(), reverb: None, chorus: None, delay: None, limiter_gain: 1.0, limiter_release }
+        Self { xfade: Default::default(), reverb: None, chorus: None, delay: None, balance: Default::default(), limiter_gain: 1.0, limiter_release }
     }
 
     pub fn load_preset(&mut self, preset: &EffectsPreset, sample_rate: f32) {

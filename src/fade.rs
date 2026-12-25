@@ -150,12 +150,85 @@ impl<T: Clone> Crossfade<T> {
     }
 }
 
+/// A gain that never steps: a new value is reached in an S-curve over
+/// `GAIN_FADE_SECS`, and then held exactly (1.0 changes no sample).
+#[derive(Clone, Default)]
+pub(crate) struct Ramp {
+    now: f32,
+    from: f32,
+    to: f32,
+    /// Frames until `to` is reached, and the whole way's.
+    pub(crate) left: usize,
+    len: usize,
+    /// Whether anything is playing: if not, there is no step to hide, and a
+    /// new value holds from the first frame.
+    live: bool,
+}
+
+impl Ramp {
+    /// Head for `to`, once per block, before its `next`s.
+    pub(crate) fn aim(&mut self, to: f32, sample_rate: f32) {
+        if !self.live {
+            *self = Self { now: to, to, live: true, ..Self::default() };
+        } else if to != self.to {
+            self.from = self.now;
+            self.to = to;
+            self.len = frames(GAIN_FADE_SECS, sample_rate).max(1);
+            self.left = self.len;
+        }
+    }
+
+    /// The next frame's gain.
+    #[inline]
+    pub(crate) fn next(&mut self) -> f32 {
+        if self.left > 0 {
+            self.left -= 1;
+            let t = 1.0 - self.left as f32 / self.len as f32;
+            self.now = if self.left == 0 { self.to } else { self.from + (self.to - self.from) * t * t * (3.0 - 2.0 * t) };
+        }
+        self.now
+    }
+
+    /// The most the coming frames can get.
+    pub(crate) fn most(&self) -> f32 {
+        self.now.max(self.to)
+    }
+
+    /// The music has stopped (the ring ran dry, or was emptied).
+    pub(crate) fn cut(&mut self) {
+        self.live = false;
+    }
+}
+
+/// The balance: the left and the right side's gain.
+#[derive(Clone, Default)]
+pub(crate) struct Balance {
+    left: Ramp,
+    right: Ramp,
+}
+
+impl Balance {
+    /// Head for `balance` (-100 to 100). Returns whether it changes anything.
+    pub(crate) fn aim(&mut self, balance: i32, sample_rate: f32) -> bool {
+        self.left.aim(((100 - balance) as f32 / 100.0).clamp(0.0, 1.0), sample_rate);
+        self.right.aim(((100 + balance) as f32 / 100.0).clamp(0.0, 1.0), sample_rate);
+        balance != 0 || self.left.left > 0 || self.right.left > 0
+    }
+
+    /// The next frame's gains, left and right.
+    pub(crate) fn next(&mut self) -> (f32, f32) {
+        (self.left.next(), self.right.next())
+    }
+}
+
 /// Fade lengths: long enough to hide the step, short enough to feel instant.
 /// Effects get the longest, so a reverb or delay tail fades out instead of
 /// being cut.
 pub(crate) const EQ_FADE_SECS: f32 = 0.02;
 pub(crate) const CROSSFEED_FADE_SECS: f32 = 0.03;
 pub(crate) const EFFECTS_FADE_SECS: f32 = 0.3;
+/// Volume, balance and pause.
+const GAIN_FADE_SECS: f32 = 0.01;
 
 pub(crate) fn frames(secs: f32, sample_rate: f32) -> usize {
     (secs * sample_rate.max(1.0)) as usize
@@ -167,6 +240,26 @@ mod tests {
 
     #[derive(Clone)]
     struct Gain(f32);
+
+    /// A straight line has a corner at each end, which a bass tone still gave
+    /// away as a click.
+    #[test]
+    fn a_gain_sets_off_and_arrives_gently() {
+        let mut r = Ramp::default();
+        r.aim(1.0, 44_100.0);
+        assert_eq!((r.next(), r.left), (1.0, 0), "nothing was playing: at once");
+        r.aim(0.0, 44_100.0);
+        let g: Vec<f32> = std::iter::once(1.0).chain((0..441).map(|_| r.next())).collect();
+        let step = |i: usize| g[i] - g[i + 1];
+        assert!(step(0) < step(220) / 10.0 && step(440) < step(220) / 10.0, "{} {} {}", step(0), step(220), step(440));
+        assert!(g.windows(2).all(|w| w[1] <= w[0]));
+        assert_eq!((g[441], r.next(), r.left), (0.0, 0.0, 0));
+        // Turned round halfway: on from where it is.
+        r.aim(0.7, 44_100.0);
+        let half = (0..200).map(|_| r.next()).last().unwrap();
+        r.aim(0.0, 44_100.0);
+        assert!((r.next() - half).abs() < 0.001);
+    }
 
     /// A fade on a stage that has already processed audio.
     fn live() -> Crossfade<Gain> {

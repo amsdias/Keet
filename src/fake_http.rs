@@ -34,6 +34,13 @@ impl Resp {
         Resp { status: 200, body: body.into(), ..Default::default() }
     }
 
+    /// A Subsonic error: JSON with HTTP 200, whatever was asked for.
+    pub fn refused(code: i64) -> Resp {
+        let mut r = Resp::ok(format!(r#"{{"subsonic-response":{{"status":"failed","error":{{"code":{code},"message":"no"}}}}}}"#));
+        r.headers.push(("Content-Type".into(), "application/json; charset=utf-8".into()));
+        r
+    }
+
     pub fn status(status: u16) -> Resp {
         Resp { status, ..Default::default() }
     }
