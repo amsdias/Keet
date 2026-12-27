@@ -2907,24 +2907,15 @@ fn analysis_gutter(
 
 /// Perceptual "magma"-ish ramp: black -> purple -> red -> orange -> yellow -> white.
 fn analysis_colormap(t: f32) -> (u8, u8, u8) {
-    const STOPS: [(f32, f32, f32, f32); 6] = [
-        (0.0,   0.0,   0.0,   0.0),
-        (0.2,  40.0,  11.0,  84.0),
-        (0.4, 121.0,  28.0, 109.0),
-        (0.6, 190.0,  54.0,  66.0),
-        (0.8, 240.0, 134.0,  29.0),
-        (1.0, 252.0, 253.0, 191.0),
+    const STOPS: [(f32, crate::theme::Rgb); 6] = [
+        (0.0, (0, 0, 0)),
+        (0.2, (40, 11, 84)),
+        (0.4, (121, 28, 109)),
+        (0.6, (190, 54, 66)),
+        (0.8, (240, 134, 29)),
+        (1.0, (252, 253, 191)),
     ];
-    let t = t.clamp(0.0, 1.0);
-    let mut i = 0;
-    while i + 1 < STOPS.len() && t > STOPS[i + 1].0 {
-        i += 1;
-    }
-    let (t0, r0, g0, b0) = STOPS[i];
-    let (t1, r1, g1, b1) = STOPS[(i + 1).min(STOPS.len() - 1)];
-    let f = if (t1 - t0).abs() < 1e-6 { 0.0 } else { (t - t0) / (t1 - t0) };
-    let lerp = |a: f32, b: f32| (a + (b - a) * f).round().clamp(0.0, 255.0) as u8;
-    (lerp(r0, r1), lerp(g0, g1), lerp(b0, b1))
+    crate::theme::ramp(&STOPS, t)
 }
 
 #[cfg(test)]

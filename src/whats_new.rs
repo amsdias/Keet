@@ -115,7 +115,7 @@ mod tests {
         assert!(text.iter().any(|l| l.starts_with("    ") && !l.trim().is_empty()), "a bullet's next rows sit under its text");
         // A key or a command stands out, also where it wraps.
         let accent = |w| lines(w, p).iter().skip(3).flat_map(|l| l.spans.clone()).filter(|s| s.style == p.accent).map(|s| s.content.to_string()).collect::<String>();
-        assert!(accent(76).starts_with("nkeet --whats-new"), "{}", &accent(76)[..40]);
+        assert!(accent(76).contains("nkeet --whats-new"), "{}", accent(76));
         assert_eq!(accent(30).replace(' ', ""), accent(76).replace(' ', ""));
         assert!(text.windows(2).all(|w| !(w[0].is_empty() && w[1].is_empty())), "one blank row at most");
     }

@@ -380,9 +380,9 @@ pub fn truncate(line: Line<'static>, max: usize) -> Line<'static> {
             out.push(span);
             continue;
         }
-        let cut = crate::ansi::truncate_ansi(&span.content, max - used);
+        let cut = crate::ansi::cut_to_width(&span.content, max - used);
         if !cut.is_empty() {
-            out.push(Span::styled(cut, span.style));
+            out.push(Span::styled(cut.to_string(), span.style));
         }
         break;
     }
@@ -816,7 +816,7 @@ mod tests {
             for _ in 0..frames {
                 for _ in 0..60 {
                     std::hint::black_box(crate::ansi::truncate_plain(std::hint::black_box(row), 30));
-                    std::hint::black_box(crate::ansi::visible_len(std::hint::black_box(row)));
+                    std::hint::black_box(crate::ansi::plain_width(std::hint::black_box(row)));
                 }
             }
             report(&format!("measure + cut 60 {name} rows"), t);
@@ -912,7 +912,7 @@ mod tests {
         for &t in TRICKY {
             let s = format!("{t}{t} {t}");
             assert_eq!(width(&s), drawn(&s), "tui::width {s:?}");
-            assert_eq!(crate::ansi::visible_len(&s), drawn(&s), "visible_len {s:?}");
+            assert_eq!(crate::ansi::plain_width(&s), drawn(&s), "plain_width {s:?}");
             assert_eq!(Line::raw(s.clone()).cols(), drawn(&s), "Line::cols {s:?}");
             for w in 1..10 {
                 let rows = crate::ansi::split_columns(&s, w);
@@ -922,15 +922,15 @@ mod tests {
                     // it, alone (👨‍© is drawn 3 wide).
                     let alone = unicode_segmentation::UnicodeSegmentation::graphemes(*r, true).count() == 1;
                     assert!(drawn(r) <= w || alone, "{r:?} in {w}");
-                    assert_eq!(drawn(r), crate::ansi::visible_len(r), "{r:?}");
+                    assert_eq!(drawn(r), crate::ansi::plain_width(r), "{r:?}");
                 }
                 for r in wrap(&s, w) {
                     let alone = unicode_segmentation::UnicodeSegmentation::graphemes(r.as_str(), true).count() == 1;
                     assert!(drawn(&r) <= w || alone, "wrap {r:?} is {} in {w}", drawn(&r));
                 }
                 // A cut keeps as many whole characters as fit, and no more.
-                let cut = crate::ansi::truncate_ansi(&s, w);
-                assert!(s.starts_with(&cut) && drawn(&cut) <= w, "cut {cut:?} in {w}");
+                let cut = crate::ansi::cut_to_width(&s, w);
+                assert!(s.starts_with(cut) && drawn(cut) <= w, "cut {cut:?} in {w}");
                 let next = &s[cut.len()..];
                 if let Some(g) = unicode_segmentation::UnicodeSegmentation::graphemes(next, true).next() {
                     assert!(drawn(&format!("{cut}{g}")) > w || g.contains(char::is_control), "cut {cut:?} in {w} left out {g:?}");

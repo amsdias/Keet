@@ -61,6 +61,9 @@ mod tab_panel;
 mod welcome;
 mod whats_new;
 mod track;
+mod jellyfin;
+mod saved_list;
+mod server;
 mod subsonic;
 mod remote_reader;
 mod catalog;
@@ -449,10 +452,6 @@ fn install_panic_hook() {
     }));
 }
 
-/// The tracks of every source (folders, files, M3U), deduplicated by
-/// canonical path. One unreadable source among several is
-/// skipped with a warning (returned, for the status line: printed to stderr
-/// the first frame would wipe it); a lone one is an error.
 /// A resumed session's sources: those still there, the local paths missing
 /// (an unplugged drive), and a note for each server no longer configured.
 fn saved_sources(
@@ -502,18 +501,18 @@ fn resume_position(played: f64, total: f64) -> f64 {
 /// `load_source` for a server source at startup: still listing after a
 /// second, it says so (on the user's screen: the alternate screen is not
 /// entered yet), once.
-fn load_server_source(src: &crate::track::Source) -> Result<Vec<crate::track::Track>, String> {
+fn load_server_source(src: &crate::track::Source) -> Result<playlist::Loaded, String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let job = src.clone();
     std::thread::spawn(move || {
-        let _ = tx.send(playlist::load_source(&job));
+        let _ = tx.send(playlist::load_source(&job, true));
     });
     match rx.recv_timeout(Duration::from_secs(1)) {
         Ok(result) => result,
         Err(_) => {
-            let key = src.key(&crate::track::server_names());
-            eprintln!("listing {}…", key.strip_suffix(':').unwrap_or(&key));
-            rx.recv().unwrap_or_else(|_| Err(format!("{key}: listing failed")))
+            let name = src.label(&crate::track::server_names());
+            eprintln!("listing {name}…");
+            rx.recv().unwrap_or_else(|_| Err(format!("{name}: listing failed")))
         }
     }
 }
@@ -522,33 +521,45 @@ fn load_server_source(src: &crate::track::Source) -> Result<Vec<crate::track::Tr
 /// playlists. Never the password, nor a request URL (they carry the token).
 fn list_servers(servers: &[config::ServerConfig]) {
     if servers.is_empty() {
-        println!("No servers in config.json (\"servers\": [{{\"name\", \"url\", \"user\", \"password\"}}]).");
+        println!("No servers in config.json (\"servers\": [{{\"name\", \"url\", \"user\", \"password\"}}], with \"type\": \"jellyfin\" for a Jellyfin one).");
         return;
     }
     for server in servers {
-        let client = subsonic::Client::new(server);
+        let client = server::Client::new(server);
         let found = client.ping().and_then(|()| client.playlists());
         match found {
             Ok(lists) => {
                 let names: Vec<String> = lists.into_iter().map(|(_, n)| ansi::sanitize_display(&n)).collect();
-                println!("{}  {}  {} playlists{}{}", server.name, subsonic::shown_url(&server.url), names.len(),
+                println!("{}  {}  {} playlists{}{}", server.name, server::shown_url(&server.url), names.len(),
                     if names.is_empty() { "" } else { ": " }, names.join(", "));
             }
             // A server's own words, like its playlists' names.
-            Err(e) => println!("{}  {}  {}", server.name, subsonic::shown_url(&server.url), ansi::sanitize_display(&e.to_string())),
+            Err(e) => println!("{}  {}  {}", server.name, server::shown_url(&server.url), ansi::sanitize_display(&e.to_string())),
         }
     }
 }
 
+/// The tracks of every source (folders, files, M3U, servers), deduplicated by
+/// canonical path. One unreadable source among several is
+/// skipped with a warning (returned, for the status line: printed to stderr
+/// the first frame would wipe it); a lone one is an error. Last, the sources
+/// that opened from a saved copy (`ui::update_in_background`).
+#[allow(clippy::type_complexity)]
 fn load_initial_playlist(source_paths: &[crate::track::Source])
-    -> Result<(Vec<crate::track::Track>, Option<String>), Box<dyn std::error::Error>>
+    -> Result<(Vec<crate::track::Track>, Option<String>, Vec<crate::track::Source>), Box<dyn std::error::Error>>
 {
+    let mut copied = Vec::new();
     let mut combined = Vec::new();
     let mut skipped = Vec::new();
     for src in source_paths {
         let Some(path) = src.local() else {
             match load_server_source(src) {
-                Ok(tracks) => combined.extend(tracks),
+                Ok(list) => {
+                    combined.extend(list.tracks);
+                    if list.from_copy {
+                        copied.push(src.clone());
+                    }
+                }
                 Err(e) if source_paths.len() == 1 => return Err(e.into()),
                 Err(e) => skipped.push(e),
             }
@@ -567,11 +578,13 @@ fn load_initial_playlist(source_paths: &[crate::track::Source])
     if combined.is_empty() {
         return Err("No audio files found".into());
     }
-    // Deduplicate by canonical path
-    let mut seen = std::collections::HashSet::new();
-    combined.retain(|t| seen.insert(crate::playlist::canonical(t)));
+    // Deduplicate by canonical path (a server's playlist, alone, is as it is there)
+    if !crate::playlist::keeps_repeats(source_paths) {
+        let mut seen = std::collections::HashSet::new();
+        combined.retain(|t| seen.insert(crate::playlist::canonical(t)));
+    }
     let note = (!skipped.is_empty()).then(|| format!("skipped {}", skipped.join("; ")));
-    Ok((combined, note))
+    Ok((combined, note, copied))
 }
 
 /// `--eq`/`--fx`: a preset by name (any case), or else a JSON preset file at
@@ -814,8 +827,6 @@ fn repaint_if_needed(ui: &mut state::UiState) -> bool {
     true
 }
 
-/// The startup notices for config.json's unreadable values: the ignored
-/// keys, and the Classic colours that fell back to their defaults.
 /// Said when a device refuses a DoP stream.
 pub(crate) const DOP_REFUSED: &str = "native DSD refused by the device: converting";
 
@@ -824,6 +835,8 @@ fn dop_notice(dop: bool, exclusive: bool) -> Option<String> {
     (dop && !exclusive).then(|| "--dop needs --exclusive".to_string())
 }
 
+/// The startup notices for config.json's unreadable values: the ignored
+/// keys, and the Classic colours that fell back to their defaults.
 fn config_notices(problems: &[String], colours: &[&str]) -> Vec<String> {
     let mut notes = Vec::new();
     if !problems.is_empty() {
@@ -881,7 +894,12 @@ fn spawn_tab_worker(ui: &mut state::UiState, path: std::path::PathBuf, title: Op
 fn spawn_lyrics_worker(ui: &mut state::UiState, track: crate::track::Track, dur: Option<u32>) {
     // A manual sync fix belongs to the track it was made for, and is kept.
     ui.lyrics_offset = ui.lyrics_offsets.get(&track);
-    // A server track has no file: no `.lrc` beside it, no tags to read here.
+    // A server track has no file: no `.lrc` beside it, no tags to read here;
+    // its server is asked instead.
+    let remote = match &track {
+        crate::track::Track::Remote(r) => catalog::client(r.server).map(|c| (c, r.id.clone())),
+        crate::track::Track::Local(_) => None,
+    };
     let path: Option<std::path::PathBuf> = track.local_path().map(std::path::Path::to_path_buf);
     // Bump the generation first, whatever comes next; each worker snapshots
     // it and bails out of the slow LRCLIB fetch if the user has skipped to
@@ -926,6 +944,19 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, track: crate::track::Track, dur:
             let _ = tx.send(LyricsAnswer::Found(lyrics::parse_lyrics(&text), LyricsSource::File));
             return;
         }
+        // At once, unlike LRCLIB: it is the user's own server. One that has
+        // none, or does not know the question, leaves it to LRCLIB; so does
+        // one with untimed ones only, which stay unless LRCLIB's are timed.
+        let mut untimed = false;
+        if let Some(Ok(Some(text))) = remote.map(|(client, id)| client.lyrics(&id)) {
+            let parsed = lyrics::parse_lyrics(&text);
+            if parsed.is_synced() {
+                let _ = tx.send(LyricsAnswer::Found(parsed, LyricsSource::Server));
+                return;
+            }
+            let _ = tx.send(LyricsAnswer::Meanwhile(parsed, LyricsSource::Server));
+            untimed = true;
+        }
         let (artist, title, embedded) = if cached_artist.is_some() || cached_title.is_some() {
             (cached_artist, cached_title, path.as_deref().and_then(metadata::read_lyrics))
         } else {
@@ -969,7 +1000,8 @@ fn spawn_lyrics_worker(ui: &mut state::UiState, track: crate::track::Track, dur:
         } else {
             LyricsAnswer::Missing
         };
-        let _ = tx.send(answer);
+        let better = !untimed || matches!(&answer, LyricsAnswer::Found(l, _) if l.is_synced());
+        let _ = tx.send(if better { answer } else { LyricsAnswer::Missing });
     });
 }
 
@@ -1472,9 +1504,6 @@ fn rebuild_stream(
     Ok((prod, viz_cons, audio::Output::Cpal(stream), stream_rate))
 }
 
-/// Errors that end startup are printed plainly (`keet: No audio files
-/// found`) with exit code 1 — returned from `main` they came out in Debug
-/// form, quotes and all.
 /// Linux (glibc): large buffers always get their own mapping, so freeing
 /// one gives the memory back. By default glibc raises that size limit each
 /// time such a block is freed (up to 32 MB): after a big ring (native DSD) was
@@ -1511,6 +1540,9 @@ pub(crate) fn release_freed_memory() {
     }
 }
 
+/// Errors that end startup are printed plainly (`keet: No audio files
+/// found`) with exit code 1 — returned from `main` they came out in Debug
+/// form, quotes and all.
 fn main() {
     pin_large_allocations();
     if let Err(e) = run() {
@@ -1577,11 +1609,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // configured server.
     let app_config = config::load();
     crate::track::set_server_names(crate::track::ServerNames::from(&app_config.servers[..]));
-    catalog::set_servers(app_config.servers.iter().map(subsonic::Client::new).collect());
+    catalog::set_servers(app_config.servers.iter().map(server::Client::new).collect());
     let names = crate::track::server_names();
     if opts.list_servers {
         list_servers(&app_config.servers);
         return Ok(());
+    }
+    // Not while config.json has a fault that is noticed: a server is then
+    // perhaps only missing by a typo, and its list takes a minute to get back.
+    if app_config.problems.is_empty() {
+        if let Some(lists) = saved_list::Lists::in_config() {
+            lists.forget_others(&app_config.servers.iter().map(|s| server::Client::new(s).identity()).collect::<Vec<_>>());
+        }
+        jellyfin::forget_others(&app_config.servers);
     }
     // Loaded once and reused for the volume/EQ/device restore further down.
     let resume_state_loaded = if opts.resume { load_state() } else { None };
@@ -1654,7 +1694,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the producer, the tab panel's onset decode all make DSD decoders).
     dsd::decoder::set_pcm_settings(app_config.dsd_pcm_rate(), app_config.dsd_filter(), app_config.dsd_gain_db());
 
-    let (mut playlist, skipped_sources) = load_initial_playlist(&source_paths)?;
+    let (mut playlist, skipped_sources, copied_sources) = load_initial_playlist(&source_paths)?;
     let mut resume_at = resume_state_loaded.as_ref().and_then(|rs| resume_start(&playlist, &rs.track_path, &names));
     // Shuffled with the resumed track first: left where the shuffle put it,
     // the tracks before it never played.
@@ -1934,6 +1974,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Arm the one-shot artist→album auto-sort for folder sources; it fires once
     // the scan above loads tags (see poll_auto_sort in the main loop).
     arm_auto_sort(&mut ui);
+    if !copied_sources.is_empty() {
+        ui::update_in_background(&mut ui, &playlist, &copied_sources);
+    }
 
     // Set starting track for resume
     if let Some(idx) = resume_at {
@@ -2231,6 +2274,80 @@ mod main_tests {
         assert!(matches!(answer("[00:01.00]hello\r\n[00:02.00]world\r\n"), lyrics::LyricsAnswer::Missing));
         assert!(matches!(answer("[00:01.00]other"), lyrics::LyricsAnswer::Found(_, lyrics::LyricsSource::File)));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asked by its id: no title or artist is needed, as LRCLIB needs them.
+    #[test]
+    fn a_server_songs_lyrics_come_from_the_server() {
+        use fake_http::{FakeServer, Resp};
+        let _guard = catalog::test_lock();
+        let fake = FakeServer::start(|r| {
+            let list = if r.query["id"] == "sung" { r#"{"structuredLyrics":[{"synced":true,"line":[{"start":1500,"value":"hello"}]}]}"# } else { "{}" };
+            Resp::ok(format!(r#"{{"subsonic-response":{{"status":"ok","lyricsList":{list}}}}}"#))
+        });
+        catalog::set_servers(vec![server::Client::new(&config::ServerConfig { name: "home".into(), url: fake.url(), ..Default::default() })]);
+        let answer = |id: &str| {
+            let track = catalog::track_of(track::ServerId(0), &server::Song { id: id.into(), ..Default::default() });
+            let mut ui = UiState::new(Vec::new(), metadata::MetadataCache::new(1));
+            spawn_lyrics_worker(&mut ui, track, None);
+            ui.lyrics_receiver.take().unwrap().recv_timeout(std::time::Duration::from_secs(5)).unwrap()
+        };
+        assert!(matches!(answer("sung"), lyrics::LyricsAnswer::Found(lyrics::Lyrics::Synced(_), lyrics::LyricsSource::Server)));
+        assert!(matches!(answer("silent"), lyrics::LyricsAnswer::Missing));
+    }
+
+    /// Every lyrics the panel shows for a song whose server has untimed ones.
+    #[test]
+    fn a_servers_untimed_lyrics_show_until_lrclib_has_timed_ones() {
+        use fake_http::{FakeServer, Resp};
+        use lyrics::LyricsSource::{Lrclib, Server};
+        let _guard = catalog::test_lock();
+        let fake = FakeServer::start(|_| {
+            Resp::ok(r#"{"subsonic-response":{"status":"ok","lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"value":"hello"}]}]}}}"#.to_string())
+        });
+        catalog::set_servers(vec![server::Client::new(&config::ServerConfig { name: "home".into(), url: fake.url(), ..Default::default() })]);
+        let song = server::Song { id: "a".into(), title: Some("T".into()), artist: Some("A".into()), ..Default::default() };
+        let track = catalog::track_of(track::ServerId(0), &song);
+        catalog::add_songs(track::ServerId(0), vec![song]);
+        let shown = |lrclib: Option<&str>| {
+            let mut ui = UiState::new(Vec::new(), metadata::MetadataCache::new(1));
+            metadata::spawn_metadata_scan(vec![track.clone()], ui.metadata_cache.clone()).join().unwrap();
+            // Known already, so nothing is asked of the real one.
+            ui.lyrics_lookups.remember("A\0T\x000".into(), lrclib.map(str::to_string));
+            spawn_lyrics_worker(&mut ui, track.clone(), None);
+            let mut shown = Vec::new();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while ui.lyrics_receiver.is_some() {
+                assert!(std::time::Instant::now() < until, "the lookup never ended");
+                ui.poll_lyrics();
+                let now = ui.lyrics().map(|l| l.is_synced()).zip(ui.lyrics_source);
+                if now != shown.last().copied() {
+                    shown.extend(now);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            assert!(ui.lyrics_unavailable.is_none());
+            shown
+        };
+        assert_eq!(shown(Some("[00:01.00]hello")), [(false, Server), (true, Lrclib)]);
+        assert_eq!(shown(Some("hello")), [(false, Server)], "LRCLIB's untimed ones are no better");
+        assert_eq!(shown(None), [(false, Server)]);
+    }
+
+    /// As `o` opens it, and as it is on the server.
+    #[test]
+    fn a_server_playlist_starts_with_its_repeated_songs() {
+        use fake_http::{FakeServer, Resp};
+        let _guard = catalog::test_lock();
+        let fake = FakeServer::start(|r| {
+            let song = |id: &str| format!(r#"{{"id":"{id}","title":"T","suffix":"flac"}}"#);
+            let answer = if r.path == "/rest/getPlaylists" { r#""playlists":{"playlist":[{"id":"p","name":"Mix"}]}"#.to_string() }
+                else { format!(r#""playlist":{{"id":"p","entry":[{},{},{}]}}"#, song("a"), song("b"), song("a")) };
+            Resp::ok(format!(r#"{{"subsonic-response":{{"status":"ok",{answer}}}}}"#))
+        });
+        catalog::set_servers(vec![server::Client::new(&config::ServerConfig { name: "home".into(), url: fake.url(), ..Default::default() })]);
+        let mix = track::Source::ServerPlaylist(track::ServerId(0), "Mix".into());
+        assert_eq!(load_initial_playlist(std::slice::from_ref(&mix)).unwrap().0.len(), 3);
     }
 
     #[test]

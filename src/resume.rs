@@ -5,7 +5,8 @@ use serde::{Deserialize, Serialize};
 use crate::playlist::keet_config_dir;
 
 /// Every field has a default: a state.json missing one (hand-edited, or
-/// written by an older Keet) loses only that field, not the whole session.
+/// written by an older Keet), or one of the wrong type (`parse`), loses only
+/// that field, not the whole session.
 /// No sources on disk opens the folder picker, as no session does.
 #[derive(Serialize, Deserialize)]
 pub struct ResumeState {
@@ -96,12 +97,27 @@ pub fn save_state(state: &ResumeState) {
 pub fn load_state() -> Option<ResumeState> {
     let path = state_file_path()?;
     let content = crate::config::read_json_text(&path)?;
-    serde_json::from_str(&content).ok()
+    parse(&content)
+}
+
+fn parse(content: &str) -> Option<ResumeState> {
+    let mut fields: serde_json::Map<String, serde_json::Value> = serde_json::from_str(content).ok()?;
+    fields.retain(|key, value| serde_json::from_value::<ResumeState>(serde_json::json!({ key: value })).is_ok());
+    serde_json::from_value(fields.into()).ok()
 }
 
 #[cfg(test)]
 mod resume_tests {
     use super::*;
+
+    #[test]
+    fn a_value_of_the_wrong_type_costs_only_its_field() {
+        let rs = parse(r#"{"source_paths": ["/music"], "volume": -5, "balance": "left", "eq_gains": [1.0, "x"], "position_secs": 61.5}"#)
+            .expect("the rest loads");
+        assert_eq!((rs.source_paths, rs.position_secs), (vec!["/music".to_string()], 61.5));
+        assert_eq!((rs.volume, rs.balance, rs.eq_gains), (100, None, None));
+        assert!(parse("not json").is_none());
+    }
 
     #[test]
     fn old_state_json_loads_and_parametric_fields_roundtrip() {

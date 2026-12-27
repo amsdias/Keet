@@ -19,7 +19,7 @@
 //! (<https://github.com/agentSystemLabs/nebula>).
 
 use crate::state::{VizStyle, SPECTRUM_BANDS};
-use crate::theme::{base_hue, hsv, Rgb, ThemeKind};
+use crate::theme::{base_hue, hash, hsv, Rgb, ThemeKind};
 use crate::tui::LineBuf;
 use crate::viz::{fit_width, Lines, BRAILLE_BITS};
 use ratatui::text::Line;
@@ -279,14 +279,6 @@ fn arm_of(dx: f32, dy: f32, rot: f32) -> u8 {
     let r = (dx * dx + dy * dy).sqrt();
     let phase = 2.0 * dy.atan2(dx) - r * 5.5 + rot;
     ((phase / std::f32::consts::TAU).round() as i32).rem_euclid(2) as u8
-}
-
-fn hash(x: i32, y: i32, salt: u32) -> u32 {
-    let mut h = (x as u32).wrapping_mul(374_761_393)
-        ^ (y as u32).wrapping_mul(668_265_263)
-        ^ salt.wrapping_mul(2_246_822_519);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^ (h >> 16)
 }
 
 /// Smooth 2D value noise, 0..=1.

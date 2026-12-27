@@ -100,6 +100,7 @@ impl DeviceOrder {
     pub fn positions(&self, n: usize) -> Vec<Pos> {
         use Pos::*;
         let all: Vec<Pos> = match self {
+            DeviceOrder::Wave if n == 4 => vec![FL, FR, BL, BR], // shortcut: quad; Windows' rarer FL FR FC BC needs the device's channel mask
             DeviceOrder::Wave => vec![FL, FR, FC, Lfe, BL, BR, SL, SR],
             DeviceOrder::Alsa => vec![FL, FR, BL, BR, FC, Lfe, SL, SR],
             DeviceOrder::Layout(v) => v.clone(),
@@ -244,6 +245,13 @@ mod tests {
         assert_eq!(width_for(&SURROUND_51, 2, &DeviceOrder::Wave, false), 2, "stereo device");
         assert_eq!(width_for(&SURROUND_51, 8, &DeviceOrder::Wave, true), 2, "downmix forced");
         assert_eq!(width_for(&[FL, FR], 8, &DeviceOrder::Wave, false), 2);
+    }
+
+    /// Windows' four speakers are front and back (KSAUDIO_SPEAKER_QUAD).
+    #[test]
+    fn quad_on_windows_has_its_back_pair_and_no_centre() {
+        assert_eq!(route(&[FL, FR, BL, BR], &DeviceOrder::Wave, 4), Some((0..4).map(Some).collect()));
+        assert_eq!(width_for(&[FL, FR, FC], 4, &DeviceOrder::Wave, false), 2, "a centre is folded, not sent to the back");
     }
 
     #[test]

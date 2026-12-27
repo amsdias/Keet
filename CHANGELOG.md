@@ -2,6 +2,54 @@
 
 https://github.com/amsdias/Keet
 
+## 2.5.0
+
+### New
+
+- Jellyfin: `keet home:` plays the music on a Jellyfin server, and `keet home:Workout` one of its playlists. Add `"type": "jellyfin"` to the server in `config.json`.
+- A server's list that takes more than 2 seconds is kept on this computer. The next start opens it at once and updates it while the music plays.
+- Lyrics stored on the server are shown, from Jellyfin and from Subsonic servers such as Navidrome. When the server has only plain ones, LRCLIB is asked for synced ones.
+
+### Playback
+
+- The arrow keys work in the last song's final seconds also when the file after it is broken or was removed from the list.
+- On repeat-one, a seek past the end starts the song again. It used to go on to the next one.
+- A broken file at the end of the list is named, like any other.
+
+### Playlists and library
+
+- A folder is sorted by artist and album once its tags are read. The songs that landed before the first one were never played: now the first one stays on top, and all of them play.
+- A song chosen just as the list was being sorted could play a different one.
+- A folder that cannot be read for a while, such as one on a network drive, no longer loses its songs at `r` or when the list repeats.
+- With several folders or servers, `r` says when one of them could not be read, also when another one had new songs.
+- Songs you removed from the list are back when you open their folder again. The next `r` used to hide them once more.
+- With a song in the list twice, turning shuffle off gives the list its own order back. It used to be sorted by file name.
+- In the library tree, removing a song leaves the cursor where it was.
+- A file that crashes the tag reader costs only its own tags. A few of them could leave the rest of the library without any.
+- A damaged value in the saved session costs only that value, not the whole session.
+- Covers of albums with very long names are kept. They used to be downloaded at every play.
+
+### Servers
+
+- With a server switched off, the message about it kept disappearing. It now stays until the server is back, and the wait between tries grows as it should.
+- A good song could be skipped when its server had just come back, or at a short dropout after an earlier one.
+- A song that the server never manages to send is skipped, with a message. When each try took long, Keet went on trying it forever.
+- A seek made while the server is away counts: the song goes on from there.
+- With a crossfade set, a server lost during a pause could freeze Keet.
+- Quitting while a server's song was still connecting lost the place in it.
+- A song resumed after its middle was counted as played a second time.
+- The lyrics in a server song's own tags were never shown, only those from LRCLIB.
+- `keet home:Workout` left out the second time a song is in the playlist.
+- Tags edited on a music server show after `r`. They used to wait for the next start.
+- A list opened with `o` while a song waits for a silent server appears at once. It could take 15 seconds.
+
+### Devices
+
+- Windows, with four speakers: quad songs play on all four, and the centre channel no longer comes from a back one.
+- Linux: exclusive mode refuses names such as `hdmi:...`, which do not say which output of the card they are, and could open another one. Use the card's `hw:...` name.
+- Linux: an HDMI output that another program is using is recognised as busy, and Keet plays on the default output.
+- Linux: a seek from the desktop, such as `playerctl position 2.5+`, keeps its fraction of a second.
+
 ## 2.4.1
 
 A release of fixes: about 70, after a review of the whole program and tests with real DACs on Windows, macOS and Linux.

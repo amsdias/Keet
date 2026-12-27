@@ -79,6 +79,12 @@ impl Source {
         }
     }
 
+    /// Its key as shown on screen: `home`, not `home:`.
+    pub fn label(&self, names: &ServerNames) -> String {
+        let key = self.key(names);
+        key.strip_suffix(':').unwrap_or(&key).to_string()
+    }
+
     pub fn from_key(key: &str, names: &ServerNames) -> Source {
         parse_source(key, names)
     }
@@ -224,7 +230,12 @@ pub fn open_track(
         Track::Remote(r) => {
             let client = crate::catalog::client(r.server)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such server in config.json"))?;
-            Box::new(crate::remote_reader::open(client.stream_url(&r.id), cancel, waiting)?)
+            let id = r.id.clone();
+            let address = std::sync::Arc::new(move |refused: Option<&str>| match refused {
+                None => Some(client.stream_url(&id)),
+                Some(url) => client.fresh_stream_url(&id, url),
+            });
+            Box::new(crate::remote_reader::open(address, cancel, waiting)?)
         }
     };
     Ok((source, hint))
@@ -242,6 +253,13 @@ mod tests {
         assert_eq!(parse_source("work:", &n), Source::Local("work:".into()));
         assert_eq!(parse_source(r"C:\Music", &n), Source::Local(r"C:\Music".into()));
         assert_eq!(parse_source("/a:b", &n), Source::Local("/a:b".into()));
+    }
+
+    #[test]
+    fn a_source_is_shown_without_its_colon() {
+        let n = ServerNames(vec!["home".into()]);
+        assert_eq!(parse_source("home:", &n).label(&n), "home");
+        assert_eq!(parse_source("home:Road trip", &n).label(&n), "home:Road trip");
     }
 
     #[test]

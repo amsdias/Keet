@@ -410,10 +410,7 @@ pub(crate) fn parse_gpif(xml: &str) -> Result<Score, String> {
         parts.push(Part { name: sanitize_display(&name), kind, tuning, notes });
     }
 
-    let score = need(root, "Score")?;
     Ok(Score {
-        title: sanitize_display(kid_text(score, "Title").unwrap_or("")),
-        artist: sanitize_display(kid_text(score, "Artist").unwrap_or("")),
         bars,
         parts,
         lyrics,
@@ -807,12 +804,12 @@ pub(crate) mod tests {
 
     #[test]
     fn read_score_reads_a_gp_file() {
-        let xml = gpif("Song\u{9b}31m\u{202E}", &[guitar(one_note(0, 1))], &[("4/4", "")], &[]);
+        let xml = gpif("Song", &[guitar(one_note(0, 1))], &[("4/4", "")], &[]);
         let path = temp("ok.gp");
         std::fs::write(&path, zip_of(&[("Content/score.gpif", xml.as_bytes(), true)])).unwrap();
         let s = read_score(&path).unwrap();
         std::fs::remove_file(&path).ok();
-        assert!(s.title.starts_with("Song") && !s.title.chars().any(|c| c.is_control() || c == '\u{202E}'), "{:?}", s.title);
+        assert_eq!((s.bars.len(), s.parts.len()), (1, 1));
     }
 
     #[test]
@@ -830,7 +827,7 @@ pub(crate) mod tests {
     fn real_gp() {
         let path = std::env::var("KEET_TAB_GP").expect("KEET_TAB_GP");
         let s = read_score(std::path::Path::new(&path)).unwrap();
-        println!("{} / {}: {} bars, {:.0} q, tab parts {:?}", s.title, s.artist, s.bars.len(), s.len_q(), s.tab_parts());
+        println!("{} bars, {:.0} q, tab parts {:?}", s.bars.len(), s.len_q(), s.tab_parts());
         println!("bar 0 tempos {:?} len {}", s.bars[0].tempos, s.bars[0].len_q);
         for (i, p) in s.parts.iter().enumerate() {
             println!("{i} {} {:?} {} {:?} notes {}", p.name, p.kind, crate::tab::tuning_name(&p.tuning), p.tuning, p.notes.len());

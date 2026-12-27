@@ -1,4 +1,4 @@
-//! A seekable byte source over an HTTP stream (a Subsonic `stream` URL), for
+//! A seekable byte source over an HTTP stream (a server's song), for
 //! symphonia.
 //!
 //! A fetch thread reads the body into a window that runs at most `2 × CHUNK`
@@ -49,9 +49,16 @@ pub fn is_network_error(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<NetworkError>())
 }
 
+/// Where the stream is: `None` asks for its URL now, `Some(url)` for another
+/// one after the server refused the sign-in in that one (None: there is none).
+/// Called on the threads that wait for the network, and may wait for it too.
+pub type Address = Arc<dyn Fn(Option<&str>) -> Option<String> + Send + Sync>;
+
 #[derive(Clone)]
 enum Failure {
     NotFound,
+    /// The sign-in in the URL is not good.
+    Refused,
     Network(String),
 }
 
@@ -59,6 +66,7 @@ impl Failure {
     fn to_io(&self) -> io::Error {
         match self {
             Failure::NotFound => io::Error::new(io::ErrorKind::NotFound, "not on the server"),
+            Failure::Refused => network("the server answered HTTP 401"),
             Failure::Network(why) => network(why.clone()),
         }
     }
@@ -90,7 +98,7 @@ struct Shared {
 }
 
 pub struct RemoteReader {
-    url: Arc<str>,
+    address: Address,
     shared: Arc<Shared>,
     len: Option<u64>,
     seekable: bool,
@@ -98,8 +106,21 @@ pub struct RemoteReader {
     waiting: Arc<AtomicBool>,
 }
 
+/// The stream from `at`, under a new URL when the sign-in in it is refused:
+/// the first may be one another Keet saved, no longer good either.
+fn request(address: &Address, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+    let mut url = address(None).ok_or(Failure::NotFound)?;
+    for _ in 0..2 {
+        match get(&url, at) {
+            Err(Failure::Refused) => url = address(Some(&url)).ok_or(Failure::Refused)?,
+            answer => return answer,
+        }
+    }
+    get(&url, at)
+}
+
 /// GET `url` from `at` (a Range request past 0).
-fn request(url: &str, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+fn get(url: &str, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
     let mut req = crate::lyrics::http_agent()
         .get(url)
         // Ranges index the file itself, never a compressed body.
@@ -120,6 +141,7 @@ fn request(url: &str, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failu
     match resp.status().as_u16() {
         200 | 206 if is_message(&resp) => Err(refusal(resp)),
         200 | 206 => Ok(resp),
+        401 => Err(Failure::Refused),
         404 => Err(Failure::NotFound),
         s => Err(Failure::Network(format!("the server answered HTTP {s}"))),
     }
@@ -135,7 +157,7 @@ fn is_message(resp: &ureq::http::Response<ureq::Body>) -> bool {
 /// What such an answer says: the song is not there, or the server is in
 /// trouble (asked again, as when it is gone).
 fn refusal(resp: ureq::http::Response<ureq::Body>) -> Failure {
-    use crate::subsonic::{parse_response, ServerError};
+    use crate::{server::ServerError, subsonic::parse_response};
     let text = resp.into_body().with_config().limit(64 * 1024).read_to_string().unwrap_or_default();
     match parse_response(&text) {
         Err(ServerError::NotFound) => Failure::NotFound,
@@ -144,12 +166,12 @@ fn refusal(resp: ureq::http::Response<ureq::Body>) -> Failure {
     }
 }
 
-pub fn open(url: String, cancel: Arc<dyn Fn() -> bool + Send + Sync>, waiting: Arc<AtomicBool>) -> Result<RemoteReader, io::Error> {
+pub fn open(address: Address, cancel: Arc<dyn Fn() -> bool + Send + Sync>, waiting: Arc<AtomicBool>) -> Result<RemoteReader, io::Error> {
     // Asked on a thread of its own, so a server that takes the connection and
     // never answers cannot hold the producer (and main's join) for the
     // request's timeouts: a cancel lets go at once, the thread ends by itself.
     let (tx, rx) = std::sync::mpsc::channel();
-    let asked = url.clone();
+    let asked = Arc::clone(&address);
     std::thread::spawn(move || {
         let _ = tx.send(request(&asked, 0));
     });
@@ -169,22 +191,21 @@ pub fn open(url: String, cancel: Arc<dyn Fn() -> bool + Send + Sync>, waiting: A
         window: Mutex::new(Window { start: 0, data: VecDeque::new(), pos: 0, done: false, failed: None, gen: 0 }),
         moved: Condvar::new(),
     });
-    let url: Arc<str> = url.into();
-    let reader = RemoteReader { url, shared, len, seekable, cancel, waiting };
+    let reader = RemoteReader { address, shared, len, seekable, cancel, waiting };
     reader.spawn_fetch(0, 0, Some(resp.into_body().into_reader()));
     Ok(reader)
 }
 
 impl RemoteReader {
     fn spawn_fetch(&self, gen: u64, from: u64, body: Option<ureq::BodyReader<'static>>) {
-        let (url, shared, len, seekable) = (Arc::clone(&self.url), Arc::clone(&self.shared), self.len, self.seekable);
-        std::thread::spawn(move || fetch(&url, &shared, gen, from, len, seekable, body));
+        let (address, shared, len, seekable) = (Arc::clone(&self.address), Arc::clone(&self.shared), self.len, self.seekable);
+        std::thread::spawn(move || fetch(&address, &shared, gen, from, len, seekable, body));
     }
 }
 
 /// The fetch thread: fill the window from `from` until the end, a failure,
 /// or a newer generation.
-fn fetch(url: &str, shared: &Shared, gen: u64, from: u64, len: Option<u64>, seekable: bool, mut body: Option<ureq::BodyReader<'static>>) {
+fn fetch(address: &Address, shared: &Shared, gen: u64, from: u64, len: Option<u64>, seekable: bool, mut body: Option<ureq::BodyReader<'static>>) {
     let stale = |w: &Window| w.gen != gen;
     let fail = |f: Failure| {
         if let Ok(mut w) = shared.window.lock() {
@@ -200,7 +221,7 @@ fn fetch(url: &str, shared: &Shared, gen: u64, from: u64, len: Option<u64>, seek
     loop {
         let mut reader = match body.take() {
             Some(b) => b,
-            None => match request(url, at) {
+            None => match request(address, at) {
                 Ok(resp) => {
                     let skip = if resp.status().as_u16() == 200 { at } else { 0 };
                     let mut r = resp.into_body().into_reader();
@@ -388,8 +409,7 @@ mod tests {
     use super::*;
     use symphonia::core::io::MediaSource;
     use crate::fake_http::{FakeServer, Req, Resp};
-    use std::sync::atomic::Ordering;
-    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
     use std::time::Instant;
 
     fn body(len: usize) -> Vec<u8> {
@@ -433,8 +453,67 @@ mod tests {
         Arc::new(|| false)
     }
 
+    /// An address that stays as it is, refused or not.
+    fn fixed(url: String) -> Address {
+        Arc::new(move |refused| refused.is_none().then(|| url.clone()))
+    }
+
     fn reader(url: &str) -> io::Result<RemoteReader> {
-        open(format!("{url}/rest/stream?id=1"), never(), Arc::new(AtomicBool::new(false)))
+        open(fixed(format!("{url}/rest/stream?id=1")), never(), Arc::new(AtomicBool::new(false)))
+    }
+
+    /// `k=a`, and `k=b` once an address was refused.
+    fn renewed(url: String) -> Address {
+        let refused_once = AtomicBool::new(false);
+        Arc::new(move |refused| {
+            refused_once.fetch_or(refused.is_some(), Ordering::SeqCst);
+            Some(format!("{url}/s?k={}", if refused_once.load(Ordering::SeqCst) { "b" } else { "a" }))
+        })
+    }
+
+    /// `data` with ranges, to `takes(request number, k)` only; the rest get 401.
+    fn guarded(data: Vec<u8>, takes: impl Fn(usize, &str) -> bool + Send + Sync + 'static) -> (FakeServer, Arc<AtomicUsize>) {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let fake = FakeServer::start(move |r: &Req| {
+            if !takes(count.fetch_add(1, Ordering::SeqCst), &r.query["k"]) {
+                return Resp::status(401);
+            }
+            let from = r.range.map_or(0, |(a, _)| a as usize);
+            let headers = vec![("Accept-Ranges".into(), "bytes".into())];
+            Resp { status: if from > 0 { 206 } else { 200 }, headers, body: data[from..].to_vec(), ..Default::default() }
+        });
+        (fake, asked)
+    }
+
+    #[test]
+    fn a_refused_stream_is_opened_with_a_new_address() {
+        let data = body(100_000);
+        let (fake, _) = guarded(data.clone(), |_, k| k == "b");
+        let mut r = open(renewed(fake.url()), never(), Arc::new(AtomicBool::new(false))).unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert!(got == data);
+    }
+
+    #[test]
+    fn a_seek_refused_mid_song_goes_on() {
+        let data = body(3 << 20);
+        let (fake, _) = guarded(data.clone(), |n, k| if n == 0 { k == "a" } else { k == "b" });
+        let mut r = open(renewed(fake.url()), never(), Arc::new(AtomicBool::new(false))).unwrap();
+        r.read_exact(&mut [0u8; 1000]).unwrap();
+        r.seek(SeekFrom::Start(2_500_000)).unwrap();
+        let mut got = Vec::new();
+        r.read_to_end(&mut got).unwrap();
+        assert!(got == data[2_500_000..], "{} bytes", got.len());
+    }
+
+    #[test]
+    fn a_stream_refused_every_time_is_the_servers_trouble() {
+        let (fake, asked) = guarded(Vec::new(), |_, _| false);
+        let e = open(renewed(fake.url()), never(), Arc::new(AtomicBool::new(false))).err().unwrap();
+        assert!(is_network_error(&e) && e.to_string().contains("HTTP 401"), "{e}");
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
     }
 
     #[test]
@@ -549,7 +628,7 @@ mod tests {
         let cancelled = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancelled);
         let waiting = Arc::new(AtomicBool::new(false));
-        let mut r = open(format!("{}/rest/stream?id=1", fake.url()), Arc::new(move || flag.load(Ordering::Relaxed)), Arc::clone(&waiting)).unwrap();
+        let mut r = open(fixed(format!("{}/rest/stream?id=1", fake.url())), Arc::new(move || flag.load(Ordering::Relaxed)), Arc::clone(&waiting)).unwrap();
         let watch = Arc::clone(&waiting);
         let setter = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(200));
@@ -582,7 +661,7 @@ mod tests {
             setter.store(true, Ordering::Relaxed);
         });
         let asked = std::time::Instant::now();
-        let r = open(format!("{}/rest/stream?id=1", fake.url()), Arc::new(move || cancel.load(Ordering::Relaxed)), Arc::clone(&waiting));
+        let r = open(fixed(format!("{}/rest/stream?id=1", fake.url())), Arc::new(move || cancel.load(Ordering::Relaxed)), Arc::clone(&waiting));
         assert!(asked.elapsed() < Duration::from_secs(1), "open waited {:?}", asked.elapsed());
         assert!(r.is_err_and(|e| is_network_error(&e)));
         assert!(!waiting.load(Ordering::Relaxed));

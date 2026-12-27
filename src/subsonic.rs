@@ -7,6 +7,7 @@
 //! error names the server's base URL only.
 
 use crate::config::ServerConfig;
+use crate::server::{shown_url, text_or_number, ServerError, Song, BODY_LIMIT};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -14,65 +15,6 @@ use std::sync::Mutex;
 /// Songs per `search3` page, and pages asked for at once.
 const PAGE: usize = 500;
 const IN_FLIGHT: usize = 4;
-/// A playlist of 50,000 songs is about 40 MB of JSON; ureq stops at 10 MB.
-const BODY_LIMIT: u64 = 64 << 20;
-
-/// One song as the server lists it (unknown fields ignored). Text is kept as
-/// `Box<str>` (no spare capacity, 16 bytes a field): a library lists every
-/// song, 50,000 on a large one.
-#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize)]
-#[serde(default)]
-pub struct Song {
-    #[serde(deserialize_with = "text_or_number")]
-    pub id: Box<str>,
-    pub title: Option<Box<str>>,
-    pub artist: Option<Box<str>>,
-    pub album: Option<Box<str>>,
-    pub track: Option<u32>,
-    #[serde(rename = "discNumber")]
-    pub disc: Option<u32>,
-    pub duration: Option<f64>,
-    pub suffix: Box<str>,
-    #[serde(rename = "coverArt")]
-    pub cover_art: Option<Box<str>>,
-    /// OpenSubsonic: the file's own format, so a stream opens at its rate.
-    #[serde(rename = "samplingRate")]
-    pub sampling_rate: Option<u32>,
-    #[serde(rename = "channelCount")]
-    pub channel_count: Option<u32>,
-}
-
-/// Some servers send ids as numbers.
-fn text_or_number<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<str>, D::Error> {
-    use serde::Deserialize;
-    Ok(match serde_json::Value::deserialize(d)? {
-        serde_json::Value::String(s) => s,
-        v => v.to_string(),
-    }
-    .into_boxed_str())
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum ServerError {
-    /// The base URL (never a full request URL: those hold credentials).
-    Unreachable(String),
-    Auth,
-    NotFound,
-    Protocol(String),
-    Other { code: i64, message: String },
-}
-
-impl std::fmt::Display for ServerError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ServerError::Unreachable(base) => write!(f, "cannot reach {base}"),
-            ServerError::Auth => write!(f, "wrong user or password"),
-            ServerError::NotFound => write!(f, "not found on the server"),
-            ServerError::Protocol(why) => write!(f, "{why}"),
-            ServerError::Other { message, .. } => write!(f, "{message}"),
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct Client {
@@ -80,17 +22,6 @@ pub struct Client {
     user: String,
     password: String,
     name: String,
-}
-
-/// `url` as it may be shown: without a `user:password@` part.
-pub fn shown_url(url: &str) -> String {
-    let (scheme, rest) = url.split_once("://").map_or(("", url), |(s, r)| (s, r));
-    let host_end = rest.find('/').unwrap_or(rest.len());
-    let rest = match rest[..host_end].rfind('@') {
-        Some(at) => &rest[at + 1..],
-        None => rest,
-    };
-    if scheme.is_empty() { rest.to_string() } else { format!("{scheme}://{rest}") }
 }
 
 /// The Subsonic token: md5 of the password and the salt, in hex.
@@ -101,7 +32,7 @@ pub fn token(password: &str, salt: &str) -> String {
 
 /// 12 hex characters, different on every call (no `rand` crate: a hasher
 /// seeded per process, fed the time and a counter).
-fn salt() -> String {
+pub(crate) fn salt() -> String {
     use std::hash::{BuildHasher, Hasher};
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let mut h = std::hash::RandomState::new().build_hasher();
@@ -118,6 +49,11 @@ impl Client {
     /// The server's name, as configured (for messages: `home: …`).
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The server's address and user.
+    pub fn key(&self) -> String {
+        format!("{}|{}", shown_url(&self.base), self.user)
     }
 
     fn url(&self, endpoint: &str, params: &[(&str, &str)]) -> String {
@@ -197,6 +133,7 @@ impl Client {
             .map_err(|_| unreachable())?;
         match response.status().as_u16() {
             200 => {}
+            404 => return Err(not_subsonic()),
             s if s >= 500 => return Err(unreachable()),
             s => return Err(ServerError::Protocol(format!("the server answered HTTP {s}"))),
         }
@@ -204,12 +141,18 @@ impl Client {
     }
 }
 
+/// A Subsonic server answers every `/rest` call, an unknown one with an error
+/// of its own.
+fn not_subsonic() -> ServerError {
+    ServerError::Protocol(r#"not a Subsonic server (for Jellyfin, add "type": "jellyfin")"#.into())
+}
+
 /// The `subsonic-response` of an answer's text, if it says `ok`.
 pub(crate) fn parse_response(text: &str) -> Result<serde_json::Value, ServerError> {
     let mut v: serde_json::Value =
-        serde_json::from_str(text).map_err(|_| ServerError::Protocol("not a Subsonic server".into()))?;
+        serde_json::from_str(text).map_err(|_| not_subsonic())?;
     let r = v.get_mut("subsonic-response").map(serde_json::Value::take)
-        .ok_or_else(|| ServerError::Protocol("not a Subsonic server".into()))?;
+        .ok_or_else(not_subsonic)?;
     if r.get("status").and_then(|s| s.as_str()) == Some("ok") {
         return Ok(r);
     }
@@ -294,6 +237,20 @@ impl Client {
         self.url("getCoverArt", &[("id", cover_id), ("size", &size.to_string())])
     }
 
+    /// The song's lyrics as text (`server::lrc`); None when it has none. An
+    /// OpenSubsonic call: a server without it answers an error.
+    pub fn lyrics(&self, id: &str) -> Result<Option<String>, ServerError> {
+        let r = self.call("getLyricsBySongId", &[("id", id)])?;
+        let sets = r.pointer("/lyricsList/structuredLyrics").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+        let is_timed = |s: &&serde_json::Value| s["synced"].as_bool() == Some(true);
+        let Some(set) = sets.iter().find(is_timed).or(sets.first()) else { return Ok(None) };
+        let timed = is_timed(&set);
+        let lines: Vec<(Option<f64>, &str)> = set["line"].as_array().into_iter().flatten()
+            .map(|l| (l["start"].as_f64().filter(|_| timed).map(|ms| ms / 1000.0), l["value"].as_str().unwrap_or("")))
+            .collect();
+        Ok(crate::server::lrc(set["offset"].as_f64().unwrap_or(0.0), &lines))
+    }
+
     /// Tell the server a song is playing (`submission` false) or was played.
     /// A failure is not worth a word: the song plays either way.
     pub fn scrobble(&self, id: &str, submission: bool) {
@@ -333,7 +290,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     fn client(url: &str) -> Client {
-        Client::new(&ServerConfig { name: "home".into(), url: url.into(), user: "bob".into(), password: "pw-secret".into() })
+        Client::new(&ServerConfig { name: "home".into(), url: url.into(), user: "bob".into(), password: "pw-secret".into(), ..Default::default() })
     }
 
     fn ok(inner: &str) -> Resp {
@@ -409,7 +366,7 @@ mod tests {
         assert_eq!(e.to_string(), format!("cannot reach http://127.0.0.1:{port}"));
         assert_eq!(shown_url("https://me@host/music"), "https://host/music");
         assert_eq!(shown_url("host:4533"), "host:4533");
-        let config = crate::config::ServerConfig { name: "home".into(), url: "http://a:b@h".into(), user: "u".into(), password: "pw-secret".into() };
+        let config = crate::config::ServerConfig { name: "home".into(), url: "http://a:b@h".into(), user: "u".into(), password: "pw-secret".into(), ..Default::default() };
         let said = format!("{config:?}");
         assert!(!said.contains("pw-secret") && !said.contains("a:b@"), "{said}");
     }
@@ -489,13 +446,9 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), want);
     }
 
-    /// The home server (`~/.config/keet-test/navidrome.txt`: url=, user=,
-    /// password= lines).
+    /// The home server's Navidrome (`~/.config/keet-test/navidrome.txt`).
     fn home_client() -> Client {
-        let path = std::env::var_os("HOME").map(std::path::PathBuf::from).unwrap().join(".config/keet-test/navidrome.txt");
-        let text = std::fs::read_to_string(path).unwrap();
-        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(&format!("{k}="))).unwrap().trim().to_string();
-        Client::new(&ServerConfig { name: "home".into(), url: get("url"), user: get("user"), password: get("password") })
+        Client::new(&crate::server::tests::home_config("navidrome", crate::config::ServerKind::Subsonic))
     }
 
     /// Prints counts and timings only.
@@ -537,7 +490,7 @@ mod tests {
     #[ignore]
     fn subsonic_home_down() {
         let _guard = crate::catalog::test_lock();
-        crate::catalog::set_servers(vec![home_client()]);
+        crate::catalog::set_servers(vec![crate::server::Client::Subsonic(home_client())]);
         let song = Song { id: "x".into(), suffix: "mp3".into(), ..Default::default() };
         let track = crate::catalog::track_of(crate::track::ServerId(0), &song);
         let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -546,44 +499,37 @@ mod tests {
         assert!(crate::remote_reader::is_network_error(&err));
     }
 
-    /// A real song from the home server: opened, decoded, sought to its
-    /// middle and decoded there. Prints suffix, timings and counts only.
+    /// Prints suffix, timings and counts only.
     #[test]
     #[ignore]
     fn subsonic_home_streams() {
-        use symphonia::core::formats::{SeekMode, SeekTo, TrackType};
-        let _guard = crate::catalog::test_lock();
         let c = home_client();
-        crate::catalog::set_servers(vec![c.clone()]);
         let songs = c.songs().unwrap();
-        for suffix in ["flac", "mp3", "m4a"] {
-            let Some(song) = songs.iter().find(|s| s.suffix.eq_ignore_ascii_case(suffix)) else { continue };
-            let track = crate::catalog::track_of(crate::track::ServerId(0), song);
-            let t = std::time::Instant::now();
-            let waiting = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let (source, hint) = crate::track::open_track(&track, Arc::new(|| false), waiting).unwrap();
-            let mss = symphonia::core::io::MediaSourceStream::new(source, Default::default());
-            let mut format = crate::codecs::probe().probe(&hint, mss, Default::default(), Default::default()).unwrap();
-            let tr = format.default_track(TrackType::Audio).unwrap().clone();
-            let params = tr.codec_params.as_ref().and_then(|p| p.audio()).unwrap().clone();
-            let mut dec = crate::codecs::codecs().make_audio_decoder(&params, &Default::default()).unwrap();
-            let pk = format.next_packet().unwrap().unwrap();
-            dec.decode(&pk).unwrap();
-            println!("{suffix}: first audio after {:?}", t.elapsed());
-            // The file's own length: the test library's songs are short, and
-            // the server may report no duration.
-            let secs = tr.num_frames.map(|n| n as f64 / params.sample_rate.unwrap_or(44_100) as f64);
-            let mid = secs.or(song.duration).unwrap_or(1.0) / 2.0;
-            let t = std::time::Instant::now();
-            let seeked = format.seek(SeekMode::Coarse, SeekTo::Time { time: symphonia::core::units::Time::try_from_secs_f64(mid).unwrap(), track_id: Some(tr.id) });
-            assert!(seeked.is_ok(), "{suffix}: seek to {mid} s failed: {:?}", seeked.err());
-            dec.reset();
-            let mut decoded = 0;
-            while let Ok(Some(pk)) = format.next_packet() {
-                dec.decode(&pk).unwrap();
-                decoded += 1;
-            }
-            println!("{suffix}: {:.1} s long; seek to {mid:.2} s and the {decoded} packets after it in {:?}", secs.unwrap_or(0.0), t.elapsed());
+        crate::server::tests::stream_one_of_each(crate::server::Client::Subsonic(c), &songs, &["flac", "mp3", "m4a"]);
+    }
+
+    #[test]
+    fn timed_lyrics_are_taken_first() {
+        let fake = FakeServer::start(|r: &Req| match &*r.query["id"] {
+            "both" => ok(r#""lyricsList":{"structuredLyrics":[{"lang":"xxx","synced":false,"line":[{"value":"plain"}]},
+                {"lang":"xxx","synced":true,"offset":-100,"line":[{"start":1500,"value":"timed"}]}]}"#),
+            "plain" => ok(r#""lyricsList":{"structuredLyrics":[{"synced":false,"line":[{"start":0,"value":"one"},{"start":0,"value":"two"}]}]}"#),
+            "none" => ok(r#""lyricsList":{}"#),
+            "old" => Resp::refused(0),
+            _ => Resp::status(404),
+        });
+        let c = client(&fake.url());
+        assert_eq!(c.lyrics("both"), Ok(Some("[offset:-100]\n[00:01.500]timed".into())));
+        assert_eq!(c.lyrics("plain"), Ok(Some("one\ntwo".into())));
+        assert_eq!(c.lyrics("none"), Ok(None));
+        assert!(c.lyrics("old").is_err() && c.lyrics("older").is_err());
+    }
+
+    #[test]
+    fn a_jellyfin_address_says_what_to_add() {
+        for answer in [Resp::status(404), Resp::ok("<html>")] {
+            let fake = FakeServer::start(move |_| answer.clone());
+            assert_eq!(client(&fake.url()).ping().unwrap_err().to_string(), r#"not a Subsonic server (for Jellyfin, add "type": "jellyfin")"#);
         }
     }
 

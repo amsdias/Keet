@@ -1113,6 +1113,10 @@ pub fn decode_playlist(
     let mut nothing_follows = false;
     // The last track played to its end (see `request_rate_change`).
     let mut heard_to_end = false;
+    // The track held on a lost server, and where in it. Told to main last:
+    // it joins this thread, and with the output held (a pause) what is still
+    // to be pushed below would wait for good.
+    let mut server_lost: Option<(Pick, f64)> = None;
     // The size of the ring this producer actually writes to, read from the
     // ring itself: `state.ring_capacity` can describe a different ring (after
     // a failed reopen at another rate), and `ring_capacity - producer.slots()`
@@ -1179,7 +1183,13 @@ pub fn decode_playlist(
                     pick = next;
                     continue;
                 }
-                None => break,
+                None if first_iteration => break,
+                // The last one played is still to be heard: stay for its keys.
+                None => {
+                    pick = last_track.clone().unwrap_or(after);
+                    nothing_follows = true;
+                    continue;
+                }
             }
         };
     }
@@ -1370,7 +1380,7 @@ pub fn decode_playlist(
                 if cancelled_by_user(state) {
                     skip_unopened!(repeated);
                 }
-                state.set_server_lost(pick.clone(), opened_at);
+                server_lost = Some((pick, opened_at));
                 break;
             }
             Err(e) => {
@@ -1411,7 +1421,7 @@ pub fn decode_playlist(
                 if cancelled_by_user(state) {
                     skip_unopened!(repeated);
                 }
-                state.set_server_lost(pick.clone(), opened_at);
+                server_lost = Some((pick, opened_at));
                 break;
             }
             Err(e) => {
@@ -1512,6 +1522,7 @@ pub fn decode_playlist(
 
         let mut broke_for_skip = false;
         let mut skipped = false;
+        let mut sought_past_end = false;
         // A skip or seek aimed at the track you hear, not this one: reopen
         // that pick at the target (None: from its start).
         let mut reopen: Option<(Pick, Option<f64>)> = None;
@@ -1629,7 +1640,11 @@ pub fn decode_playlist(
                         pick = fresh;
                         continue;
                     }
-                    None => break,
+                    None => {
+                        pick = prev.clone();
+                        nothing_follows = true;
+                        continue;
+                    }
                 }
             }
         }
@@ -1924,6 +1939,7 @@ pub fn decode_playlist(
                         await_consumer_drain(state);
                     }
                     skipped = true;
+                    sought_past_end = true;
                     break;
                 }
                 pending.clear();
@@ -1993,6 +2009,8 @@ pub fn decode_playlist(
                         }
                         links.start_secs
                     }
+                    // The server went away: held at the target (`lost`).
+                    _ if net_failed.load(Ordering::Relaxed) => new_time,
                     // The seek failed after the ring was already drained: the
                     // decoder carries on from where it was, and so does the
                     // clock (not a ring's depth behind the audio).
@@ -2000,8 +2018,10 @@ pub fn decode_playlist(
                 };
                 if past_end {
                     skipped = true;
+                    sought_past_end = true;
                     break;
                 }
+                decoded_end_secs = clock_at;
                 state
                     .samples_played
                     .store((clock_at * output_rate as f64).round() as u64, Ordering::Relaxed);
@@ -2255,7 +2275,8 @@ pub fn decode_playlist(
             state.mark_unplayable(path, true);
         }
         heard_to_end = !skipped && (had_audio || reopened);
-        let repeat_one = state.repeat_mode() == crate::state::RepeatMode::One && heard_to_end;
+        // A seek past the end is an end too, as in the track's last seconds.
+        let repeat_one = state.repeat_mode() == crate::state::RepeatMode::One && (heard_to_end || sought_past_end && had_audio);
         let next: Option<Pick> = if broke_for_skip || repeat_one || lost.is_some() {
             None
         } else {
@@ -2325,7 +2346,7 @@ pub fn decode_playlist(
         // Held on a lost server: what was decoded is played out (the tail and
         // the carried resampler after the loop), then main takes over.
         if let Some(at) = lost {
-            state.set_server_lost(pick.clone(), at);
+            server_lost = Some((pick, at));
             break;
         }
 
@@ -2369,7 +2390,9 @@ pub fn decode_playlist(
         }
     }
 
-    if !state.rate_change_needed.load(Ordering::Relaxed) && !state.server_lost_pending() {
+    if let Some((pick, at)) = server_lost {
+        state.set_server_lost(pick, at);
+    } else if !state.rate_change_needed.load(Ordering::Relaxed) {
         state.producer_done.store(true, Ordering::Relaxed);
     }
 }
@@ -2617,7 +2640,7 @@ mod chain_tests {
         write_wav(&path, 176_400, 2, WavFmt::Pcm16, &vec![0.0; 2 * 1764]);
         let state = PlayerState::new();
         state.exclusive.store(true, std::sync::atomic::Ordering::Relaxed);
-        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 352_800)], max: 352_800, ..Default::default() });
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 352_800)], ..Default::default() });
         state.set_stream_mode(crate::dsd::PlayMode::Dop);
         assert_eq!(super::rate_change_for(&state, &path.clone().into(), 176_400), Some((176_400, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())));
         state.set_stream_mode(crate::dsd::PlayMode::Pcm);
@@ -2643,7 +2666,7 @@ mod chain_tests {
         let rate = 44_100u32;
         let state = Arc::new(PlayerState::new());
         state.exclusive.store(true, Ordering::Relaxed);
-        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], max: 96_000, ..Default::default() });
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], ..Default::default() });
         let cap = crate::state::ring_capacity(rate, 2);
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.output_rate.store(rate as u64, Ordering::Relaxed);
@@ -2700,7 +2723,7 @@ mod chain_tests {
         let state = Arc::new(PlayerState::new());
         state.exclusive.store(true, Ordering::Relaxed);
         state.repeat_mode.store(repeat as u8, Ordering::Relaxed);
-        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], max: 96_000, ..Default::default() });
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 96_000)], ..Default::default() });
         let cap = crate::state::ring_capacity(rate, 2);
         state.ring_capacity.store(cap, Ordering::Relaxed);
         state.output_rate.store(rate as u64, Ordering::Relaxed);
@@ -2837,7 +2860,7 @@ mod chain_tests {
     fn run_exclusive(list: &[Track], rate: u32, mode: crate::dsd::PlayMode, next: bool) -> (Option<(usize, u32, crate::dsd::PlayMode)>, usize, Arc<PlayerState>) {
         let state = Arc::new(PlayerState::new());
         state.exclusive.store(true, Ordering::Relaxed);
-        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() });
+        *state.exclusive_caps.lock().unwrap() = Some(crate::state::RateCaps { ranges: vec![(44_100, 192_000)], ..Default::default() });
         state.output_rate.store(rate as u64, Ordering::Relaxed);
         state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
         state.set_stream_mode(mode);
@@ -4562,12 +4585,42 @@ mod chain_tests {
             }
             resp
         });
-        let config = crate::config::ServerConfig { name: "home".into(), url: fake.url(), user: "u".into(), password: "p".into() };
-        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&config)]);
-        let songs: Vec<crate::subsonic::Song> = files
+        let config = crate::config::ServerConfig { name: "home".into(), url: fake.url(), user: "u".into(), password: "p".into(), ..Default::default() };
+        let tracks = catalogued(files, &config);
+        (guard, fake, tracks)
+    }
+
+    /// `files` served by a fake Jellyfin server, as `serve_songs` does.
+    fn serve_jellyfin_songs(files: &[PathBuf]) -> (std::sync::MutexGuard<'static, ()>, crate::fake_http::FakeServer, Arc<crate::fake_http::JellyfinCtl>, Vec<Track>) {
+        use crate::fake_http::{jellyfin, JellyfinCtl, Resp};
+        let guard = crate::catalog::test_lock();
+        let bodies: Vec<Vec<u8>> = files.iter().map(|f| std::fs::read(f).unwrap()).collect();
+        let ctl = Arc::new(JellyfinCtl::default());
+        let fake = jellyfin(&ctl, move |r| {
+            if r.path == "/Users/Me" {
+                return Resp::ok("{}");
+            }
+            let id = r.path.strip_prefix("/Audio/").and_then(|p| p.strip_suffix("/stream")).and_then(|id| id.parse::<usize>().ok());
+            match (id.and_then(|i| bodies.get(i)), r.range) {
+                (None, _) => Resp::status(404),
+                (Some(body), Some((a, _))) => Resp { status: 206, body: body[a as usize..].to_vec(), ..Default::default() },
+                (Some(body), None) => Resp::ok(body.clone()),
+            }
+        });
+        let config = crate::config::ServerConfig {
+            name: "home".into(), url: fake.url(), user: "bob".into(), password: "pw-secret".into(), kind: crate::config::ServerKind::Jellyfin,
+        };
+        let tracks = catalogued(files, &config);
+        (guard, fake, ctl, tracks)
+    }
+
+    /// The catalogue holds `files` as the songs of `server`, the only one.
+    fn catalogued(files: &[PathBuf], server: &crate::config::ServerConfig) -> Vec<Track> {
+        crate::catalog::set_servers(vec![crate::server::Client::new(server)]);
+        let songs: Vec<crate::server::Song> = files
             .iter()
             .enumerate()
-            .map(|(i, f)| crate::subsonic::Song {
+            .map(|(i, f)| crate::server::Song {
                 id: i.to_string().into(),
                 suffix: f.extension().unwrap().to_string_lossy().into(),
                 ..Default::default()
@@ -4575,7 +4628,7 @@ mod chain_tests {
             .collect();
         let tracks = songs.iter().map(|s| crate::catalog::track_of(crate::track::ServerId(0), s)).collect();
         crate::catalog::add_songs(crate::track::ServerId(0), songs);
-        (guard, fake, tracks)
+        tracks
     }
 
     #[test]
@@ -4586,6 +4639,93 @@ mod chain_tests {
         let (remote, _) = run_tracks_state(&tracks, 96_000, RgMode::Off, 0, false, None);
         assert_eq!(remote.len(), local.len(), "sample count changed");
         assert!(remote.iter().zip(&local).all(|(a, b)| a.to_bits() == b.to_bits()), "a sample changed");
+    }
+
+    /// Main joins the producer once it hears of a lost server, with nobody
+    /// else watching the keys: whatever is still held back must be out by then.
+    #[test]
+    fn a_lost_server_is_told_once_nothing_is_left_to_push() {
+        let song = |tag: &str, secs: f32| {
+            let p = tmp_wav(tag);
+            let s = sine(44100, secs, 300.0, 0.3);
+            write_wav(&p, 44100, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+            p
+        };
+        let ctl = Arc::new(ServerCtl::default());
+        ctl.down.store(true, Ordering::SeqCst);
+        let (_guard, _server, remote) = serve_songs_with(&[song("lost_tail_b", 1.0)], Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        // 5 s, of which 2 are held for the crossfade: the ring takes 4.
+        let list = [Track::Local(song("lost_tail_a", 5.0)), remote[0].clone()];
+        let (handle, mut consumer) = spawn_on_output(&list, &state, crate::state::ring_capacity(44100, 2), 44100, 2);
+        let t = Instant::now();
+        let mut read = 0;
+        while !state.server_lost_pending() && t.elapsed() < Duration::from_secs(10) {
+            while read < (t.elapsed().as_secs_f64() * 88200.0) as usize && consumer.pop().is_ok() {
+                read += 1;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        let told = state.server_lost_pending();
+        thread::sleep(Duration::from_millis(300)); // the output held: nothing more is read
+        let ended = handle.is_finished();
+        state.quit();
+        handle.join().unwrap();
+        assert!(told && ended, "told {told}, ended {ended}: the join would freeze the keys");
+        assert!(!state.producer_done.load(Ordering::Relaxed));
+        assert_eq!(read + consumer.slots(), 5 * 88200, "all of the first song is played");
+    }
+
+    #[test]
+    fn a_server_lost_at_a_seek_is_taken_up_at_its_target() {
+        let a = tmp_wav("seek_then_lost");
+        let s = sine(44100, 60.0, 300.0, 0.3);
+        write_wav(&a, 44100, 2, WavFmt::Pcm16, &interleave(&[s.clone(), s]));
+        let ctl = Arc::new(ServerCtl::default());
+        let (_guard, _server, remote) = serve_songs_with(&[a], Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        let (handle, mut consumer) = spawn_on_output(&remote, &state, crate::state::ring_capacity(44100, 2), 44100, 0);
+        let mut read = 0;
+        while read < 88200 {
+            if consumer.pop().is_ok() { read += 1 }
+        }
+        ctl.down.store(true, Ordering::SeqCst);
+        state.seek(50);
+        let t = Instant::now();
+        while !handle.is_finished() && t.elapsed() < Duration::from_secs(30) {
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
+            while consumer.pop().is_ok() {}
+            thread::sleep(Duration::from_millis(5));
+        }
+        state.quit();
+        handle.join().unwrap();
+        let (_, at) = state.take_server_lost().expect("held");
+        assert!((50.0..52.0).contains(&at), "held at {at}");
+        assert!((state.time_secs() - at).abs() < 0.01, "the clock reads it too: {}", state.time_secs());
+    }
+
+    #[test]
+    fn a_jellyfin_flac_plays_bit_identical_to_the_file() {
+        let path = fixture("hires_24_96.flac");
+        let local = run_chain(std::slice::from_ref(&path), 96_000, RgMode::Off);
+        let (_guard, _server, ctl, tracks) = serve_jellyfin_songs(std::slice::from_ref(&path));
+        crate::catalog::client(crate::track::ServerId(0)).unwrap().ping().unwrap();
+        let (remote, _) = run_tracks_state(&tracks, 96_000, RgMode::Off, 0, false, None);
+        assert!(remote.len() == local.len() && remote.iter().zip(&local).all(|(a, b)| a.to_bits() == b.to_bits()), "not the file's samples");
+        assert!(ctl.seen.lock().unwrap().iter().any(|r| r.path == "/Audio/0/stream" && r.query["static"] == "true"));
+    }
+
+    #[test]
+    fn a_jellyfin_sign_in_that_ended_costs_no_song() {
+        let (paths, tones) = three_songs("signin");
+        let (_guard, _server, ctl, tracks) = serve_jellyfin_songs(&paths[..2]);
+        crate::catalog::client(crate::track::ServerId(0)).unwrap().ping().unwrap();
+        ctl.tokens.lock().unwrap().clear();
+        let (out, state) = run_from(&tracks, 0, None);
+        assert!(state.decode_error.lock().unwrap().is_none(), "a song was skipped");
+        let whole: Vec<f32> = tones[..2].iter().flat_map(|t| interleave(&[t.clone(), t.clone()])).collect();
+        assert!(out == whole, "{} samples of {}", out.len(), whole.len());
+        assert_eq!(ctl.sign_ins.load(Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -5081,7 +5221,7 @@ mod chain_tests {
     fn a_missing_song_is_still_a_skip() {
         let (paths, tones) = three_songs("gone");
         let (_guard, _server, _) = serve_songs(&paths[..1]);
-        let gone = crate::catalog::track_of(crate::track::ServerId(0), &crate::subsonic::Song { id: "7".into(), suffix: "wav".into(), ..Default::default() });
+        let gone = crate::catalog::track_of(crate::track::ServerId(0), &crate::server::Song { id: "7".into(), suffix: "wav".into(), ..Default::default() });
         let list = vec![gone.clone(), Track::Local(paths[2].clone())];
         let (out, state) = run_from(&list, 0, None);
         assert!(state.take_server_lost().is_none(), "a 404 is the song's absence, not the server's");
@@ -5472,6 +5612,29 @@ mod chain_tests {
         let run = run_player("seek-past-audible", &[("a", 3.0), ("b", 3.0)], 0, vec![(2.8, Edit::Seek(5.0))]);
         assert_eq!(run.played, ["a", "b"], "{run:?}");
         assert!((run.secs - 5.8).abs() < 0.1, "2.8 s of a, then all of b from its start: {run:?}");
+    }
+
+    /// The producer stays for the keys until the last song that plays has
+    /// played out, whatever became of the ones after it.
+    #[test]
+    fn a_seek_near_the_end_works_with_nothing_playable_left() {
+        let run = run_player("broken-last", &[("a", 3.0), ("bad", -1.0)], 0, vec![(2.0, Edit::Seek(-1.0))]);
+        assert_eq!(run.played, ["a"], "{run:?}");
+        assert!((run.secs - 4.0).abs() < 0.1, "the next file does not open: {run:?}");
+        let run = run_player("removed-last", &[("a", 3.0), ("b", 1.0)], 0,
+            vec![(1.0, Edit::Remove("b")), (2.8, Edit::Seek(-1.0))]);
+        assert_eq!(run.played, ["a"], "{run:?}");
+        assert!((run.secs - 4.0).abs() < 0.1, "the next song was removed: {run:?}");
+    }
+
+    /// As in its last seconds (the pass after it is open by then).
+    #[test]
+    fn a_seek_past_the_end_of_a_repeated_track_repeats_it() {
+        use crate::state::RepeatMode::{Off, One};
+        let run = run_player("repeat-past-end", &[("a", 6.0), ("b", 1.0)], 0,
+            vec![(f64::NEG_INFINITY, Edit::Repeat(One)), (0.5, Edit::Seek(10.0)), (2.0, Edit::Repeat(Off))]);
+        assert_eq!(run.played, ["a", "a", "b"], "{run:?}");
+        assert!((run.secs - 7.5).abs() < 0.2, "{run:?}");
     }
 
     #[test]

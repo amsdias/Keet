@@ -1585,7 +1585,7 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                         continue;
                     }
                     KeyEvent { code: KeyCode::Char('S'), .. } => {
-                        sort_playlist_by_tags(state, ui, playlist);
+                        sort_playlist_by_tags(state, ui, playlist, false);
                         if !list_search_open(ui) {
                             ui.cursor = ui.current;
                         }
@@ -2639,15 +2639,15 @@ fn playlist_cursor_page_down(ui: &mut UiState, playlist: &[crate::track::Track])
 /// present keep their saved order, tracks added since (rescan etc.) append at
 /// the end in their current relative order.
 fn restore_order(saved: &[crate::track::Track], current: &[crate::track::Track]) -> Vec<crate::track::Track> {
-    use std::collections::HashSet;
-    let current_set: HashSet<&crate::track::Track> = current.iter().collect();
-    let saved_set: HashSet<&crate::track::Track> = saved.iter().collect();
-    let mut out: Vec<crate::track::Track> = saved.iter()
-        .filter(|t| current_set.contains(t))
+    // Counted: a list can hold a track twice, and one copy be removed.
+    let mut left = std::collections::HashMap::<&crate::track::Track, usize>::new();
+    for t in current {
+        *left.entry(t).or_default() += 1;
+    }
+    saved.iter().chain(current)
+        .filter(|t| left.get_mut(t).is_some_and(|n| std::mem::replace(n, n.saturating_sub(1)) > 0))
         .cloned()
-        .collect();
-    out.extend(current.iter().filter(|t| !saved_set.contains(t)).cloned());
-    out
+        .collect()
 }
 
 fn remove_track(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>) {
@@ -2955,6 +2955,13 @@ fn auto_sort_should_run(pending: bool, scan_finished: bool, shuffle: bool) -> bo
     pending && scan_finished && !shuffle
 }
 
+/// A song just chosen, or what follows a removed playing one, is held as a
+/// place in the list as it is: what rearranges the list by itself waits for it
+/// (Enter as the auto-sort was due played whatever song had moved there).
+fn place_pending(state: &PlayerState, ui: &UiState) -> bool {
+    state.jump_to_track.load(Ordering::Relaxed) >= 0 || ui.removed_current_next.is_some()
+}
+
 /// Fire the one-shot artist→album auto-sort once the background metadata scan
 /// has loaded tags. Called every UI frame: a no-op until armed and the scan is
 /// finished. The flag is spent the moment the scan completes — even if we're
@@ -2965,13 +2972,16 @@ pub fn poll_auto_sort(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<
         return;
     }
     let scan_finished = ui.scan_handle.as_ref().is_some_and(|h| h.is_finished());
-    if !scan_finished {
+    if !scan_finished || place_pending(state, ui) {
         return; // tags not loaded yet — keep waiting
     }
-    let do_sort = auto_sort_should_run(ui.auto_sort_pending, scan_finished, ui.shuffle);
+    let do_sort = auto_sort_should_run(ui.auto_sort_pending, scan_finished, ui.shuffle)
+        && !(ui.auto_sort_unasked && ui.enqueue_count > 0);
     ui.auto_sort_pending = false;
     if do_sort {
-        sort_playlist_by_tags(state, ui, playlist);
+        // The list plays from its first song: that one stays first, or the
+        // ones sorted before it are never played.
+        sort_playlist_by_tags(state, ui, playlist, ui.current == 0);
     }
 }
 
@@ -2980,6 +2990,7 @@ pub fn poll_auto_sort(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<
 /// shuffling; `poll_auto_sort` then fires it once the scan finishes.
 pub fn arm_auto_sort(ui: &mut UiState) {
     ui.auto_sort_pending = source_is_sortable(&ui.sources) && !ui.shuffle;
+    ui.auto_sort_unasked = false;
 }
 
 // ===== Library tree view (artist → album → track browser) =====
@@ -3282,7 +3293,7 @@ fn indices_of(playlist: &[crate::track::Track], paths: &[crate::track::Track]) -
 }
 
 /// Remove a library-tree selection (an artist, album or track) through the
-/// same path as the flat list, then reset the tree's cursor.
+/// same path as the flat list. The tree's cursor stays at its row.
 fn tree_remove_indices(
     state: &PlayerState,
     ui: &mut UiState,
@@ -3290,8 +3301,6 @@ fn tree_remove_indices(
     indices: &[usize],
 ) {
     if remove_indices(state, ui, playlist, indices) {
-        ui.tree_cursor = 0;
-        ui.tree_scroll = 0;
         ui.tree_keep = None;
         ui.set_status(format!("removed {} track(s)", indices.len()));
     }
@@ -3299,8 +3308,8 @@ fn tree_remove_indices(
 
 /// Sort the playlist by tag metadata: artist → album → disc → track → title → filename.
 /// Tracks without any tags fall to the bottom (sorted among themselves by filename).
-/// Preserves the currently-playing track's logical position.
-fn sort_playlist_by_tags(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>) {
+/// The playing track goes on where it lands, or first (`playing_first`).
+fn sort_playlist_by_tags(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>, playing_first: bool) {
     if playlist.len() < 2 {
         ui.set_status("Nothing to sort".to_string());
         return;
@@ -3343,6 +3352,10 @@ fn sort_playlist_by_tags(state: &PlayerState, ui: &mut UiState, playlist: &mut V
         if let Some(idx) = playlist.iter().position(|p| p == cp) {
             ui.current = idx;
         }
+    }
+    if playing_first {
+        playlist[..=ui.current].rotate_right(1);
+        ui.current = 0;
     }
 
     // Sorting invalidates the enqueue queue (positions no longer reflect user intent).
@@ -3399,14 +3412,7 @@ fn toggle_shuffle(state: &PlayerState, ui: &mut UiState, playlist: &mut [crate::
                 sorted
             }
         };
-        if restored.len() == playlist.len() {
-            playlist.clone_from_slice(&restored);
-        } else {
-            // Duplicate/uncanonicalizable paths can make restore_order return a
-            // different length; clone_from_slice would panic on the mismatch.
-            // Fall back to the same path sort used when no snapshot exists.
-            playlist.sort();
-        }
+        playlist.clone_from_slice(&restored); // the same tracks, so the same length
         if let Some(ref cp) = current_path {
             if let Some(idx) = playlist.iter().position(|p| p == cp) {
                 ui.current = idx;
@@ -3576,7 +3582,7 @@ fn switch_source(
     std::thread::spawn(move || {
         let read = match job.local().filter(|p| !p.exists()) {
             Some(p) => Err(format!("Not found: {}", p.display())),
-            None => crate::playlist::load_source(&job),
+            None => crate::playlist::load_source(&job, true),
         };
         let _ = tx.send(read);
     });
@@ -3586,20 +3592,25 @@ fn switch_source(
             return Ok(());
         }
     }
-    let key = source.key(&crate::track::server_names());
+    say_listing(ui, &source);
     ui.source_receiver = Some((source, rx));
-    ui.set_status_for(format!("listing {}…", key.strip_suffix(':').unwrap_or(&key)), std::time::Duration::from_secs(30));
     Ok(())
 }
 
-/// Play `new_list`, what `source` holds, in place of the playlist, shuffled
-/// when shuffle is on.
+/// Said again by `poll_source` until the list is in (a big server's first one
+/// takes a minute); a key's own message shows in between.
+fn say_listing(ui: &mut UiState, source: &crate::track::Source) {
+    ui.set_status(format!("listing {}…", source.label(&crate::track::server_names())));
+}
+
+/// Play what `source` holds in place of the playlist, shuffled when shuffle is
+/// on.
 fn use_source(
     state: &PlayerState,
     ui: &mut UiState,
     playlist: &mut Vec<crate::track::Track>,
     source: crate::track::Source,
-    mut new_list: Vec<crate::track::Track>,
+    crate::playlist::Loaded { tracks: mut new_list, from_copy }: crate::playlist::Loaded,
 ) {
     use std::sync::atomic::Ordering;
 
@@ -3610,9 +3621,11 @@ fn use_source(
     ui.pre_shuffle_order = ui.shuffle.then(|| crate::playlist::shuffle_from(&mut new_list, None));
     let old_playlist = std::mem::replace(playlist, new_list);
     ui.sources = vec![source.clone()];
+    ui.removed_paths.clear(); // opened anew: the next rescan hid them again
     // A rescan still running describes the OLD sources: landing afterwards,
     // its result replaced the new playlist. Dropping the receiver discards it.
     ui.rescan_receiver = None;
+    ui.rescan_quiet = None;
     // So is a source still being read: the one opened last wins.
     ui.source_receiver = None;
     ui.current = 0;
@@ -3640,6 +3653,9 @@ fn use_source(
     // Signal the producer to break out of the current track and jump to index 0
     // of the new playlist on its next iteration.
     state.jump_to(0);
+    if from_copy {
+        update_in_background(ui, playlist, std::slice::from_ref(&source));
+    }
 
     let name = match source.local() {
         Some(p) => p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.display().to_string()),
@@ -3666,10 +3682,16 @@ pub fn poll_source(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<cra
             }
         }
     }
-    let Some((_, rx)) = ui.source_receiver.as_ref() else { return };
+    let Some((source, rx)) = ui.source_receiver.as_ref() else { return };
     let landed = match rx.try_recv() {
         Ok(result) => result,
-        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Empty) => {
+            if ui.status_idle() {
+                let source = source.clone();
+                say_listing(ui, &source);
+            }
+            return;
+        }
         Err(TryRecvError::Disconnected) => Err("the listing stopped".into()),
     };
     let Some((source, _)) = ui.source_receiver.take() else { return };
@@ -3683,10 +3705,27 @@ pub fn poll_source(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<cra
 /// a worker thread (on a large or network library they take seconds);
 /// [`poll_rescan`] applies the result when it lands.
 fn rescan(ui: &mut UiState, playlist: &[crate::track::Track]) {
-    if ui.rescan_receiver.is_some() {
+    if ui.rescan_quiet.take().is_some() {
+        // The same reading is under way: it lands as this rescan.
+    } else if ui.rescan_receiver.is_some() {
         ui.set_status("Rescan already running".to_string());
         return;
+    } else {
+        start_scan(ui, playlist);
     }
+    ui.set_status("Rescanning…".to_string());
+}
+
+/// Bring a list opened from saved copies (of the `copied` sources) up to date
+/// while it plays. A word only when something changed or a source failed
+/// ([`finish_update`]).
+pub(crate) fn update_in_background(ui: &mut UiState, playlist: &[crate::track::Track], copied: &[crate::track::Source]) {
+    let names = crate::track::server_names();
+    ui.rescan_quiet = Some(copied.iter().map(|s| s.label(&names)).collect::<Vec<_>>().join(", "));
+    start_scan(ui, playlist);
+}
+
+fn start_scan(ui: &mut UiState, playlist: &[crate::track::Track]) {
     let sources = ui.sources.clone();
     let snapshot = playlist.to_vec();
     let (tx, rx) = std::sync::mpsc::channel();
@@ -3694,20 +3733,70 @@ fn rescan(ui: &mut UiState, playlist: &[crate::track::Track]) {
         let _ = tx.send(crate::playlist::scan_sources(&sources, &snapshot));
     });
     ui.rescan_receiver = Some(rx);
-    ui.set_status("Rescanning…".to_string());
 }
 
 /// Apply a finished background rescan, if one has landed. Called every frame.
 pub fn poll_rescan(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>) {
     let Some(rx) = ui.rescan_receiver.as_ref() else { return };
-    match rx.try_recv() {
-        Ok(result) => {
-            ui.rescan_receiver = None;
-            finish_rescan(state, ui, playlist, &result);
-        }
-        Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        Err(std::sync::mpsc::TryRecvError::Disconnected) => ui.rescan_receiver = None,
+    if place_pending(state, ui) {
+        return;
     }
+    let landed = match rx.try_recv() {
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        landed => landed.ok(),
+    };
+    ui.rescan_receiver = None;
+    match (landed, ui.rescan_quiet.take()) {
+        (Some(result), None) => finish_rescan(state, ui, playlist, &result),
+        (Some(result), Some(name)) => finish_update(state, ui, playlist, &result, &name),
+        (None, _) => {}
+    }
+}
+
+/// Apply what [`update_in_background`] read. Unlike a rescan asked for, it
+/// leaves the queue and repeated songs alone, and says nothing without news.
+fn finish_update(
+    state: &PlayerState,
+    ui: &mut UiState,
+    playlist: &mut Vec<crate::track::Track>,
+    result: &crate::playlist::RescanResult,
+    name: &str,
+) {
+    let hold = std::time::Duration::from_secs(5);
+    let old_playlist = playlist.clone();
+    let keep = cursor_track(ui, playlist);
+    let update = crate::playlist::apply_update(playlist, result, ui.current, ui.enqueue_count, &ui.removed_paths);
+    let (added, removed) = update.as_ref().map_or((0, 0), |u| (u.added, u.removed));
+    let news = list_news(added, removed, crate::catalog::retagged(playlist));
+    if let Some(u) = update {
+        (ui.current, ui.enqueue_count) = (u.current, u.queued);
+    }
+    if news.is_some() {
+        state.total_tracks.store(playlist.len(), Ordering::Relaxed);
+        state.current_track.store(ui.current, Ordering::Relaxed);
+        reindex_and_restart_scan(ui, playlist, &old_playlist);
+        arm_auto_sort(ui);
+        ui.auto_sort_unasked = true;
+        refilter_to(ui, playlist, keep);
+        ui.scroll_offset = ui.scroll_offset.min(ui.cursor);
+    }
+    // Queued: the sort's own message would replace a plain one at once.
+    match (result.errors.first(), news) {
+        (Some(why), None) => ui.queue_notice(format!("list not updated: {why}"), hold),
+        (Some(why), Some(news)) => ui.queue_notice(format!("{news}, not updated: {why}"), hold),
+        (None, Some(news)) => ui.queue_notice(format!("{name}: {news}"), hold),
+        (None, None) => {}
+    }
+}
+
+/// `+2 added, -1 removed, 3 changed` (a server's tags), as far as there is any.
+fn list_news(added: usize, removed: usize, changed: usize) -> Option<String> {
+    let news: Vec<String> = [(added, "+", "added"), (removed, "-", "removed"), (changed, "", "changed")]
+        .iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, sign, what)| format!("{sign}{n} {what}"))
+        .collect();
+    (!news.is_empty()).then(|| news.join(", "))
 }
 
 fn finish_rescan(
@@ -3723,22 +3812,25 @@ fn finish_rescan(
     let keep = cursor_track(ui, playlist);
     // A rescan is how a repaired file comes back: it is tried again.
     state.forget_unplayable(false);
-    let (total_added, total_removed) = crate::playlist::apply_rescan(
-        playlist,
-        result,
-        current_track_path.as_ref(),
-        &ui.removed_paths,
-    );
-    let had_error = result.had_error;
-
-    // Find current track's new index
-    if let Some(ref track_path) = current_track_path {
-        if let Some(new_idx) = playlist.iter().position(|p| p == track_path) {
-            ui.current = new_idx;
-        } else {
-            ui.current = ui.current.min(playlist.len().saturating_sub(1));
+    let (total_added, total_removed) = if result.repeats {
+        // By place, not by track: a song in it twice stays so, and the copy
+        // that plays is the one that plays.
+        let update = crate::playlist::apply_update(playlist, result, ui.current, 0, &ui.removed_paths);
+        update.map_or((0, 0), |u| {
+            ui.current = u.current;
+            (u.added, u.removed)
+        })
+    } else {
+        let changes = crate::playlist::apply_rescan(playlist, result, current_track_path.as_ref(), &ui.removed_paths);
+        if let Some(track_path) = &current_track_path {
+            let found = playlist.iter().position(|p| p == track_path);
+            ui.current = found.unwrap_or(ui.current.min(playlist.len().saturating_sub(1)));
         }
-    }
+        changes
+    };
+    let had_error = !result.errors.is_empty();
+    let news = list_news(total_added, total_removed, crate::catalog::retagged(playlist));
+
     // A reorder invalidates the queue's position count.
     ui.enqueue_count = 0;
 
@@ -3755,12 +3847,13 @@ fn finish_rescan(
 
     if playlist.is_empty() || (playlist.len() == 1 && total_removed > 0 && current_track_path.is_some()) {
         ui.set_status("All files removed, finishing current track".to_string());
-    } else if total_added == 0 && total_removed == 0 && !had_error {
-        ui.set_status("No changes found".to_string());
-    } else if had_error && total_added == 0 && total_removed == 0 {
-        ui.set_status("Rescan failed for some sources".to_string());
     } else {
-        ui.set_status(format!("+{} added, -{} removed", total_added, total_removed));
+        ui.set_status(match (news, had_error) {
+            (None, false) => "No changes found".to_string(),
+            (None, true) => "Rescan failed for some sources".to_string(),
+            (Some(news), false) => news,
+            (Some(news), true) => format!("{news}, rescan failed for some sources"),
+        });
     }
 }
 
@@ -4261,7 +4354,7 @@ mod ui_tests {
         ui.source_receiver = Some((Source::Server(ServerId(0)), rx));
         poll_source(&state, &mut ui, &mut playlist);
         assert_eq!(playlist, [p("/old/a.mp3")]);
-        tx.send(Ok(vec![song.clone()])).unwrap();
+        tx.send(Ok(crate::playlist::Loaded { tracks: vec![song.clone()], from_copy: false })).unwrap();
         poll_source(&state, &mut ui, &mut playlist);
         assert_eq!(playlist, [song]);
         assert_eq!(ui.sources, [Source::Server(ServerId(0))]);
@@ -4477,10 +4570,7 @@ mod ui_tests {
     }
 
     #[test]
-    fn shuffle_off_with_mismatched_snapshot_falls_back_instead_of_panicking() {
-        // A duplicate path surviving dedup (e.g. canonicalize failed on one of
-        // two spellings) makes restore_order return FEWER entries than the live
-        // playlist — clone_from_slice would panic on the length mismatch.
+    fn shuffle_off_keeps_the_lists_order_and_every_copy() {
         let mut ui = test_ui(3);
         ui.shuffle = true;
         ui.pre_shuffle_order = Some(vec![p("/a.mp3")]);
@@ -4489,10 +4579,58 @@ mod ui_tests {
         toggle_shuffle(&PlayerState::new(), &mut ui, &mut playlist);
 
         assert!(!ui.shuffle);
-        assert_eq!(playlist.len(), 3, "fallback must keep every track");
-        let mut sorted = playlist.clone();
-        sorted.sort();
-        assert_eq!(playlist, sorted, "mismatch falls back to the path sort");
+        assert_eq!(playlist, [p("/a.mp3"), p("/b.mp3"), p("/a.mp3")]);
+
+        // An M3U with a song in it twice, one copy removed while shuffled.
+        let mut playlist = vec![p("/z.mp3"), p("/m.mp3"), p("/z.mp3"), p("/a.mp3"), p("/k.mp3")];
+        let mut ui = test_ui(5);
+        toggle_shuffle(&PlayerState::new(), &mut ui, &mut playlist);
+        let copy = playlist.iter().rposition(|t| *t == p("/z.mp3")).unwrap();
+        remove_indices(&PlayerState::new(), &mut ui, &mut playlist, &[copy]);
+        toggle_shuffle(&PlayerState::new(), &mut ui, &mut playlist);
+        assert_eq!(playlist, [p("/z.mp3"), p("/m.mp3"), p("/a.mp3"), p("/k.mp3")]);
+    }
+
+    /// The first song by path is rarely the first by its tags: those sorted
+    /// before it were passed over.
+    #[test]
+    fn the_auto_sort_leaves_no_song_out_after_the_first() {
+        for first in ["", "C"] {
+            let state = PlayerState::new();
+            let mut playlist = vec![p("/1.flac"), p("/2.flac"), p("/3.flac"), p("/4.flac")];
+            let mut ui = test_ui(4);
+            for (i, artist) in [first, "B", "A", "D"].iter().enumerate().filter(|(_, a)| !a.is_empty()) {
+                ui.metadata_cache.set_artist_album_for_test(i, artist, "Al");
+            }
+            ui.auto_sort_pending = true;
+            ui.scan_handle = Some(std::thread::spawn(|| {})); // the tags are in
+            while !ui.scan_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                std::thread::yield_now();
+            }
+            poll_auto_sort(&state, &mut ui, &mut playlist);
+            assert_eq!(ui.current, 0);
+            assert_eq!(playlist, [p("/1.flac"), p("/3.flac"), p("/2.flac"), p("/4.flac")]);
+        }
+    }
+
+    #[test]
+    fn a_source_opened_again_has_its_removed_songs_back_for_good() {
+        let state = PlayerState::new();
+        let dir = std::env::temp_dir().join(format!("keet-reopen-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["a.flac", "b.flac"] {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let source = crate::track::Source::Local(dir.clone());
+        let mut playlist = crate::playlist::load_source(&source, false).unwrap().tracks;
+        let mut ui = test_ui(2);
+        remove_indices(&state, &mut ui, &mut playlist, &[1]);
+        let again = crate::playlist::load_source(&source, false).unwrap();
+        use_source(&state, &mut ui, &mut playlist, source, again);
+        let result = crate::playlist::scan_sources(&ui.sources, &playlist);
+        finish_rescan(&state, &mut ui, &mut playlist, &result);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(playlist.len(), 2);
     }
 
     #[test]
@@ -4503,7 +4641,9 @@ mod ui_tests {
         let mut ui = test_ui(4);
         let mut playlist = vec![p("/a.mp3"), p("/b.mp3"), p("/c.mp3"), p("/d.mp3")];
         ui.current = 1;
+        ui.tree_cursor = 2;
         tree_remove_indices(&state, &mut ui, &mut playlist, &[1, 2]);
+        assert_eq!(ui.tree_cursor, 2, "not back to the top");
         assert_eq!(playlist, vec![p("/a.mp3"), p("/d.mp3")]);
         assert_eq!(ui.playlist_gen, 1, "an edit: picks made before it are checked");
         assert!(state.take_skip_next(), "the removed playing track must be skipped");
@@ -4732,7 +4872,7 @@ mod ui_tests {
         ui.input_mode = InputMode::Search(TextInput::with("song"));
         rebuild_filter(&mut ui, &playlist);
         assert_eq!(ui.filtered_indices, vec![0, 1]);
-        sort_playlist_by_tags(&st, &mut ui, &mut playlist);
+        sort_playlist_by_tags(&st, &mut ui, &mut playlist, false);
         let hits: Vec<&str> = ui
             .filtered_indices
             .iter()
@@ -6969,7 +7109,7 @@ mod ui_tests {
         toggle_shuffle(&state, &mut ui, &mut playlist);
         assert_eq!(on(&ui, &playlist), p23, "shuffle");
         let (mut ui, mut playlist) = fresh();
-        sort_playlist_by_tags(&state, &mut ui, &mut playlist);
+        sort_playlist_by_tags(&state, &mut ui, &mut playlist, false);
         assert_eq!(on(&ui, &playlist), p23, "sort");
         let (mut ui, mut playlist) = fresh();
         remove_indices(&state, &mut ui, &mut playlist, &[5]);
@@ -7024,7 +7164,7 @@ mod ui_tests {
         // A sort: the list's cursor follows the playing track, as with no search.
         let (mut ui, mut playlist) = fresh();
         let playing = playlist[3].clone();
-        sort_playlist_by_tags(&state, &mut ui, &mut playlist);
+        sort_playlist_by_tags(&state, &mut ui, &mut playlist, false);
         assert_ne!(playlist[3], playing, "the sort moved it");
         assert_eq!(playlist.get(ui.cursor), Some(&playing), "the list's cursor is on the playing track");
         // A rescan dropping files past the cursor: clamped into the list.
@@ -8448,9 +8588,9 @@ mod ui_tests {
         let mut playlist = vec![p("/old/a.mp3")];
         let (tx, rx) = std::sync::mpsc::channel();
         ui.source_receiver = Some((Source::Server(ServerId(0)), rx)); // `o` home:
-        use_source(&state, &mut ui, &mut playlist, PathBuf::from("/new").into(), vec![p("/new/b.mp3")]); // then /new
+        use_source(&state, &mut ui, &mut playlist, PathBuf::from("/new").into(), crate::playlist::Loaded { tracks: vec![p("/new/b.mp3")], from_copy: false }); // then /new
         let song = Track::Remote(RemoteTrack { server: ServerId(0), id: "s1".into(), suffix: "flac".into() });
-        let _ = tx.send(Ok(vec![song])); // the server answers now
+        let _ = tx.send(Ok(crate::playlist::Loaded { tracks: vec![song], from_copy: false })); // the server answers now
         poll_source(&state, &mut ui, &mut playlist);
         assert_eq!(playlist, [p("/new/b.mp3")], "the folder opened last stays");
     }
@@ -8506,7 +8646,7 @@ mod ui_tests {
         rebuild_library_tree(&mut ui, &playlist);
         assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")), "row {}", ui.tree_cursor);
         // An edit moves the positions too: the auto-sort.
-        sort_playlist_by_tags(&state, &mut ui, &mut playlist);
+        sort_playlist_by_tags(&state, &mut ui, &mut playlist, false);
         assert_eq!(playlist[0], p("/t1.flac"));
         poll_library_tree(&mut ui, &playlist);
         assert_eq!(tree_track(&ui, &playlist), Some(&p("/t2.flac")));
@@ -8557,7 +8697,7 @@ mod ui_tests {
             std::thread::yield_now();
         }
         poll_auto_sort(&state, &mut ui, &mut playlist);
-        assert_eq!((&playlist[0], playlist[ui.cursor].clone()), (&p("/a.flac"), p("/b.flac")), "the auto-sort");
+        assert_eq!((&playlist[1], playlist[ui.cursor].clone()), (&p("/a.flac"), p("/b.flac")), "the auto-sort");
         // A rescan finds /a.flac gone: b moves up.
         let result = crate::playlist::RescanResult {
             fresh: vec![p("/b.flac"), p("/c.flac"), p("/d.flac")],
@@ -8568,6 +8708,251 @@ mod ui_tests {
         // Shift+S is asked for: the list opens at the playing track.
         press(&state, &mut ui, &mut playlist, &[KeyCode::Char('S')]);
         assert_eq!(playlist[ui.cursor], p("/c.flac"));
+    }
+
+    /// `a b c d` with b playing and c queued, a background update of `home`
+    /// having found `fresh` and `errors`.
+    fn updating(fresh: &str, errors: &[&str]) -> (PlayerState, UiState, Vec<Track>) {
+        let list = |s: &str| s.chars().map(|c| p(&format!("/{c}.flac"))).collect::<Vec<_>>();
+        let state = PlayerState::new();
+        let mut ui = test_ui(4);
+        (ui.current, ui.cursor, ui.enqueue_count) = (1, 3, 1);
+        state.current_track.store(1, Ordering::Relaxed);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let errors = errors.iter().map(|e| e.to_string()).collect();
+        tx.send(crate::playlist::RescanResult { fresh: list(fresh), errors, ..Default::default() }).unwrap();
+        ui.rescan_receiver = Some(rx);
+        ui.rescan_quiet = Some("home".into());
+        ui.dirty = false;
+        (state, ui, list("abcd"))
+    }
+
+    #[test]
+    fn an_update_says_what_changed_and_keeps_the_queue() {
+        let (state, mut ui, mut playlist) = updating("bcde", &[]);
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist, ["/b.flac", "/c.flac", "/d.flac", "/e.flac"].map(p));
+        assert_eq!((ui.current, state.current_track.load(Ordering::Relaxed), ui.enqueue_count), (0, 0, 1));
+        assert_eq!(state.total_tracks.load(Ordering::Relaxed), 4);
+        assert_eq!(playlist[ui.cursor], p("/d.flac"), "the list's cursor stays on its song");
+        assert_eq!(ui.active_status().as_deref(), Some("home: +1 added, -1 removed"));
+        assert!(ui.rescan_quiet.is_none() && ui.rescan_receiver.is_none());
+    }
+
+    #[test]
+    fn an_update_without_news_is_silent() {
+        let (state, mut ui, mut playlist) = updating("dcba", &[]);
+        let gen = ui.playlist_gen;
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!((ui.playlist_gen, ui.enqueue_count, ui.dirty), (gen, 1, false));
+        assert_eq!(ui.active_status(), None);
+        assert!(ui.rescan_quiet.is_none() && ui.rescan_receiver.is_none());
+    }
+
+    #[test]
+    fn an_update_that_fails_takes_nothing_away_and_says_so() {
+        let (state, mut ui, mut playlist) = updating("", &["home: no songs"]);
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!((playlist.len(), ui.current, ui.enqueue_count), (4, 1, 1));
+        assert_eq!(ui.active_status().as_deref(), Some("list not updated: home: no songs"));
+    }
+
+    /// `r` on a server's playlist dropped the second copy of a song, and moved
+    /// the song playing to the first.
+    #[test]
+    fn a_rescan_of_a_server_playlist_keeps_its_repeats() {
+        let list = |s: &str| s.chars().map(|c| p(&format!("/{c}.flac"))).collect::<Vec<_>>();
+        for (fresh, left, current, said) in [("abca", "abca", 3, "No changes found"), ("acae", "acae", 2, "+1 added, -1 removed")] {
+            let (state, mut ui, _) = updating("", &[]);
+            let mut playlist = list("abca");
+            ui.current = 3;
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(crate::playlist::RescanResult { fresh: list(fresh), repeats: true, ..Default::default() }).unwrap();
+            (ui.rescan_receiver, ui.rescan_quiet) = (Some(rx), None);
+            poll_rescan(&state, &mut ui, &mut playlist);
+            assert_eq!((&playlist, ui.current), (&list(left), current));
+            assert_eq!(ui.active_status().as_deref(), Some(said));
+        }
+    }
+
+    /// Two servers, one away: what the other one brought was in the list with
+    /// not a word about it.
+    #[test]
+    fn a_failed_source_does_not_hide_what_another_one_added() {
+        let (state, mut ui, mut playlist) = updating("abcde", &["away: cannot reach http://h"]);
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!((playlist.len(), ui.active_status().as_deref()), (5, Some("+1 added, not updated: away: cannot reach http://h")));
+        // Asked for with `r`, it was the failure that went unsaid.
+        let (state, mut ui, mut playlist) = updating("abcde", &["away: cannot reach http://h"]);
+        ui.rescan_quiet = None;
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!((playlist.len(), ui.active_status().as_deref()), (5, Some("+1 added, rescan failed for some sources")));
+    }
+
+    /// Tags edited on the server came with the listing, and the list went on
+    /// showing the old ones until the next start.
+    #[test]
+    fn a_listing_brings_edited_tags() {
+        use crate::server::Song;
+        use crate::track::ServerId;
+        let _guard = crate::catalog::test_lock();
+        let config = crate::config::ServerConfig { name: "home".into(), url: "http://127.0.0.1:1".into(), ..Default::default() };
+        crate::catalog::set_servers(vec![crate::server::Client::new(&config)]);
+        let song = |id: &str, title: &str| Song { id: id.into(), title: Some(title.into()), suffix: "flac".into(), duration: Some(61.0), ..Default::default() };
+        let listed = || vec![song("tag-1", "One"), song("tag-2", "Tow"), song("tag-3", "Three")];
+        let tracks: Vec<Track> = listed().iter().map(|s| crate::catalog::track_of(ServerId(0), s)).collect();
+        for asked in [false, true] {
+            crate::catalog::add_songs(ServerId(0), listed());
+            let state = PlayerState::new();
+            let mut ui = test_ui(3);
+            let mut playlist = tracks.clone();
+            (ui.current, ui.cursor) = (1, 2);
+            reindex_and_restart_scan(&mut ui, &playlist, &tracks);
+            ui.scan_handle.take().unwrap().join().unwrap();
+            let title = |ui: &UiState| ui.metadata_cache.artist_title(1).1;
+            assert_eq!(title(&ui).as_deref(), Some("Tow"));
+            let mut land = |ui: &mut UiState, songs: Vec<Song>| {
+                crate::catalog::add_songs(ServerId(0), songs); // the listing
+                let (tx, rx) = std::sync::mpsc::channel();
+                tx.send(crate::playlist::RescanResult { fresh: tracks.clone(), ..Default::default() }).unwrap();
+                ui.rescan_receiver = Some(rx);
+                ui.rescan_quiet = (!asked).then(|| "home".into());
+                poll_rescan(&state, ui, &mut playlist);
+            };
+            // Another cover, and a length read back from a copy: nothing to say.
+            let mut same = listed();
+            same[1].cover_art = Some("new".into());
+            same[1].duration = Some(61.0_f64.next_up());
+            let gen = ui.playlist_gen;
+            land(&mut ui, same);
+            assert_eq!(ui.active_status().as_deref(), asked.then_some("No changes found"));
+            assert!(asked || ui.playlist_gen == gen);
+            let mut edited = listed();
+            edited[1].title = Some("Two".into());
+            ui.status_message = None;
+            land(&mut ui, edited.clone());
+            assert_eq!(title(&ui).as_deref(), Some("Two"), "at once, with no moment of file names between");
+            assert_eq!((ui.current, ui.cursor), (1, 2));
+            assert_eq!(ui.active_status().as_deref(), Some(if asked { "1 changed" } else { "home: 1 changed" }));
+            // Said once.
+            ui.status_message = None;
+            land(&mut ui, edited);
+            assert_eq!(ui.active_status().as_deref(), asked.then_some("No changes found"));
+        }
+    }
+
+    /// A jump asked for, and where a removed playing song's successor sits,
+    /// are places in the list as it is.
+    #[test]
+    fn an_update_waits_for_a_jump_under_way() {
+        let (state, mut ui, mut playlist) = updating("bcd", &[]);
+        state.jump_to(3);
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist.len(), 4, "the jump is to d, at 3");
+        state.jump_to_track.store(-1, Ordering::Relaxed);
+        ui.removed_current_next = Some(2);
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist.len(), 4);
+        ui.removed_current_next = None;
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist.len(), 3);
+    }
+
+    #[test]
+    fn the_auto_sort_waits_for_a_song_just_chosen() {
+        let state = PlayerState::new();
+        let mut playlist = vec![p("/c.flac"), p("/b.flac"), p("/a.flac")];
+        let mut ui = test_ui(3);
+        for (i, artist) in ["C", "B", "A"].iter().enumerate() {
+            ui.metadata_cache.set_artist_album_for_test(i, artist, "Al");
+        }
+        ui.auto_sort_pending = true;
+        ui.scan_handle = Some(std::thread::spawn(|| {}));
+        while !ui.scan_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            std::thread::yield_now();
+        }
+        state.jump_to(2); // Enter on a, the sort due in the same pass
+        poll_auto_sort(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist[state.jump_to_track.load(Ordering::Relaxed) as usize], p("/a.flac"));
+        state.jump_to_track.store(-1, Ordering::Relaxed); // taken
+        poll_auto_sort(&state, &mut ui, &mut playlist);
+        assert_eq!(playlist, [p("/c.flac"), p("/a.flac"), p("/b.flac")], "sorted the pass after, the playing song first");
+    }
+
+    #[test]
+    fn a_song_queued_during_an_update_is_not_scattered_by_its_sort() {
+        for (unasked, sorted) in [(true, false), (false, true)] {
+            let state = PlayerState::new();
+            let mut playlist = vec![p("/c.flac"), p("/b.flac"), p("/a.flac")];
+            let mut ui = test_ui(3);
+            for (i, artist) in ["C", "B", "A"].iter().enumerate() {
+                ui.metadata_cache.set_artist_album_for_test(i, artist, "Al");
+            }
+            ui.enqueue_count = 1;
+            (ui.auto_sort_pending, ui.auto_sort_unasked) = (true, unasked);
+            ui.scan_handle = Some(std::thread::spawn(|| {}));
+            while !ui.scan_handle.as_ref().is_some_and(|h| h.is_finished()) {
+                std::thread::yield_now();
+            }
+            poll_auto_sort(&state, &mut ui, &mut playlist);
+            let order = if sorted { ["/c.flac", "/a.flac", "/b.flac"] } else { ["/c.flac", "/b.flac", "/a.flac"] };
+            assert_eq!(playlist, order.map(p), "unasked {unasked}");
+            assert_eq!(ui.enqueue_count, usize::from(!sorted));
+            assert!(!ui.auto_sort_pending);
+        }
+    }
+
+    #[test]
+    fn the_rescan_key_takes_over_an_update() {
+        let (state, mut ui, mut playlist) = updating("abcd", &[]);
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('r')]);
+        assert_eq!(ui.active_status().as_deref(), Some("Rescanning…"));
+        poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(ui.active_status().as_deref(), Some("No changes found"));
+    }
+
+    #[test]
+    fn a_source_opened_from_its_copy_is_updated() {
+        use crate::track::{RemoteTrack, ServerId, Source};
+        for from_copy in [true, false] {
+            let state = PlayerState::new();
+            let mut ui = test_ui(1);
+            let mut playlist = vec![p("/old/a.mp3")];
+            let source = Source::Server(ServerId(9)); // no such server: nothing is asked
+            let song = Track::Remote(RemoteTrack { server: ServerId(9), id: "s1".into(), suffix: "flac".into() });
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(crate::playlist::Loaded { tracks: vec![song], from_copy })).unwrap();
+            ui.source_receiver = Some((source.clone(), rx));
+            poll_source(&state, &mut ui, &mut playlist);
+            assert_eq!(ui.rescan_quiet, from_copy.then(|| source.label(&crate::track::server_names())));
+            assert_eq!(ui.rescan_receiver.is_some(), from_copy);
+        }
+    }
+
+    /// A big server's first listing takes a minute: the message stands as long,
+    /// and not a moment longer.
+    #[test]
+    fn listing_is_said_until_the_list_is_in() {
+        use crate::track::{RemoteTrack, ServerId, Source};
+        let state = PlayerState::new();
+        let mut ui = test_ui(1);
+        let mut playlist = vec![p("/old/a.mp3")];
+        let source = Source::Server(ServerId(9));
+        switch_source(&state, &mut ui, &mut playlist, source.clone()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        ui.source_receiver = Some((source, rx)); // still listing
+        let listing = |ui: &mut UiState| ui.active_status().is_some_and(|m| m.starts_with("listing "));
+        assert!(listing(&mut ui));
+        ui.set_status("Repeat: all".into());
+        poll_source(&state, &mut ui, &mut playlist);
+        assert_eq!(ui.active_status().as_deref(), Some("Repeat: all"), "a key's answer shows meanwhile");
+        ui.status_message = None; // its time is up
+        poll_source(&state, &mut ui, &mut playlist);
+        assert!(listing(&mut ui));
+        let song = Track::Remote(RemoteTrack { server: ServerId(9), id: "s1".into(), suffix: "flac".into() });
+        tx.send(Ok(crate::playlist::Loaded { tracks: vec![song], from_copy: false })).unwrap();
+        poll_source(&state, &mut ui, &mut playlist);
+        assert!(ui.active_status().is_some_and(|m| m.starts_with("Source: ")));
     }
 
     #[test]

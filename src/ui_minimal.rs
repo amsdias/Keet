@@ -18,13 +18,7 @@ use crate::theme::{palette, Palette, ThemeKind};
 use crate::tui::{self, LineBuf};
 use crate::ui::Ctx;
 
-/// Minimal's renderer for the player, library and lyrics views.
 /// Minimal's player view (the playlist and the lyrics are panels over it).
-pub fn draw(f: &mut Frame, cx: &mut Ctx) {
-    draw_player(f, cx)
-}
-
-/// Render the Minimal Now Playing screen.
 ///
 /// Layout. The identity block owns its width outright; the cover and SIGNAL are
 /// right-aligned and drawn only when they fit in the space left over, so the
@@ -50,7 +44,7 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
 /// SPECTRUM                                                 ← dim small-caps (if viz on)
 /// [N viz lines]
 /// ```
-fn draw_player(f: &mut Frame, cx: &mut Ctx) {
+pub fn draw(f: &mut Frame, cx: &mut Ctx) {
     let p = palette(ThemeKind::Minimal);
     let area = f.area();
     let (term_w, term_h) = (area.width as usize, area.height as usize);

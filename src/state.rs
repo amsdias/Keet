@@ -370,27 +370,22 @@ impl VizMode {
 
 /// What an exclusive-mode sample-rate switch can actually reach on an output
 /// device, captured on the main thread so the producer can predict a switch.
-/// Mirrors main's `min(max_supported_rate)` cap and `set_output_sample_rate`.
 #[derive(Clone, Debug, Default)]
 pub struct RateCaps {
     /// Supported sample-rate ranges, inclusive.
     pub ranges: Vec<(u32, u32)>,
-    /// Highest supported rate; requests above it are capped to it. 0 = unknown.
-    pub max: u32,
     /// The device never switches (Bluetooth, or a platform that does not).
     pub fixed: bool,
-    /// The platform switches to whatever is requested (PipeWire).
-    pub any: bool,
 }
 
 impl RateCaps {
     /// The one rate the device offers, when it offers exactly one — a driver
     /// that locks its clock to its control panel's setting (Focusrite and
     /// NVIDIA HDMI under WASAPI exclusive), so every other rate is resampled.
-    /// None for several rates, unknown caps, PipeWire (`any`) and forced
-    /// devices (`fixed`: Bluetooth).
+    /// None for several rates, unknown caps and forced devices (`fixed`:
+    /// Bluetooth).
     pub fn locked_rate(&self) -> Option<u32> {
-        if self.fixed || self.any {
+        if self.fixed {
             return None;
         }
         match self.ranges.as_slice() {
@@ -402,7 +397,7 @@ impl RateCaps {
     /// The device can run at exactly `rate` (a device that never switches,
     /// Bluetooth, offers none).
     pub fn offers(&self, rate: u32) -> bool {
-        !self.fixed && (self.any || self.ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&rate)))
+        !self.fixed && self.supports(rate)
     }
 
     /// The rate a track at `desired` should play at on this device. Chosen from
@@ -413,9 +408,6 @@ impl RateCaps {
     pub fn resolve(&self, desired: u32, current: u32) -> u32 {
         if self.fixed {
             return current;
-        }
-        if self.any {
-            return if self.max > 0 { desired.min(self.max) } else { desired };
         }
         self.best_rate(desired).unwrap_or(current)
     }
@@ -540,7 +532,7 @@ enum NextSlot {
 }
 
 /// A source and the worker listing it.
-pub type SourceListing = (crate::track::Source, std::sync::mpsc::Receiver<Result<Vec<crate::track::Track>, String>>);
+pub type SourceListing = (crate::track::Source, std::sync::mpsc::Receiver<Result<crate::playlist::Loaded, String>>);
 
 pub struct PlayerState {
     // Control flags
@@ -1122,7 +1114,7 @@ impl PlayerState {
         if caps.as_ref().and_then(RateCaps::locked_rate) == Some(got) {
             return None;
         }
-        *caps = Some(RateCaps { ranges: vec![(got, got)], max: got, ..Default::default() });
+        *caps = Some(RateCaps { ranges: vec![(got, got)], ..Default::default() });
         Some(format!("the ASIO driver kept {got} Hz (another program may be playing through it): resampling"))
     }
 
@@ -1933,6 +1925,8 @@ pub struct UiState {
     /// Told apart by this flag, not by its length, so a notice held 2 s or
     /// less is still protected.
     pub status_routine: bool,
+    /// See [`UiState::set_standing`].
+    pub standing: Option<String>,
     pub metadata_cache: std::sync::Arc<crate::metadata::MetadataCache>,
     pub scan_handle: Option<JoinHandle<()>>,
     /// One-shot flag: when the background scan finishes and we're not shuffling,
@@ -1940,6 +1934,9 @@ pub struct UiState {
     /// each folder rebuild (startup / rescan / source-switch); the sort can't
     /// run at build time because tags load asynchronously.
     pub auto_sort_pending: bool,
+    /// The sort armed is for songs a background update added: not worth the
+    /// queue it would scatter.
+    pub auto_sort_unasked: bool,
     /// Library view presentation: false = flat list, true = artist→album tree.
     pub library_tree_mode: bool,
     /// The artist→album→track tree (a projection of the playlist by tags) and its
@@ -2040,6 +2037,9 @@ pub struct UiState {
     pub output_opened_at: Option<Instant>,
     /// A rescan in progress on a worker thread (see `ui::poll_rescan`).
     pub rescan_receiver: Option<std::sync::mpsc::Receiver<crate::playlist::RescanResult>>,
+    /// That rescan was not asked for: it brings a list opened from its saved
+    /// copy up to date (`ui::update_in_background`). The copied sources' names.
+    pub rescan_quiet: Option<String>,
     /// A source being read on a worker thread (`ui::poll_source`).
     pub source_receiver: Option<SourceListing>,
     /// The native folder picker (`p`), open on a thread of its own.
@@ -2247,6 +2247,24 @@ impl UiState {
         self.lyrics_receiver = Some(std::sync::mpsc::channel().1);
     }
 
+    /// The lyrics worker's next answer, once it is there.
+    pub fn poll_lyrics(&mut self) {
+        use crate::lyrics::LyricsAnswer;
+        let Some(answer) = self.lyrics_receiver.as_ref().and_then(|rx| rx.try_recv().ok()) else { return };
+        if !matches!(answer, LyricsAnswer::Meanwhile(..)) {
+            self.lyrics_receiver = None;
+        }
+        match answer {
+            LyricsAnswer::Found(parsed, source) | LyricsAnswer::Meanwhile(parsed, source) => {
+                self.set_lyrics(Some(parsed));
+                self.lyrics_source = Some(source);
+            }
+            LyricsAnswer::Missing => {}
+            LyricsAnswer::Unavailable(why) => self.lyrics_unavailable = Some(why),
+        }
+        self.dirty = true;
+    }
+
     pub fn lyrics(&self) -> Option<&crate::lyrics::Lyrics> {
         self.lyrics.as_ref()
     }
@@ -2298,10 +2316,12 @@ impl UiState {
             status_message: None,
             notice_queue: std::collections::VecDeque::new(),
             status_routine: false,
+            standing: None,
             status_hold: std::time::Duration::from_secs(2),
             metadata_cache,
             scan_handle: None,
             auto_sort_pending: false,
+            auto_sort_unasked: false,
             library_tree_mode: false,
             library_tree: crate::library::LibraryTree::default(),
             tree_fold: crate::library::FoldState::default(),
@@ -2337,6 +2357,7 @@ impl UiState {
             hq_resampler: false,
             lyrics_offsets: Default::default(),
             rescan_receiver: None,
+            rescan_quiet: None,
             source_receiver: None,
             picker_receiver: None,
             tree_gen: 0,
@@ -2453,6 +2474,13 @@ impl UiState {
         self.status_routine = false;
     }
 
+    /// What is so until it is taken back (a server that is away), shown
+    /// whenever no other message is up.
+    pub fn set_standing(&mut self, msg: Option<String>) {
+        self.standing = msg.map(|m| crate::ansi::sanitize_display(&m));
+        self.dirty = true;
+    }
+
     /// A notice that must be read but must not wipe another one still up:
     /// it waits its turn. Startup produces several at once (a skipped source,
     /// a config problem, a device warning, exclusive mode refused …) and the
@@ -2476,10 +2504,15 @@ impl UiState {
         }
     }
 
-    /// The notice that begins with `start` is over, if it is the one up: what
-    /// happens next can be said.
-    pub fn end_notice(&mut self, start: &str) {
-        if matches!(&self.status_message, Some((m, _)) if m.starts_with(start)) {
+    /// No message is up or waiting.
+    pub fn status_idle(&self) -> bool {
+        self.notice_queue.is_empty() && !matches!(self.status_message, Some((_, when)) if when.elapsed() < self.status_hold)
+    }
+
+    /// The notice with `part` in it is over, if it is the one up: what happens
+    /// next can be said.
+    pub fn end_notice(&mut self, part: &str) {
+        if matches!(&self.status_message, Some((m, _)) if m.contains(part)) {
             self.status_message = None;
             self.dirty = true;
         }
@@ -2513,7 +2546,7 @@ impl UiState {
             self.set_status_for(msg, hold);
             return self.active_status();
         }
-        None
+        self.standing.clone()
     }
 }
 
@@ -2582,6 +2615,25 @@ mod state_tests {
         assert_eq!(ui.active_status().as_deref(), Some("KA17 is gone"));
     }
 
+    /// Keet started with its server off: both are said in the same moment.
+    #[test]
+    fn a_lost_server_does_not_wipe_that_the_list_was_not_updated() {
+        use std::time::Duration;
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
+        ui.queue_notice("list not updated".into(), Duration::from_secs(5));
+        ui.set_standing(Some("home unreachable, retrying in 1 s".into()));
+        assert_eq!(ui.active_status().as_deref(), Some("list not updated"));
+        ui.end_notice("list");
+        assert_eq!(ui.active_status().as_deref(), Some("home unreachable, retrying in 1 s"));
+        // A key is answered meanwhile: for the whole outage nothing was.
+        ui.set_status("Repeat ALL".into());
+        assert_eq!(ui.active_status().as_deref(), Some("Repeat ALL"));
+        ui.end_notice("Repeat");
+        assert_eq!(ui.active_status().as_deref(), Some("home unreachable, retrying in 1 s"));
+        ui.set_standing(None);
+        assert_eq!(ui.active_status(), None);
+    }
+
     #[test]
     fn a_routine_message_does_not_wipe_a_notice_meant_to_be_read() {
         let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(0));
@@ -2634,16 +2686,14 @@ mod state_tests {
 
     #[test]
     fn rate_caps_predict_what_a_switch_can_reach() {
-        let dac = RateCaps { ranges: vec![(44_100, 44_100), (48_000, 192_000)], max: 192_000, ..Default::default() };
+        let dac = RateCaps { ranges: vec![(44_100, 44_100), (48_000, 192_000)], ..Default::default() };
         assert_eq!(dac.resolve(96_000, 44_100), 96_000, "supported rate switches");
         // Too high for the device: the whole-number ratio (2:1), not the max.
         assert_eq!(dac.resolve(352_800, 48_000), 176_400, "352.8k -> 176.4k, not 192k");
-        let only48 = RateCaps { ranges: vec![(48_000, 48_000)], max: 48_000, ..Default::default() };
+        let only48 = RateCaps { ranges: vec![(48_000, 48_000)], ..Default::default() };
         assert_eq!(only48.resolve(44_100, 48_000), 48_000, "unsupported rate: no switch");
-        let bt = RateCaps { fixed: true, max: 48_000, ..Default::default() };
+        let bt = RateCaps { fixed: true, ..Default::default() };
         assert_eq!(bt.resolve(44_100, 48_000), 48_000, "Bluetooth never switches");
-        let pw = RateCaps { any: true, ..Default::default() };
-        assert_eq!(pw.resolve(88_200, 48_000), 88_200);
     }
 
     #[test]
@@ -2653,7 +2703,6 @@ mod state_tests {
         // came along, then 96 for good. The answer must not depend on history.
         let hda = RateCaps {
             ranges: vec![(48_000, 48_000), (96_000, 96_000), (192_000, 192_000)],
-            max: 192_000,
             ..Default::default()
         };
         for current in [48_000, 96_000, 192_000] {
@@ -2662,7 +2711,7 @@ mod state_tests {
             assert_eq!(hda.resolve(48_000, current), 48_000);
         }
         // A family multiple beats the next rate up: 22.05k -> 44.1k (2:1).
-        let dac = RateCaps { ranges: vec![(44_100, 44_100), (48_000, 48_000)], max: 48_000, ..Default::default() };
+        let dac = RateCaps { ranges: vec![(44_100, 44_100), (48_000, 48_000)], ..Default::default() };
         assert_eq!(dac.resolve(22_050, 48_000), 44_100);
         // Nothing at or above: the highest the device has.
         assert_eq!(dac.resolve(384_000, 44_100), 48_000);
@@ -2674,7 +2723,7 @@ mod state_tests {
         // for 44.1k and the stream runs at 88.2k.
         let st = PlayerState::new();
         *st.exclusive_caps.lock().unwrap() =
-            Some(RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() });
+            Some(RateCaps { ranges: vec![(44_100, 192_000)], ..Default::default() });
         st.output_rate.store(44_100, Ordering::Relaxed);
         assert!(st.driver_kept_rate(44_100, 88_200).is_some(), "said the first time");
         assert_eq!(st.output_rate.load(Ordering::Relaxed), 88_200, "the clock and verdict go by the real rate");
@@ -2697,7 +2746,7 @@ mod state_tests {
         let st = PlayerState::new();
         assert_eq!(st.exclusive_target_rate(96_000, 48_000), 96_000);
         *st.exclusive_caps.lock().unwrap() =
-            Some(RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() });
+            Some(RateCaps { ranges: vec![(44_100, 192_000)], ..Default::default() });
         assert_eq!(st.exclusive_target_rate(96_000, 48_000), 96_000);
     }
 
@@ -2718,16 +2767,14 @@ mod state_tests {
         // Focusrite's WASAPI driver (and NVIDIA HDMI) accept exclusive mode
         // only at the rate set in their control panel: say so, since every
         // other rate is resampled.
-        let one = RateCaps { ranges: vec![(96_000, 96_000)], max: 96_000, ..Default::default() };
+        let one = RateCaps { ranges: vec![(96_000, 96_000)], ..Default::default() };
         assert_eq!(one.locked_rate(), Some(96_000));
-        let many = RateCaps { ranges: vec![(44_100, 44_100), (96_000, 96_000)], max: 96_000, ..Default::default() };
+        let many = RateCaps { ranges: vec![(44_100, 44_100), (96_000, 96_000)], ..Default::default() };
         assert_eq!(many.locked_rate(), None);
-        let span = RateCaps { ranges: vec![(44_100, 192_000)], max: 192_000, ..Default::default() };
+        let span = RateCaps { ranges: vec![(44_100, 192_000)], ..Default::default() };
         assert_eq!(span.locked_rate(), None);
-        // Unknown, "anything goes" (PipeWire) and forced (Bluetooth) are not a
-        // driver lock worth a message.
+        // Unknown and forced (Bluetooth) are not a driver lock worth a message.
         assert_eq!(RateCaps::default().locked_rate(), None);
-        assert_eq!(RateCaps { any: true, ..one.clone() }.locked_rate(), None);
         assert_eq!(RateCaps { fixed: true, ..one }.locked_rate(), None);
     }
 

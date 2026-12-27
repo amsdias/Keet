@@ -349,7 +349,7 @@ pub fn pcm_reason(
     let label = decoder::dsd_label(dsd_rate);
     let dop = dsd_rate / 16;
     (!caps.offers(dop)).then(|| {
-        if caps.max < dop {
+        if caps.ranges.iter().all(|r| r.1 < dop) {
             format!("{label} is above the DoP rates this DAC takes: converting")
         } else {
             format!("{label}'s DoP rate ({} kHz) is not one this DAC takes: converting", f64::from(dop) / 1000.0)
@@ -478,7 +478,7 @@ mod choose_tests {
     use crate::state::RateCaps;
 
     fn caps(rates: &[u32]) -> RateCaps {
-        RateCaps { ranges: rates.iter().map(|&r| (r, r)).collect(), max: rates.iter().copied().max().unwrap_or(0), ..Default::default() }
+        RateCaps { ranges: rates.iter().map(|&r| (r, r)).collect(), ..Default::default() }
     }
 
     #[test]

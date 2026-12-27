@@ -196,6 +196,15 @@ pub fn base_hue(kind: ThemeKind) -> f32 {
     }
 }
 
+/// Deterministic noise for the truecolor art.
+pub fn hash(x: i32, y: i32, salt: u32) -> u32 {
+    let mut h = (x as u32).wrapping_mul(374_761_393)
+        ^ (y as u32).wrapping_mul(668_265_263)
+        ^ salt.wrapping_mul(2_246_822_519);
+    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
+    h ^ (h >> 16)
+}
+
 /// A colour `at` the way along stops (position, colour), blended between them.
 pub fn ramp(stops: &[(f32, Rgb)], at: f32) -> Rgb {
     let s = at.clamp(0.0, 1.0);

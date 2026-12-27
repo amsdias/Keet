@@ -164,6 +164,9 @@ fn parse_lrc_line(line: &str) -> Vec<(f64, String)> {
         return Vec::new();
     }
     let text = rest.to_string();
+    // Each time gets a copy of the text: a line of timestamps (LRCLIB's are
+    // written by its users) turned 40 KB into 80 MB.
+    times.truncate((20_000 / text.len().max(1)).clamp(1, 100));
     times.into_iter().map(|t| (t, text.clone())).collect()
 }
 
@@ -382,6 +385,17 @@ pub struct LyricsDisk {
 /// How long a "not on LRCLIB" answer is trusted.
 const MISSING_KEEP: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
+/// `s` cut to `max` bytes, at a character.
+pub(crate) fn cut_bytes(s: &str, max: usize) -> &str {
+    let end = s.char_indices().map(|(i, c)| i + c.len_utf8()).take_while(|end| *end <= max).last();
+    s[..end.unwrap_or(0)].trim_end()
+}
+
+/// FNV-1a: stable across runs and builds (std's hasher is not).
+pub(crate) fn name_hash(key: &str) -> u32 {
+    key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)) as u32
+}
+
 impl LyricsDisk {
     pub fn in_config() -> Option<Self> {
         Some(Self::at(crate::playlist::keet_config_dir()?.join("lyrics")))
@@ -397,24 +411,13 @@ impl LyricsDisk {
     /// and a hash of the exact artist, title and duration, so two artists
     /// that clean up to the same text (AC/DC, AC:DC) get two files.
     fn base(&self, artist: &str, title: &str, dur: Option<u32>) -> Option<std::path::PathBuf> {
-        let cut = |s: String, max: usize| -> String {
-            let mut end = 0;
-            for (i, c) in s.char_indices() {
-                if i + c.len_utf8() > max {
-                    break;
-                }
-                end = i + c.len_utf8();
-            }
-            s[..end].trim_end().to_string()
-        };
-        let (a, t) = (cut(crate::cover::sanitize_fs(artist), 60), cut(crate::cover::sanitize_fs(title), 100));
+        let (a, t) = (crate::cover::sanitize_fs(artist), crate::cover::sanitize_fs(title));
+        let (a, t) = (cut_bytes(&a, 60), cut_bytes(&t, 100));
         if a.is_empty() || t.is_empty() {
             return None;
         }
-        // FNV-1a: stable across runs and builds (std's hasher is not).
-        let key = format!("{artist}\0{title}\0{}", dur.unwrap_or(0));
-        let hash = key.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x0100_0000_01b3));
-        Some(self.dir.join(format!("{a} - {t} - {} {:08x}", dur.unwrap_or(0), hash as u32)))
+        let hash = name_hash(&format!("{artist}\0{title}\0{}", dur.unwrap_or(0)));
+        Some(self.dir.join(format!("{a} - {t} - {} {hash:08x}", dur.unwrap_or(0))))
     }
 
     /// `base` with `.ext` APPENDED: `with_extension` replaces whatever
@@ -489,7 +492,10 @@ pub fn lookup_lrclib(
 /// What the lyrics worker found for a track.
 pub enum LyricsAnswer {
     Found(Lyrics, LyricsSource),
-    /// Neither the file nor LRCLIB has any.
+    /// The server's untimed ones, shown while LRCLIB is asked for timed ones:
+    /// one more answer comes.
+    Meanwhile(Lyrics, LyricsSource),
+    /// None, or none better than those already shown.
     Missing,
     /// LRCLIB could not be asked (busy, unreachable): not "no lyrics".
     Unavailable(&'static str),
@@ -503,6 +509,8 @@ pub enum LyricsSource {
     Embedded,
     /// A `.lrc` file beside the track (`sidecar`).
     File,
+    /// The music server's own, for a song it streams.
+    Server,
     Lrclib,
 }
 
@@ -511,6 +519,7 @@ impl LyricsSource {
         match self {
             LyricsSource::Embedded => "embedded",
             LyricsSource::File => "file",
+            LyricsSource::Server => "server",
             LyricsSource::Lrclib => "LRCLIB",
         }
     }
@@ -1016,6 +1025,15 @@ second	");
 #[cfg(test)]
 mod network_tests {
     use super::*;
+
+    /// LRCLIB's lyrics are written by its users.
+    #[test]
+    fn a_line_of_timestamps_does_not_fill_the_memory() {
+        let line = "[00:01.00]".repeat(4_000) + &"x".repeat(40_000);
+        let got: usize = parse_lrc_line(&line).iter().map(|(_, text)| text.len()).sum();
+        assert!(got <= 100_000, "80 KB of lyrics became {got} bytes");
+        assert_eq!(parse_lrc_line(&("[00:01.00]".repeat(30) + "Chorus")).len(), 30);
+    }
 
     #[test]
     fn enhanced_lrc_word_timing_is_not_shown() {

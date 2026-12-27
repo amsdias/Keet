@@ -55,8 +55,7 @@ pub struct AsioProbe {
 
 impl AsioProbe {
     pub fn rate_caps(&self) -> Option<RateCaps> {
-        let max = self.rates.iter().copied().max()?;
-        Some(RateCaps { ranges: self.rates.iter().map(|&r| (r, r)).collect(), max, fixed: false, any: false })
+        (!self.rates.is_empty()).then(|| RateCaps { ranges: self.rates.iter().map(|&r| (r, r)).collect(), fixed: false })
     }
 }
 
@@ -142,10 +141,10 @@ pub fn take_device(device: &str, state: &PlayerState) -> Option<String> {
     let drivers: Vec<String> = sys::installed_drivers().into_iter().map(|(n, _)| n).collect();
     let name = match asio_logic::driver_for(&entries, flag, device, &drivers) {
         AsioChoice::NotAsio => return None,
-        AsioChoice::NoDriver { drivers, .. } if drivers.is_empty() => {
+        AsioChoice::NoDriver(drivers) if drivers.is_empty() => {
             return Some(format!("no ASIO driver is installed for {device}: WASAPI exclusive"));
         }
-        AsioChoice::NoDriver { drivers, .. } => {
+        AsioChoice::NoDriver(drivers) => {
             return Some(format!("no ASIO driver for {device} (installed: {}): WASAPI exclusive", drivers.join(", ")));
         }
         AsioChoice::Driver(name) => name,

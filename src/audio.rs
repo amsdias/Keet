@@ -495,20 +495,6 @@ fn pick_named(devices: &[KnownDevice], wanted: &str, last: Option<&str>) -> Opti
     pick_device_id(&named, wanted)
 }
 
-/// Query the maximum sample rate supported by a device
-// Unused on Windows, where exclusive-mode rates come from WASAPI (probe_rate_caps).
-#[cfg_attr(target_os = "windows", allow(dead_code))]
-pub fn max_supported_rate(device: &cpal::Device) -> u32 {
-    device.supported_output_configs()
-        .map(|configs| {
-            configs.into_iter()
-                .map(|c| c.max_sample_rate())
-                .max()
-                .unwrap_or(48000)
-        })
-        .unwrap_or(48000)
-}
-
 #[cfg(target_os = "macos")]
 #[allow(non_snake_case, non_upper_case_globals)]
 mod macos_audio {
@@ -887,8 +873,7 @@ pub fn probe_rate_caps(device: &cpal::Device) -> Option<crate::state::RateCaps> 
         let id = device.id().ok()?.id().to_string();
         let ch = device.default_output_config().map(|c| c.channels()).unwrap_or(2);
         let rates = crate::wasapi_out::supported_rates(&id, ch);
-        let max = rates.iter().copied().max()?;
-        Some(crate::state::RateCaps { ranges: rates.iter().map(|&r| (r, r)).collect(), max, fixed: false, any: false })
+        (!rates.is_empty()).then(|| crate::state::RateCaps { ranges: rates.iter().map(|&r| (r, r)).collect(), fixed: false })
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -899,21 +884,13 @@ pub fn probe_rate_caps(device: &cpal::Device) -> Option<crate::state::RateCaps> 
     if ranges.is_empty() {
         return None;
     }
-    let max = max_supported_rate(device);
-    #[cfg(target_os = "macos")]
-    let caps = crate::state::RateCaps {
-        ranges,
-        max,
-        fixed: coreaudio_device_id(device).is_some_and(macos_audio::is_bluetooth_device_by_id),
-        any: false,
-    };
     // Linux exclusive mode opens a raw hw: device, which takes exactly the
     // rates it lists (reopening at one IS the switch).
-    #[cfg(target_os = "linux")]
-    let caps = crate::state::RateCaps { ranges, max, fixed: false, any: false };
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let caps = crate::state::RateCaps { ranges, max, fixed: false, any: false };
-    Some(caps)
+    #[cfg(not(target_os = "macos"))]
+    let fixed = false;
+    #[cfg(target_os = "macos")]
+    let fixed = coreaudio_device_id(device).is_some_and(macos_audio::is_bluetooth_device_by_id);
+    Some(crate::state::RateCaps { ranges, fixed })
     }
 }
 
@@ -1009,13 +986,6 @@ pub fn note_device_layout(state: &PlayerState, device: &cpal::Device, channels: 
     }
 }
 
-/// Try to set the output device's sample rate to match the source.
-/// Returns the actual rate to use (may differ if switching failed).
-///
-/// Call it with NO stream open on the device: cpal listens to the device's
-/// rate and reports `StreamInvalidated` for a stream alive during a change,
-/// which Keet's recovery then acted on — a spurious rebuild, "output moved"
-/// status and a restart at the last whole second on every rate switch.
 /// A message for the status line from code that cannot reach the UI state
 /// (the rate-switch helpers); the UI thread shows it with `take_notice`.
 static NOTICE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
@@ -1031,6 +1001,13 @@ pub fn take_notice() -> Option<String> {
     NOTICE.lock().ok().and_then(|mut n| n.take())
 }
 
+/// Try to set the output device's sample rate to match the source.
+/// Returns the actual rate to use (may differ if switching failed).
+///
+/// Call it with NO stream open on the device: cpal listens to the device's
+/// rate and reports `StreamInvalidated` for a stream alive during a change,
+/// which Keet's recovery then acted on — a spurious rebuild, "output moved"
+/// status and a restart at the last whole second on every rate switch.
 pub fn set_output_sample_rate(desired_rate: u32, current_rate: u32, device: &cpal::Device) -> u32 {
     if desired_rate == current_rate {
         return current_rate;
@@ -1116,16 +1093,16 @@ pub fn set_output_sample_rate(desired_rate: u32, current_rate: u32, device: &cpa
     }
 }
 
-/// Set exclusive (hog) mode on the output device. macOS only.
-/// Returns the CoreAudio device ID if successful, for later release.
 /// ALSA: the raw `hw:` PCM behind any PCM that names a card — `front:`,
 /// `plughw:`, `sysdefault:`, `dmix:` … of the same card and device. Raw `hw:`
 /// is the one ALSA PCM that plays exactly what it is sent (no plug
 /// conversion, no mixing). None for PCMs that name no card: `default`,
 /// `pipewire`, `pulse` route through a sound server, so there is nothing to
-/// own. Plain string logic, compiled and tested on every platform.
+/// own. `hdmi:` and `iec958:` give the card alone: their DEV counts its
+/// digital outputs, not its devices (`hdmi:…,DEV=0` is often `hw:…,DEV=3`).
+/// Plain string logic, compiled and tested on every platform.
 pub(crate) fn hw_pcm_id_for(pcm_id: &str) -> Option<String> {
-    let (_, rest) = pcm_id.split_once(':')?;
+    let (kind, rest) = pcm_id.split_once(':')?;
     let mut card = None;
     let mut dev = "0".to_string();
     let parts: Vec<&str> = rest.split(',').map(str::trim).collect();
@@ -1139,6 +1116,9 @@ pub(crate) fn hw_pcm_id_for(pcm_id: &str) -> Option<String> {
             None if i == 1 => dev = part.to_string(),
             None => {}
         }
+    }
+    if kind == "hdmi" || kind == "iec958" {
+        return Some(format!("hw:CARD={}", card?));
     }
     Some(format!("hw:CARD={},DEV={}", card?, dev))
 }
@@ -1217,9 +1197,9 @@ pub fn prepare_exclusive_device(host: &cpal::Host, device: &cpal::Device) -> Res
     }
     if cfg!(target_os = "linux") {
         let id = device.id().map_err(|e| e.to_string())?;
-        let hw = hw_pcm_id_for(id.id()).ok_or_else(|| {
+        let hw = hw_pcm_id_for(id.id()).filter(|hw| hw.contains(",DEV=")).ok_or_else(|| {
             format!(
-                "exclusive mode needs a hardware device, and '{}' is a sound-server route. \
+                "exclusive mode needs a hardware device, and '{}' does not name one. \
                  Pass --device with a card's hw: id (see --list-devices), e.g. --device hw:CARD=0,DEV=0",
                 id.id()
             )
@@ -2681,10 +2661,10 @@ mod tests {
     #[test]
     fn a_server_track_opens_the_stream_by_its_listed_format() {
         let _guard = crate::catalog::test_lock();
-        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&crate::config::ServerConfig {
-            name: "home".into(), url: "http://127.0.0.1:9".into(), user: "u".into(), password: "p".into(),
+        crate::catalog::set_servers(vec![crate::server::Client::new(&crate::config::ServerConfig {
+            name: "home".into(), url: "http://127.0.0.1:9".into(), user: "u".into(), password: "p".into(), ..Default::default()
         })]);
-        let song = |id: &str, suffix: &str, rate: Option<u32>, ch: Option<u32>| crate::subsonic::Song {
+        let song = |id: &str, suffix: &str, rate: Option<u32>, ch: Option<u32>| crate::server::Song {
             id: id.into(), suffix: suffix.into(), sampling_rate: rate, channel_count: ch, ..Default::default()
         };
         let songs = vec![song("hi", "flac", Some(96_000), Some(2)), song("bare", "mp3", None, None), song("dsd", "dsf", Some(2_822_400), Some(2))];
@@ -2694,7 +2674,7 @@ mod tests {
         // After a DoP stream: every server track resets the mode, so PCM is
         // never framed as DSD.
         st.set_stream_mode(crate::dsd::PlayMode::Dop);
-        let tp = |s: &crate::subsonic::Song| track_playback(&st, &crate::catalog::track_of(crate::track::ServerId(0), s));
+        let tp = |s: &crate::server::Song| track_playback(&st, &crate::catalog::track_of(crate::track::ServerId(0), s));
         assert_eq!(tp(&songs[0]), Some((96_000, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())), "its own rate");
         assert_eq!(tp(&songs[1]), Some((48_000, crate::dsd::PlayMode::Pcm, crate::channels::STEREO.to_vec())), "not listed: the stream's");
         let (rate, mode, _) = tp(&songs[2]).unwrap();
@@ -3040,6 +3020,9 @@ mod tests {
         assert_eq!(hw_pcm_id_for("plughw:CARD=0,DEV=1").as_deref(), Some("hw:CARD=0,DEV=1"));
         assert_eq!(hw_pcm_id_for("sysdefault:CARD=KA17").as_deref(), Some("hw:CARD=KA17,DEV=0"));
         assert_eq!(hw_pcm_id_for("hw:1,0").as_deref(), Some("hw:CARD=1,DEV=0"));
+        // The digital outputs are counted on their own: hdmi 0 is often hw 3.
+        assert_eq!(hw_pcm_id_for("hdmi:CARD=PCH,DEV=0").as_deref(), Some("hw:CARD=PCH"));
+        assert_eq!(hw_pcm_id_for("iec958:CARD=PCH,DEV=0").as_deref(), Some("hw:CARD=PCH"));
         let ids = |n: &str| match n { "0" => Some("KA17\n".to_string()), "1" => Some("PCH".to_string()), _ => None };
         assert_eq!(named_card("hw:CARD=0,DEV=0", ids), "hw:CARD=KA17,DEV=0");
         assert_eq!(named_card("hw:CARD=1,DEV=3", ids), "hw:CARD=PCH,DEV=3");

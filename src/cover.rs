@@ -470,8 +470,6 @@ fn read_cover_file(path: &std::path::Path) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= COVER_MAX_FILE).then_some(bytes)
 }
 
-/// Fetch a cover from iTunes Search and persist it to the on-disk cache for
-/// next time. Requires both artist and album — returns None otherwise.
 /// Fetch the album's cover from iTunes and save it to the on-disk cover cache
 /// (which `resolve_local` reads first next time).
 pub fn resolve_remote(artist: &str, album: &str, size: CoverSize, os_art: bool) -> crate::lyrics::Lookup<Resolved> {
@@ -585,7 +583,14 @@ fn cache_path_for(artist: Option<&str>, album: Option<&str>) -> Option<PathBuf> 
     let al = sanitize_fs(album?);
     if a.is_empty() || al.is_empty() { return None; }
     let dir = crate::playlist::keet_config_dir()?.join("covers");
-    Some(dir.join(format!("{} - {}.cover.jpg", a, al)))
+    let mut name = format!("{a} - {al}");
+    // File systems take 255 bytes: a longer name was never saved, and the
+    // cover fetched again at every play.
+    if name.len() > 200 {
+        let hash = crate::lyrics::name_hash(&name);
+        name = format!("{} {hash:08x}", crate::lyrics::cut_bytes(&name, 190));
+    }
+    Some(dir.join(name + ".cover.jpg"))
 }
 
 /// Where older Keet versions cached covers: next to the track. Still read
@@ -794,7 +799,8 @@ pub fn half_block_lines(width: u32, height: u32, pixels: &[u8]) -> Vec<Line<'sta
 /// A raw RGB image (`w`×`h` px) as an image over `cols`×`rows` cells in the
 /// detected graphics protocol: the escape sequence to write with the cursor
 /// at the block's top left, or None when the protocol draws no images
-/// (half-block takes `half_block_lines` instead) or encoding failed.
+/// (half-block takes `half_block_lines` instead, Sixel
+/// `sixel_encode_indexed`: a per-frame quantizer shimmers) or encoding failed.
 pub fn viz_image_payload(rgb: &[u8], w: u32, h: u32, cols: u32, rows: u32) -> Option<String> {
     match detect_protocol() {
         // p=1 pins a single placement: re-transmitting each frame with the
@@ -805,24 +811,7 @@ pub fn viz_image_payload(rgb: &[u8], w: u32, h: u32, cols: u32, rows: u32) -> Op
             encode_png_rgb(rgb, w, h).map(|png| kitty_transmit_with(&png, VIZ_IMAGE_ID, Some(1), cols, rows))
         }
         GraphicsProtocol::Iterm2 => encode_png_rgb(rgb, w, h).map(|png| iterm2_payload(&png, cols, rows)),
-        GraphicsProtocol::Sixel => {
-            // NOTE: the analysis spectrogram does NOT come through here — it
-            // uses sixel_encode_indexed (fixed palette, no quantizer; a
-            // per-frame quantizer shimmers on animated content). This arm only
-            // serves hypothetical future RGB viz images on sixel terminals.
-            // icy_sixel wants RGBA; expand the borrowed RGB without an RgbImage copy.
-            let mut rgba = Vec::with_capacity(rgb.len() / 3 * 4);
-            for px in rgb.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
-            }
-            let opts = icy_sixel::EncodeOptions {
-                max_colors: 128,
-                diffusion: 0.0,
-                ..icy_sixel::EncodeOptions::default()
-            };
-            icy_sixel::sixel_encode(&rgba, w as usize, h as usize, &opts).ok()
-        }
-        GraphicsProtocol::HalfBlock => None,
+        GraphicsProtocol::Sixel | GraphicsProtocol::HalfBlock => None,
     }
 }
 
@@ -1032,6 +1021,17 @@ mod slot_tests {
 #[cfg(test)]
 mod cache_path_tests {
     use super::*;
+
+    #[test]
+    fn long_names_fit_the_file_system_and_stay_apart() {
+        let name = |album: &str| cache_path_for(Some("Ludwig van Beethoven"), Some(album)).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        let long = "Sämtliche Werke für Klavier ".repeat(12);
+        // 255 bytes, with what `write_atomic` adds to the name of its temporary file.
+        assert!(name(&long).len() <= 220, "{}", name(&long).len());
+        assert_ne!(name(&format!("{long} I")), name(&format!("{long} II")));
+        let short = "x".repeat(150);
+        assert_eq!(name(&short), format!("Ludwig van Beethoven - {short}.cover.jpg"), "as earlier versions saved it");
+    }
 
     #[test]
     fn cover_cache_lives_in_config_dir_not_music_folder() {

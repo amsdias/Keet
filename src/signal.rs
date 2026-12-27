@@ -191,7 +191,7 @@ pub fn summary(v: &Verdict) -> Option<(bool, &'static str, &[String])> {
 /// mode, or when even the head does not fit (half a verdict misleads).
 pub fn fitted(v: &Verdict, sep: &str, width: usize) -> Option<(bool, String)> {
     let (ok, head, why) = summary(v)?;
-    if crate::ansi::visible_len(head) > width {
+    if crate::ansi::plain_width(head) > width {
         return None;
     }
     let mut segments = vec![head.to_string()];

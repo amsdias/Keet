@@ -22,11 +22,6 @@ use crate::tui::{self, Cols, LineBuf};
 use crate::state::UiState;
 use crate::ui::Ctx;
 
-/// HiFi's player view (the playlist and the lyrics are panels over it).
-pub fn draw(f: &mut Frame, cx: &mut Ctx) {
-    draw_player(f, cx)
-}
-
 /// Rows of the transport unit: its borders and five inside (the big clock
 /// and the display window, both boxed).
 const TRANSPORT_H: u16 = 7;
@@ -177,7 +172,8 @@ pub fn dock_panels(docked: &[ViewMode], recent: &[ViewMode], region: Rect) -> Ve
     order.into_iter().find(|&v| fits(v, region)).map(|v| vec![(v, region)]).unwrap_or_default()
 }
 
-fn draw_player(f: &mut Frame, cx: &mut Ctx) {
+/// HiFi's player view (the playlist and the lyrics are panels over it).
+pub fn draw(f: &mut Frame, cx: &mut Ctx) {
     let p = palette(ThemeKind::HiFi);
     let area = f.area();
     let s = stack(area, dock_need(&sharing(&cx.ui.docked, &cx.ui.panel_recent), area.width));

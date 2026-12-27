@@ -82,7 +82,7 @@ pub struct Config {
     /// file (a system set to 5.1, listened to on headphones).
     #[serde(default)]
     pub downmix: Option<bool>,
-    /// Subsonic servers (Navidrome, Gonic …), played as `<name>:` sources.
+    /// Music servers (Navidrome, Jellyfin …), played as `<name>:` sources.
     #[serde(skip)]
     pub servers: Vec<ServerConfig>,
     /// Keys that were present but unreadable (wrong type), skipped one by
@@ -95,14 +95,23 @@ pub struct Config {
     pub adjusted: Vec<String>,
 }
 
-/// One Subsonic server. The password is kept as written (the server's
-/// token auth needs it), so config.json is the user's to protect.
+/// What a server speaks: `type` in config.json, Subsonic when left out.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub enum ServerKind {
+    #[default]
+    Subsonic,
+    Jellyfin,
+}
+
+/// One music server. The password is kept as written (signing in needs it),
+/// so config.json is the user's to protect.
 #[derive(Clone, Default, PartialEq)]
 pub struct ServerConfig {
     pub name: String,
     pub url: String,
     pub user: String,
     pub password: String,
+    pub kind: ServerKind,
 }
 
 /// Never the password, nor one written into the URL.
@@ -110,7 +119,7 @@ impl std::fmt::Debug for ServerConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ServerConfig")
             .field("name", &self.name)
-            .field("url", &crate::subsonic::shown_url(&self.url))
+            .field("url", &crate::server::shown_url(&self.url))
             .field("user", &self.user)
             .finish_non_exhaustive()
     }
@@ -128,6 +137,13 @@ fn parse_servers(v: &serde_json::Value, problems: &mut Vec<String>) -> Vec<Serve
         let text = |k: &str| entry.get(k).and_then(|v| v.as_str()).map(str::trim).unwrap_or("").to_string();
         let (name, url) = (text("name"), text("url"));
         let label = if name.is_empty() { format!("servers[{i}]") } else { format!("server \"{name}\"") };
+        let kind = match entry.get("type").map(|v| v.as_str().map(|t| t.trim().to_lowercase())) {
+            None => Ok(ServerKind::Subsonic),
+            Some(Some(t)) if t == "subsonic" => Ok(ServerKind::Subsonic),
+            Some(Some(t)) if t == "jellyfin" => Ok(ServerKind::Jellyfin),
+            Some(Some(t)) => Err(format!("unknown type \"{t}\"")),
+            Some(None) => Err("unknown type".into()),
+        };
         let why = if !entry.is_object() {
             Some("not an object")
         } else if name.is_empty() {
@@ -143,13 +159,14 @@ fn parse_servers(v: &serde_json::Value, problems: &mut Vec<String>) -> Vec<Serve
         } else {
             None
         };
-        match why {
-            Some(why) => problems.push(format!("{label} ({why})")),
-            None => out.push(ServerConfig {
+        match why.map_or(kind, |why| Err(why.into())) {
+            Err(why) => problems.push(format!("{label} ({why})")),
+            Ok(kind) => out.push(ServerConfig {
                 name,
                 url: url.trim_end_matches('/').to_string(),
                 user: text("user"),
                 password: entry.get("password").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                kind,
             }),
         }
     }
@@ -479,6 +496,13 @@ mod tests {
         assert_eq!(c.servers[0].url, "http://h:4533", "the trailing slash is trimmed");
         assert_eq!(c.problems.len(), 3, "{:?}", c.problems); // one-letter name; missing url; duplicate
         assert!(c.problems.iter().all(|p| !p.contains("secret-pw")), "{:?}", c.problems);
+    }
+
+    #[test]
+    fn a_servers_type_is_read_and_an_unknown_one_named() {
+        let c = parse(r#"{"servers":[{"name":"a1","url":"http://a"},{"name":"b1","type":" Jellyfin","url":"http://b"},{"name":"c1","type":"plex","url":"http://c"},{"name":"d1","type":1,"url":"http://d"}]}"#);
+        assert_eq!(c.servers.iter().map(|s| (&*s.name, s.kind)).collect::<Vec<_>>(), [("a1", ServerKind::Subsonic), ("b1", ServerKind::Jellyfin)]);
+        assert_eq!(c.problems, [r#"server "c1" (unknown type "plex")"#, r#"server "d1" (unknown type)"#]);
     }
 
     #[test]

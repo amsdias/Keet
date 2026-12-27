@@ -10,7 +10,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). On Linux, name the card itself to get discrete surround (`--device hw:…`, see `--list-devices`): PipeWire and PulseAudio do not say how many speakers they play to, so through them surround is downmixed. The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
 - **Low CPU usage**: <0.5% total system CPU (release mode)
 - **64-bit filter math**: EQ and crossfeed biquads run in f64 internally. f32 coefficients disintegrate at low centre frequencies — a 20 Hz Q=10 +12 dB band at 192 kHz lands at +2.4 dB in f32 and +12.0 dB in f64
-- **Synced lyrics**: `.lrc` files beside the tracks, embedded lyrics, and automatic fetching from LRCLIB (~3M songs, optionally saved beside the track), with an adjustable sync offset kept per track
+- **Synced lyrics**: `.lrc` files beside the tracks, embedded lyrics, a music server's lyrics, and automatic fetching from LRCLIB (~3M songs, optionally saved beside the track), with an adjustable sync offset kept per track
 - **10-band parametric EQ**: A full-screen interactive editor (`E`) — every band has filter type (peak / shelves / cuts), frequency, Q, and gain, adjusted live; starts out as a classic ISO-centre graphic EQ; built-in preset shapes (Flat, Bass Boost, Treble Boost, Vocal, Loudness) + custom JSON presets, including AutoEq-style parametric headphone corrections
 - **Audio effects**: Reverb, chorus, delay with built-in environment presets + custom JSON presets
 - **Gapless playback**: Sample-accurate track transitions with continuous audio stream
@@ -31,7 +31,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Volume control**: Adjustable 0-150% with per-sample gain
 - **Floating and docked panels**: The playlist (`L`), the lyrics (`Y`) and the guitar tab (`G`) float over the running player, or dock into its layout with `K` (`Shift+K` closes a docked one); Hi-Fi docks the library by itself when the window has room under its EQ
 - **Guitar tabs**: A tab panel (`G`) draws the guitar or bass part of a Guitar Pro 7/8 file beside the track and scrolls it with the song, following the recording's beat once you mark bar 1; bar loops for practice
-- **Music servers**: plays a Subsonic / OpenSubsonic server (Navidrome, Gonic, Airsonic, Ampache …) or one of its playlists as a source, with the same gapless playback, DSP chain and bit-perfect output as local files; covers and play counts come from the server (see [Music Servers](#music-servers-subsonic))
+- **Music servers**: plays a Jellyfin or a Subsonic / OpenSubsonic server (Navidrome, Gonic, Airsonic, Ampache …) or one of its playlists as a source, with the same gapless playback, DSP chain and bit-perfect output as local files; covers, lyrics and play counts come from the server (see [Music Servers](#music-servers-subsonic-jellyfin))
 - **Library browser**: The library (`L`) has a flat track list *and* an artist → album → track **tree** (`Tab` to switch) with live filtering (`/`), play-node (`Enter` plays a track / album / artist), and remove; folder sources auto-sort into artist → album order once tags load (when not shuffling; files you list keep your order)
 - **Playlist features**: Shuffle (toggling off restores the previous order — M3U order survives), repeat (all/one), recursive folder scanning, playlist view with search/sort/track durations/album column, page navigation (Home/End/PgUp/PgDn + vim `g`/`G`/Ctrl+U/D), tag-based sort (artist → album → disc → track), play queue (enqueue tracks after current), M3U import/export, folder rescan, multiple source paths with deduplication
 - **Resume playback**: Save and restore last session (track, position, volume, EQ — including an edited Custom parametric EQ, effects, crossfeed, balance, theme, device, exclusive) automatically: at every track, every 30 seconds while playing, on quitting and when the window is closed
@@ -281,7 +281,7 @@ Press `Y` to open the lyrics, a panel floating over the running player (`K` dock
 | `Left` / `Right` | Seek +/-10s (global) |
 | `Esc` / `Y` | Close the lyrics (docked: hand the keys back) |
 
-Lyrics are loaded from a `.lrc` file beside the track first (`song.flac` → `song.lrc`; UTF-8, UTF-16 or Windows-1252), then from embedded tags (USLT/ID3v2, Vorbis comments, iTunes atoms), then fetched from [LRCLIB](https://lrclib.net) if not found. LRCLIB's answers are kept in `~/.config/keet/lyrics` (found lyrics for good, "none" for a day), so a track is not looked up again on every launch; set `save_lyrics_lrc` in `config.json` to also save synced ones beside the track, for other players too. A busy LRCLIB (rate limit) is retried once and shown as "lyrics unavailable", never as "no lyrics". LRCLIB matches by artist, title, and duration for accurate results. Synced lyrics (LRC format) are preferred over plain text.
+Lyrics are loaded from a `.lrc` file beside the track first (`song.flac` → `song.lrc`; UTF-8, UTF-16 or Windows-1252), then from embedded tags (USLT/ID3v2, Vorbis comments, iTunes atoms), then fetched from [LRCLIB](https://lrclib.net) if not found. LRCLIB's answers are kept in `~/.config/keet/lyrics` (found lyrics for good, "none" for a day), so a track is not looked up again on every launch; set `save_lyrics_lrc` in `config.json` to also save synced ones beside the track, for other players too. A busy LRCLIB (rate limit) is retried once and shown as "lyrics unavailable", never as "no lyrics". LRCLIB matches by artist, title, and duration for accurate results. Synced lyrics (LRC format) are preferred over plain text. For a song on a [music server](#music-servers-subsonic-jellyfin) the server is asked first, and LRCLIB when the server has none or only plain ones.
 
 ### Guitar Tabs
 
@@ -563,17 +563,20 @@ Add the mount to `/etc/fstab` (or macOS login items) to make it persistent, then
 
 **Performance note:** the metadata scan reads tags from every file, so the first scan of a large library over a slow link takes a while — it runs in the background on up to 4 threads and the UI stays responsive. Playback itself is undemanding: the decode thread stays ~4 seconds ahead, so ordinary Wi-Fi is comfortably fast enough even for hi-res FLAC.
 
-## Music Servers (Subsonic)
+## Music Servers (Subsonic, Jellyfin)
 
-Keet plays a Subsonic-compatible server — Navidrome, Gonic, Airsonic-Advanced, Ampache and the like — as a source, beside or instead of folders. Name the servers in `~/.config/keet/config.json`:
+Keet plays a Jellyfin server, or a Subsonic-compatible one — Navidrome, Gonic, Airsonic-Advanced, Ampache and the like — as a source, beside or instead of folders. Name the servers in `~/.config/keet/config.json`:
 
 ```json
 {
   "servers": [
-    { "name": "home", "url": "http://192.168.1.20:4533", "user": "me", "password": "secret" }
+    { "name": "home", "url": "http://192.168.1.20:4533", "user": "me", "password": "secret" },
+    { "name": "jelly", "type": "jellyfin", "url": "http://192.168.1.20:8096", "user": "me", "password": "secret" }
   ]
 }
 ```
+
+`type` is `subsonic` when left out. Jellyfin 10.10 and later should work; only 12.4 has been tested.
 
 Then play a whole server, or one of its playlists, by name:
 
@@ -584,15 +587,17 @@ keet home: ~/Music         # a server and a folder together
 keet --list-servers        # the servers in config.json and their playlists
 ```
 
-`home:` works in the `o` dialog too, and a session that played from a server resumes from it. The files stream as they are (no transcoding), so gapless playback, ReplayGain, the DSP chain, exclusive mode and bit-perfect output all work as they do for local files. A whole server's song list loads in a second or two even for tens of thousands of songs; unless shuffled it sorts by artist and album like a folder, while a playlist keeps its order.
+`home:` works in the `o` dialog too, and a session that played from a server resumes from it. The files stream as they are (no transcoding), so gapless playback, ReplayGain, the DSP chain, exclusive mode and bit-perfect output all work as they do for local files. Unless shuffled, a whole server sorts by artist and album like a folder, while a playlist keeps its order.
 
-Covers come from the server. Lyrics come from the tags in the stream or from LRCLIB (a server track has no `.lrc` file beside it, nor a guitar tab), and their sync offset is kept per song. Keet tells the server what is playing and counts a play once half the song (or four minutes) has played, so the server's "now playing" and play counts follow Keet.
+**How long the song list takes** depends on the server. With 50,000 songs on the same computer, Navidrome needed 1.2 seconds and Jellyfin 65. A list that took more than 2 seconds is saved in `~/.config/keet/lists` (song details only, no password), so the next start opens it at once, even with the server off. Keet then asks the server in the background while the music plays, and says what changed: `jelly: +3 added, -1 removed`. `R` asks the server too.
 
-If the server goes away mid-song, Keet plays what it already has, then holds on that song and tries again (after 1, 2, 4, then every 8 seconds), carrying on where it stopped once the server is back; `n` moves on. On a link too slow for the file, playback pauses with `buffering…` until a few seconds are in, rather than stuttering.
+Covers come from the server, and so do lyrics (from the song's tags or a file beside it, whichever the server reads), else they come from LRCLIB. Plain lyrics from the server show at once and give way to synced ones if LRCLIB has them. The sync offset is kept per song. A server song has no guitar tab. Keet tells the server what is playing and counts a play once half the song (or four minutes) has played, so the server's "now playing" and play counts follow Keet.
 
-**The password is stored in plain text** in `config.json`. Keet sends only a salted hash of it (Subsonic token authentication), but anyone who can read the file can read the password: keep the file private (`chmod 600 ~/.config/keet/config.json`), and prefer a server account made for Keet over your admin login. Use `https://` for a server reached over the internet.
+If the server goes away mid-song, Keet plays what it already has, then holds on that song and tries again (after 1, 2, 4, then every 8 seconds), carrying on where it stopped once the server is back; `↑` moves on. On a link too slow for the file, playback pauses with `buffering…` until a few seconds are in, rather than stuttering.
 
-Not in this version: server-side lyrics, stars and ratings, random or newest lists, internet radio, play-queue sync, offline downloads, transcoding, and Jellyfin, UPnP or Plex.
+**The password is stored in plain text** in `config.json`. Anyone who can read the file can read the password: keep the file private (`chmod 600 ~/.config/keet/config.json`), and prefer a server account made for Keet over your admin login. A Subsonic server gets only a salted hash of it. Jellyfin gets the password itself when Keet signs in, so use `https://` for a server outside your home. Keet stays signed in to Jellyfin: the sign-in is kept in `~/.config/keet/jellyfin.json`, readable by you only.
+
+Not in this version: favourites and ratings, random or newest lists, internet radio, play-queue sync, offline downloads, transcoding, Quick Connect, being controlled from Jellyfin's apps, and UPnP or Plex. Jellyfin's Last.fm and ListenBrainz plugins have not been tested with Keet.
 
 ## Visualization Modes
 
@@ -667,6 +672,13 @@ src/
 ├── crossfeed.rs    Meier-style headphone crossfeed (level/cutoff/ITD, JSON presets)
 ├── fade.rs         Click-free preset changes for the DSP stages
 ├── playlist.rs     Playlist builder, M3U reader/writer, rescan, shuffle
+├── track.rs        A playlist entry (a file or a server's song), the sources
+├── server.rs       What Keet asks of a music server, whichever kind it is
+├── subsonic.rs     The Subsonic client
+├── jellyfin.rs     The Jellyfin client
+├── catalog.rs      The configured servers and the songs they listed
+├── saved_list.rs   Saved copies of slow servers' song lists
+├── remote_reader.rs  Streaming a server's song (read-ahead, seeks, resuming)
 ├── playlist_panel.rs  The playlist panel: list + library tree, floating or docked
 ├── library.rs      Artist→album→track tree (build/filter/navigation) + shared renderer
 ├── metadata.rs     Tag reading (artist, title, album, track #, lyrics, ReplayGain), background scan

@@ -20,15 +20,6 @@ struct CachedMeta {
     artist: Option<String>,
     title: Option<String>,
     album: Option<String>,
-    // RG values are read per-track by the decoder, not from this cache (yet).
-    #[allow(dead_code)]
-    rg_track_gain: Option<f32>,
-    #[allow(dead_code)]
-    rg_track_peak: Option<f32>,
-    #[allow(dead_code)]
-    rg_album_gain: Option<f32>,
-    #[allow(dead_code)]
-    rg_album_peak: Option<f32>,
     lyrics: Option<String>,
     duration_secs: Option<f64>,
     track_number: Option<u32>,
@@ -130,10 +121,6 @@ impl MetadataCache {
             artist: None,
             title: None,
             album: None,
-            rg_track_gain: None,
-            rg_track_peak: None,
-            rg_album_gain: None,
-            rg_album_peak: None,
             lyrics: Some(lyrics.to_string()),
             duration_secs: None,
             track_number: None,
@@ -150,10 +137,6 @@ impl MetadataCache {
             artist: Some(artist.to_string()),
             title: None,
             album: Some(album.to_string()),
-            rg_track_gain: None,
-            rg_track_peak: None,
-            rg_album_gain: None,
-            rg_album_peak: None,
             lyrics: None,
             duration_secs: None,
             track_number: None,
@@ -186,9 +169,12 @@ impl MetadataCache {
                 map.insert(path.clone(), meta);
             }
         }
+        // Tags edited on a server: a listing brought them, the scan reads only
+        // what is missing.
+        let retagged = crate::catalog::take_retagged(new_playlist);
         let new_entries: Vec<Option<CachedMeta>> = new_playlist
             .iter()
-            .map(|p| map.remove(p))
+            .map(|p| retagged.get(p).map(remote_meta).or_else(|| map.remove(p)))
             .collect();
         *entries = new_entries;
         *self.durations.lock().unwrap() = Self::totals(&entries);
@@ -307,10 +293,6 @@ struct TagFields {
     lyrics: Option<String>,
     track_number: Option<u32>,
     disc_number: Option<u32>,
-    rg_track_gain: Option<f32>,
-    rg_track_peak: Option<f32>,
-    rg_album_gain: Option<f32>,
-    rg_album_peak: Option<f32>,
 }
 
 /// Merge a metadata revision's tags into `fields`, filling only gaps. Shared by
@@ -318,8 +300,7 @@ struct TagFields {
 fn merge_metadata_tags(fields: &mut TagFields, tags: &[symphonia::core::meta::Tag]) {
     for tag in tags {
         // Symphonia 0.6 carries the parsed value inside the StandardTag variant
-        // itself, and maps ReplayGain to standard tags (the raw keys are
-        // still read, for readers that leave them unmapped).
+        // itself.
         match &tag.std {
             Some(StandardTag::TrackTitle(s)) if fields.title.is_none() => {
                 fields.title = Some(s.to_string());
@@ -339,18 +320,6 @@ fn merge_metadata_tags(fields: &mut TagFields, tags: &[symphonia::core::meta::Ta
             Some(StandardTag::DiscNumber(n)) if fields.disc_number.is_none() => {
                 fields.disc_number = (*n).try_into().ok();
             }
-            Some(StandardTag::ReplayGainTrackGain(s)) if fields.rg_track_gain.is_none() => {
-                fields.rg_track_gain = parse_rg_gain_value(s);
-            }
-            Some(StandardTag::ReplayGainTrackPeak(s)) if fields.rg_track_peak.is_none() => {
-                fields.rg_track_peak = parse_rg_peak_value(s);
-            }
-            Some(StandardTag::ReplayGainAlbumGain(s)) if fields.rg_album_gain.is_none() => {
-                fields.rg_album_gain = parse_rg_gain_value(s);
-            }
-            Some(StandardTag::ReplayGainAlbumPeak(s)) if fields.rg_album_peak.is_none() => {
-                fields.rg_album_peak = parse_rg_peak_value(s);
-            }
             _ => {}
         }
         // Raw fallback: tags a reader didn't map to a standard one, plus the
@@ -364,18 +333,6 @@ fn merge_metadata_tags(fields: &mut TagFields, tags: &[symphonia::core::meta::Ta
         let key_lower = tag.raw.key.to_lowercase();
         if let RawValue::String(ref s) = tag.raw.value {
             match key_lower.as_str() {
-                "replaygain_track_gain" if fields.rg_track_gain.is_none() => {
-                    fields.rg_track_gain = parse_rg_gain_value(s);
-                }
-                "replaygain_track_peak" if fields.rg_track_peak.is_none() => {
-                    fields.rg_track_peak = parse_rg_peak_value(s);
-                }
-                "replaygain_album_gain" if fields.rg_album_gain.is_none() => {
-                    fields.rg_album_gain = parse_rg_gain_value(s);
-                }
-                "replaygain_album_peak" if fields.rg_album_peak.is_none() => {
-                    fields.rg_album_peak = parse_rg_peak_value(s);
-                }
                 "lyrics" | "unsyncedlyrics" if fields.lyrics.is_none() => {
                     fields.lyrics = Some(s.to_string());
                 }
@@ -461,7 +418,6 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
 
     let TagFields {
         title, artist, album, lyrics, track_number, disc_number,
-        rg_track_gain, rg_track_peak, rg_album_gain, rg_album_peak,
     } = fields;
     // Everything here ends up in frame lines: no control characters (a tag
     // can carry a newline or an ESC).
@@ -486,10 +442,6 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
         artist,
         title,
         album,
-        rg_track_gain,
-        rg_track_peak,
-        rg_album_gain,
-        rg_album_peak,
         lyrics,
         duration_secs,
         track_number,
@@ -497,10 +449,9 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
     })
 }
 
-/// Parse a numeric prefix from a tag value: "5" → 5, "5/12" → 5, U32(7) → 7.
-/// A server song's entry, from what the server listed (lyrics and
-/// ReplayGain come from the stream itself when it is decoded).
-fn remote_meta(song: &crate::subsonic::Song) -> CachedMeta {
+/// A server song's entry, from what the server listed (ReplayGain comes from
+/// the stream itself when it is decoded, lyrics from the server when asked).
+fn remote_meta(song: &crate::server::Song) -> CachedMeta {
     let clean = |t: &Option<Box<str>>| t.as_deref().map(crate::ansi::sanitize_display).filter(|t| !t.is_empty());
     let (title, artist, album) = (clean(&song.title), clean(&song.artist), clean(&song.album));
     let display = match (&artist, &title) {
@@ -517,10 +468,6 @@ fn remote_meta(song: &crate::subsonic::Song) -> CachedMeta {
         artist,
         title,
         album,
-        rg_track_gain: None,
-        rg_track_peak: None,
-        rg_album_gain: None,
-        rg_album_peak: None,
         lyrics: None,
         duration_secs: song.duration.filter(|d| d.is_finite() && *d > 0.0),
         track_number: song.track,
@@ -528,6 +475,7 @@ fn remote_meta(song: &crate::subsonic::Song) -> CachedMeta {
     }
 }
 
+/// Parse a numeric prefix from a tag value: "5" → 5, "5/12" → 5, U32(7) → 7.
 fn parse_leading_u32(value: &RawValue) -> Option<u32> {
     match value {
         RawValue::UnsignedInt(n) => (*n).try_into().ok(),
@@ -587,7 +535,9 @@ pub fn spawn_metadata_scan(
                 }
 
                 let meta = match &playlist[i] {
-                    crate::track::Track::Local(path) => read_metadata_full(path),
+                    // One crash costs its file's tags, not this thread: a few
+                    // bad files left the rest of the library without any.
+                    crate::track::Track::Local(path) => std::panic::catch_unwind(|| read_metadata_full(path)).ok().flatten(),
                     // A server track's tags come from the server's list, not a file.
                     crate::track::Track::Remote(r) => crate::catalog::song(r).map(|song| remote_meta(&song)),
                 };
@@ -611,6 +561,21 @@ mod real_file_tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// One crash per scan thread, and the rest of the library had no tags.
+    #[test]
+    fn files_that_crash_the_decoder_do_not_end_the_scan() {
+        let dir = std::env::temp_dir().join(format!("keet_scan_crash_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("bad.wav");
+        std::fs::write(&bad, crate::dsd::crasher::FILE).unwrap();
+        let mut list = vec![crate::track::Track::Local(bad); 4];
+        list.push(crate::track::Track::Local(PathBuf::from("tests/fixtures/sine_aac_editlist.m4a")));
+        let cache = MetadataCache::new(list.len());
+        spawn_metadata_scan(list, Arc::clone(&cache)).join().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(cache.is_set(4));
+    }
+
     fn meta(secs: Option<f64>) -> CachedMeta {
         CachedMeta {
             display: String::new(),
@@ -618,10 +583,6 @@ mod real_file_tests {
             artist: None,
             title: None,
             album: None,
-            rg_track_gain: None,
-            rg_track_peak: None,
-            rg_album_gain: None,
-            rg_album_peak: None,
             lyrics: None,
             duration_secs: secs,
             track_number: None,
@@ -635,9 +596,9 @@ mod real_file_tests {
         let _guard = crate::catalog::test_lock();
         // An unreachable server: any read would fail, so the tags must come
         // from the list alone.
-        let config = crate::config::ServerConfig { name: "home".into(), url: "http://127.0.0.1:1".into(), user: "u".into(), password: "p".into() };
-        crate::catalog::set_servers(vec![crate::subsonic::Client::new(&config)]);
-        let song = crate::subsonic::Song {
+        let config = crate::config::ServerConfig { name: "home".into(), url: "http://127.0.0.1:1".into(), user: "u".into(), password: "p".into(), ..Default::default() };
+        crate::catalog::set_servers(vec![crate::server::Client::new(&config)]);
+        let song = crate::server::Song {
             id: "42".into(),
             title: Some("T".into()),
             artist: Some("A".into()),
@@ -733,8 +694,6 @@ mod real_file_tests {
         let m = read_metadata_full(&p).expect("fixture reads");
         assert_eq!(m.title.as_deref(), Some("A Title Much Longer Than Thirty Characters"));
         assert_eq!(m.artist.as_deref(), Some("Fixture Artist"));
-        assert_eq!(m.rg_track_gain, Some(-6.02));
-        assert_eq!(m.rg_track_peak, Some(0.5));
     }
 
     /// Reads real tagged files from the user's library. Ignored by default;
@@ -765,9 +724,9 @@ mod real_file_tests {
             match &m {
                 Some(m) => {
                     println!(
-                        "{:<52} artist={:?} title={:?} dur={:?} rg={:?}",
+                        "{:<52} artist={:?} title={:?} dur={:?}",
                         p.file_name().unwrap().to_string_lossy(),
-                        m.artist, m.title, m.duration_secs.map(|d| d.round()), m.rg_track_gain
+                        m.artist, m.title, m.duration_secs.map(|d| d.round())
                     );
                     if m.artist.is_some() || m.title.is_some() {
                         tagged += 1;
@@ -777,18 +736,5 @@ mod real_file_tests {
             }
         }
         assert!(tagged > 0, "no file yielded artist/title — tag extraction is broken");
-
-        // ReplayGain: symphonia 0.6 maps these to StandardTag variants, a path
-        // the library files above don't exercise. Uses a fixture written by
-        // ffmpeg if present (see the migration notes).
-        let rg_file = std::path::Path::new("/tmp/rgtagged.flac");
-        if rg_file.exists() {
-            let m = read_metadata_full(rg_file).expect("rg fixture readable");
-            println!("RG fixture: track_gain={:?} track_peak={:?} album_gain={:?}",
-                     m.rg_track_gain, m.rg_track_peak, m.rg_album_gain);
-            assert_eq!(m.rg_track_gain, Some(-7.25), "track gain");
-            assert_eq!(m.rg_album_gain, Some(-6.50), "album gain");
-            assert!((m.rg_track_peak.unwrap() - 0.988525).abs() < 1e-6, "track peak");
-        }
     }
 }

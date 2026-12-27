@@ -30,7 +30,7 @@
 //! a pure function of it and the wall-clock time (for the shimmer).
 
 use crate::state::{VizStyle, SPECTRUM_BANDS};
-use crate::theme::{base_hue, hsv, Rgb, ThemeKind};
+use crate::theme::{base_hue, hash, hsv, Rgb, ThemeKind};
 use crate::tui::LineBuf;
 use crate::viz::{fit_width, Lines, BRAILLE_BITS, ISO_CENTERS};
 use ratatui::text::Line;
@@ -223,15 +223,6 @@ const RADIAL_HUE: f32 = 80.0;
 /// loudness (`level`), and cycling once round the wheel every CYCLE_SECS.
 fn plate_hue(kind: ThemeKind, freq: f32, level: f32, t: f32) -> f32 {
     (base_hue(kind) + 120.0 * freq - 50.0 * level + 360.0 * t / CYCLE_SECS).rem_euclid(360.0)
-}
-
-/// Deterministic hash, for the sand's shimmer.
-fn hash(x: i32, y: i32, salt: u32) -> u32 {
-    let mut h = (x as u32).wrapping_mul(374_761_393)
-        ^ (y as u32).wrapping_mul(668_265_263)
-        ^ salt.wrapping_mul(2_246_822_519);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^ (h >> 16)
 }
 
 /// Seconds the plate has been drawn while playing: its shimmer and colour

@@ -431,8 +431,6 @@ mod tests {
 
     fn score(bars: usize) -> Score {
         Score {
-            title: String::new(),
-            artist: String::new(),
             bars: (0..bars)
                 .map(|i| Bar { start_q: 4.0 * i as f64, len_q: 4.0, time_sig: (4, 4), tempos: vec![(0.0, 120.0)], section: None })
                 .collect(),
@@ -803,7 +801,7 @@ mod tests {
     #[test]
     fn enter_puts_the_bar_at_now_with_a_nudge_set() {
         let bars = (0..80).map(|i| crate::tab::Bar { start_q: 4.0 * i as f64, len_q: 4.0, time_sig: (4, 4), tempos: vec![(0.0, 120.0)], section: None }).collect();
-        let s = Score { title: String::new(), artist: String::new(), bars, parts: vec![], lyrics: vec![] };
+        let s = Score { bars, parts: vec![], lyrics: vec![] };
         let mut y = TrackSync { nudge: 0.2, marks: vec![(0, 0.0)], ..Default::default() };
         let m = TimeMap::new(&s, &y, &[]);
         mark_now(&mut y, &m, &s, 81.0); // bar 40 is drawn at 80.2 and really starts now

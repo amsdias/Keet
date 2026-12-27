@@ -2,19 +2,23 @@
 //! network. One thread per connection, `Connection: close` on every answer.
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// A request as the handler sees it.
 #[derive(Debug, Clone)]
 pub struct Req {
+    pub method: String,
     pub path: String,
     pub query: HashMap<String, String>,
     /// `Range: bytes=a-b` (b None for `a-`).
     pub range: Option<(u64, Option<u64>)>,
+    /// By name in lower case.
+    pub headers: HashMap<String, String>,
+    pub body: String,
 }
 
 /// An answer. `stall_after` sends that many body bytes and then goes silent
@@ -79,6 +83,47 @@ impl FakeServer {
     }
 }
 
+/// What a fake Jellyfin did, and how it is to behave.
+#[derive(Default)]
+pub struct JellyfinCtl {
+    /// A device's good token. Cleared, every sign-in has ended.
+    pub tokens: Mutex<HashMap<String, String>>,
+    pub sign_ins: AtomicUsize,
+    /// Answer a sign-in with this instead.
+    pub sign_in_answer: Mutex<Option<Resp>>,
+    /// Every request, in order.
+    pub seen: Mutex<Vec<Req>>,
+}
+
+/// A Jellyfin server for `bob` / `pw-secret`: signing in, and a 401 without a
+/// good token; the rest is `rest`'s. Signing in again on the same device ends
+/// its last token, as the real one does (measured on 12.4).
+pub fn jellyfin(ctl: &Arc<JellyfinCtl>, rest: impl Fn(&Req) -> Resp + Send + Sync + 'static) -> FakeServer {
+    let ctl = Arc::clone(ctl);
+    FakeServer::start(move |r| {
+        ctl.seen.lock().unwrap().push(r.clone());
+        let auth = r.headers.get("authorization").cloned().unwrap_or_default();
+        let field = |name: &str| Some(auth.split_once(&format!("{name}=\""))?.1.split_once('"')?.0.to_string());
+        if r.path == "/Users/AuthenticateByName" {
+            if let Some(answer) = ctl.sign_in_answer.lock().unwrap().clone() {
+                return answer;
+            }
+            let asked: serde_json::Value = serde_json::from_str(&r.body).unwrap_or_default();
+            if r.method != "POST" || asked["Username"] != "bob" || asked["Pw"] != "pw-secret" {
+                return Resp::status(401);
+            }
+            let token = format!("t{}", ctl.sign_ins.fetch_add(1, Ordering::SeqCst) + 1);
+            ctl.tokens.lock().unwrap().insert(field("DeviceId").unwrap_or_default(), token.clone());
+            return Resp::ok(format!(r#"{{"AccessToken":"{token}"}}"#));
+        }
+        let token = field("Token").or_else(|| r.query.get("ApiKey").cloned());
+        if !token.is_some_and(|t| ctl.tokens.lock().unwrap().values().any(|good| *good == t)) {
+            return Resp::status(401);
+        }
+        rest(r)
+    })
+}
+
 impl Drop for FakeServer {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
@@ -92,18 +137,21 @@ fn serve(conn: TcpStream, handler: &(dyn Fn(&Req) -> Resp + Send + Sync), stop: 
     if reader.read_line(&mut first).is_err() {
         return;
     }
-    let mut range = None;
+    let mut headers = HashMap::new();
     loop {
         let mut line = String::new();
         if reader.read_line(&mut line).unwrap_or(0) == 0 || line.trim().is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.eq_ignore_ascii_case("range") {
-                range = parse_range(v.trim());
-            }
+            headers.insert(k.to_ascii_lowercase(), v.trim().to_string());
         }
     }
+    let mut body = vec![0; headers.get("content-length").and_then(|n| n.parse().ok()).unwrap_or(0)];
+    if reader.read_exact(&mut body).is_err() {
+        return;
+    }
+    let method = first.split_whitespace().next().unwrap_or("").to_string();
     let target = first.split_whitespace().nth(1).unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query = query
@@ -114,7 +162,9 @@ fn serve(conn: TcpStream, handler: &(dyn Fn(&Req) -> Resp + Send + Sync), stop: 
             (decode(k), decode(v))
         })
         .collect();
-    let resp = handler(&Req { path: path.to_string(), query, range });
+    let range = headers.get("range").and_then(|v| parse_range(v));
+    let body = String::from_utf8_lossy(&body).into_owned();
+    let resp = handler(&Req { method, path: path.to_string(), query, range, headers, body });
 
     let mut conn = conn;
     let mut head = format!("HTTP/1.1 {} X\r\nContent-Length: {}\r\nConnection: close\r\n", resp.status, resp.body.len());

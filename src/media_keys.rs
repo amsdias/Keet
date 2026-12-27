@@ -43,11 +43,11 @@ fn handle_event(state: &PlayerState, event: MediaControlEvent) {
             });
         }
         MediaControlEvent::SeekBy(dir, dur) => {
-            let secs = dur.as_secs() as i64;
-            state.seek(match dir {
-                SeekDirection::Forward => secs,
-                SeekDirection::Backward => -secs,
-            });
+            let ms = dur.as_millis() as i64;
+            state.seek_request.fetch_add(match dir {
+                SeekDirection::Forward => ms,
+                SeekDirection::Backward => -ms,
+            }, std::sync::atomic::Ordering::Relaxed);
         }
         // A position is absolute: it replaces any seek still pending.
         MediaControlEvent::SetPosition(pos) => {
@@ -313,6 +313,8 @@ mod tests {
         assert_eq!(st.take_seek(), -10.0);
         handle_event(&st, MediaControlEvent::SeekBy(SeekDirection::Forward, Duration::from_secs(25)));
         assert_eq!(st.take_seek(), 25.0);
+        handle_event(&st, MediaControlEvent::SeekBy(SeekDirection::Backward, Duration::from_millis(2500)));
+        assert_eq!(st.take_seek(), -2.5);
         // An absolute position becomes a seek relative to the clock (0 here).
         handle_event(&st, MediaControlEvent::SetPosition(MediaPosition(Duration::from_secs_f64(42.4))));
         assert_eq!(st.take_seek(), 42.4, "a position keeps its fraction");

@@ -838,8 +838,6 @@ pub(crate) mod tests {
         let mut dotted = note(1.0, 0.75, 0, 12);
         dotted.dots = 1;
         Score {
-            title: "Song".into(),
-            artist: "Band".into(),
             bars: (0..bars)
                 .map(|i| Bar {
                     start_q: 4.0 * i as f64,

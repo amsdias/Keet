@@ -39,7 +39,7 @@ const FLOOR: f32 = 0.07;
 /// row counts double when measuring distance, or the rings come out oval.
 const CELL_ASPECT: f32 = 2.0;
 
-use crate::theme::{base_hue, hsv, Rgb};
+use crate::theme::{base_hue, hash, hsv, Rgb};
 
 /// Seconds for the colours to go once round the hue wheel.
 const CYCLE_SECS: f32 = 40.0;
@@ -121,14 +121,6 @@ pub struct View<'a> {
 fn fade_at(t: f32) -> f32 {
     let x = (t / FADE_IN).clamp(0.0, 1.0);
     x * x * (3.0 - 2.0 * x)
-}
-
-fn hash(x: i32, y: i32, salt: u32) -> u32 {
-    let mut h = (x as u32).wrapping_mul(374_761_393)
-        ^ (y as u32).wrapping_mul(668_265_263)
-        ^ salt.wrapping_mul(2_246_822_519);
-    h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
-    h ^ (h >> 16)
 }
 
 /// The ripple field at (`u`, `v`) — a point measured from the centre of the

@@ -137,14 +137,12 @@ pub struct Player {
     device_check_at: Option<Instant>,
     /// A track held on a lost server (`handle_server_lost`).
     server_hold: ServerHold,
-    /// The answer of a ping sent for the held track (`ServerHold::should_check`).
-    server_check: Option<std::sync::mpsc::Receiver<bool>>,
     /// The output waiting for a slow server (`update_buffering`).
     buffering: Buffering,
     /// Plays started from the top (`update_scrobble` tells them apart).
     play_starts: u64,
     /// The play being told to its server: (transition, start) key, track, counted.
-    scrobble: Option<((usize, u64), Option<crate::track::Track>, bool)>,
+    scrobble: Option<ToldPlay>,
     /// Where the next producer starts, to the sample (a held track taken up
     /// again); `resume_position` is whole seconds.
     start_exact: Option<f64>,
@@ -263,7 +261,6 @@ impl Player {
             named,
             device_check_at,
             server_hold: ServerHold::default(),
-            server_check: None,
             buffering: Buffering::default(),
             play_starts: 0,
             scrobble: None,
@@ -304,7 +301,7 @@ impl Player {
     /// Why nothing played, when nothing did: the files skipped as unplayable
     /// (the error the producer left last included). None once anything played.
     pub fn nothing_played_note(&mut self) -> Option<String> {
-        if self.heard_any || self.state.samples_played.load(Ordering::Relaxed) > 0 {
+        if self.heard_any || self.state.produced_audio.load(Ordering::Relaxed) {
             return None;
         }
         if let Some(err) = self.state.decode_error.lock().ok().and_then(|mut e| e.take()) {
@@ -655,6 +652,11 @@ impl Player {
         // ms of it) and the clock read 00:00 until the seek's drain was done.
         let start_at = self.start_exact.take().or((self.resume_position > 0).then_some(self.resume_position as f64));
         self.resume_position = 0;
+        // The clock now, not once the track is open: a session saved before
+        // that (quitting while a server's song connects) kept its place at 0.
+        if let Some(at) = start_at {
+            state.samples_played.store((at * self.stream_rate as f64) as u64, Ordering::Relaxed);
+        }
         self.stop_buffering();
         // A play from the top is a new play; one taken up where it stopped
         // (a resume, a recovery, a held server) goes on counting as before.
@@ -674,12 +676,15 @@ impl Player {
         let remote = track_path.local_path().is_none();
         while awaiting_open(&state) {
             poll_input(&state, &mut self.ui, &mut self.playlist);
+            // A list opened meanwhile jumps to its first song, which ends this
+            // wait: a silent server's song held it back for 15 s.
+            ui::poll_source(&state, &mut self.ui, &mut self.playlist);
             if opening.elapsed() < OPEN_UNSEEN {
                 pump_media_keys(&state, &mut self.ui); // every wait pumps them (see paint_wait_frame)
                 thread::sleep(Duration::from_millis(10));
                 continue;
             }
-            if remote {
+            if remote && self.ui.status_idle() && self.ui.standing.is_none() {
                 self.ui.set_status_brief("connecting…".to_string(), Duration::from_millis(300));
             }
             self.reload_cover_if_resized();
@@ -756,11 +761,15 @@ impl Player {
             // one ends this wait and the loop takes it.
             state.promote_due();
             poll_input(&state, &mut self.ui, &mut self.playlist);
+            ui::poll_source(&state, &mut self.ui, &mut self.playlist);
             // A theme switch here must re-decode the cover for the new slot
             // (Minimal drew the 20x10 Classic cover into its 18-col slot).
             self.reload_cover_if_resized();
             self.paint_wait_frame();
             thread::sleep(Duration::from_millis(20));
+        }
+        if !state.server_lost_pending() {
+            self.ui.set_standing(None);
         }
 
         self.publish_now_playing(0.0);
@@ -795,6 +804,7 @@ impl Player {
                     if self.state.should_quit() {
                         return false;
                     }
+                    ui::poll_source(&self.state, &mut self.ui, &mut self.playlist);
                     // A new source was opened meanwhile: it already replaced
                     // the playlist, and this rebuild is of the old one.
                     if self.ui.sources != sources_then {
@@ -1102,7 +1112,7 @@ impl Player {
             return Flow::Quit;
         }
 
-        self.heard_any |= self.state.samples_played.load(Ordering::Relaxed) > 0;
+        self.heard_any |= self.state.produced_audio.load(Ordering::Relaxed);
 
         // Fire the one-shot artist→album auto-sort once the metadata scan
         // has loaded tags (no-op until armed + scan finished + not shuffling).
@@ -1330,7 +1340,7 @@ impl Player {
         }
         // A track held on a lost server is left for the one asked for (on
         // the same server, it holds there instead).
-        self.server_hold.clear();
+        self.let_go_of_held();
         // Flush ring buffer, and wait for the callback to actually
         // consume the drain request before the respawned producer can
         // push — otherwise the drain may fire late and discard the new
@@ -1360,20 +1370,15 @@ impl Player {
     fn update_scrobble(&mut self) {
         let key = (self.last_transition_count, self.play_starts);
         let track = self.playlist.get(self.ui.current).cloned();
-        let prev = self.scrobble.as_ref().map(|(k, t, _)| (*k, t.clone()));
-        if new_play(prev.as_ref(), key, &track) {
-            self.scrobble = Some((key, track.clone(), false));
-            if let Some(crate::track::Track::Remote(r)) = track {
-                scrobble(r, false);
-            }
-            return;
-        }
-        let Some((_, Some(crate::track::Track::Remote(r)), done @ false)) = self.scrobble.as_mut() else { return };
+        let remote = match &track {
+            Some(crate::track::Track::Remote(r)) => Some(r),
+            _ => None,
+        };
         let total = self.state.total_secs();
-        let duration = crate::catalog::song(r).and_then(|s| s.duration).or((total > 0.0).then_some(total));
-        if !self.state.is_paused() && scrobble_due(self.state.time_secs(), duration) {
-            *done = true;
-            scrobble(r.clone(), true);
+        let duration = || remote.and_then(crate::catalog::song).and_then(|s| s.duration).or((total > 0.0).then_some(total));
+        let told = scrobble_step(&mut self.scrobble, key, &track, self.state.time_secs(), self.state.is_paused(), duration);
+        if let (Some(counts), Some(r)) = (told, remote) {
+            scrobble(r.clone(), counts);
         }
     }
 
@@ -1407,41 +1412,37 @@ impl Player {
             }
             self.stop_buffering();
             let wait = self.server_hold.lose(pick.clone(), at, now);
-            let name = match &pick.track {
-                crate::track::Track::Remote(r) => crate::track::server_names().name(r.server).unwrap_or("the server").to_string(),
-                crate::track::Track::Local(_) => "the server".to_string(),
-            };
-            self.ui.set_status_for(format!("{name} unreachable, retrying in {} s", wait.as_secs()), wait + Duration::from_secs(1));
+            self.say_unreachable(&pick.track, &format!("retrying in {} s", wait.as_secs()));
             // The same track lost again and again: if its server answers,
             // the fault is the track's (a file the server fails to send).
-            if let (true, None, crate::track::Track::Remote(r)) = (self.server_hold.should_check(), &self.server_check, &pick.track) {
+            if let (true, None, crate::track::Track::Remote(r)) = (self.server_hold.should_check(), &self.server_hold.check, &pick.track) {
                 if let Some(client) = crate::catalog::client(r.server) {
                     let (tx, rx) = std::sync::mpsc::channel();
                     std::thread::spawn(move || {
                         let _ = tx.send(client.ping().is_ok());
                     });
-                    self.server_check = Some(rx);
+                    self.server_hold.check = Some(rx);
                 }
             }
             return Flow::Continue;
         }
         if !self.server_hold.holding() {
-            self.server_check = None;
+            self.server_hold.check = None;
             return Flow::Continue;
         }
-        let server_up = match self.server_check.as_ref().map(|rx| rx.try_recv()) {
+        let server_up = match self.server_hold.check.as_ref().map(|rx| rx.try_recv()) {
             Some(Ok(up)) => {
-                self.server_check = None;
+                self.server_hold.check = None;
                 up
             }
             Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
-                self.server_check = None;
+                self.server_hold.check = None;
                 false
             }
             _ => false,
         };
-        if server_up {
-            if let Some((pick, _)) = self.server_hold.clear() {
+        if server_up && self.server_hold.server_answered() {
+            if let Some((pick, _)) = self.let_go_of_held() {
                 let name = self.ui.metadata_cache.display_name(pick.index, &pick.track);
                 self.state.mark_unplayable(&pick.track, false);
                 self.ui.queue_notice(format!("Skip: {name}: the server answers but cannot send this track"), Duration::from_secs(5));
@@ -1449,7 +1450,7 @@ impl Player {
             }
         }
         if self.state.take_skip_next() {
-            let Some((pick, _)) = self.server_hold.clear() else { return Flow::Continue };
+            let Some((pick, _)) = self.let_go_of_held() else { return Flow::Continue };
             return self.skip_held(pick);
         }
         // A seek while held: restart the track on screen at its target (the
@@ -1457,8 +1458,7 @@ impl Player {
         let offset = self.state.take_seek();
         if offset != 0.0 {
             let target = (self.state.time_secs() + offset).max(0.0);
-            self.server_hold.clear();
-            self.server_check = None;
+            self.let_go_of_held();
             self.state.reset_consumer_counter.store(true, Ordering::Release);
             await_consumer_drain(&self.state);
             self.start_exact = Some(target);
@@ -1466,13 +1466,30 @@ impl Player {
         }
         let empty = self.state.buffer_level.load(Ordering::Relaxed) == 0;
         let Some((pick, at)) = self.server_hold.take_due(now, empty) else { return Flow::Continue };
+        self.say_unreachable(&pick.track, "trying again…");
         self.take_up_held(pick, at);
         Flow::NextTrack
     }
 
+    /// The held track is left: what is said about its server goes with it.
+    fn let_go_of_held(&mut self) -> Option<(state::Pick, f64)> {
+        self.ui.set_standing(None);
+        self.server_hold.clear()
+    }
+
+    /// Up through the wait, the ring's last seconds and the try, which can
+    /// take a silent host's 5 s: `start_track` ends it once audio comes.
+    fn say_unreachable(&mut self, track: &crate::track::Track, what: &str) {
+        let names = crate::track::server_names();
+        let name = match track {
+            crate::track::Track::Remote(r) => names.name(r.server),
+            crate::track::Track::Local(_) => None,
+        };
+        self.ui.set_standing(Some(format!("{} unreachable, {what}", name.unwrap_or("the server"))));
+    }
+
     /// Leave the held track `pick` for what comes after it.
     fn skip_held(&mut self, pick: state::Pick) -> Flow {
-        self.server_check = None;
         self.state.reset_consumer_counter.store(true, Ordering::Release);
         await_consumer_drain(&self.state);
         self.move_past(&pick);
@@ -1553,6 +1570,7 @@ impl Player {
             // shown as they play out.
             self.show_due_tracks();
             poll_input(&state, &mut self.ui, &mut self.playlist);
+            ui::poll_source(&state, &mut self.ui, &mut self.playlist);
             self.paint_wait_frame();
             thread::sleep(Duration::from_millis(20));
         }
@@ -2024,6 +2042,10 @@ impl Player {
         if !played_out(self.prod.as_ref(), self.state.buffer_level.load(Ordering::Relaxed)) {
             return Flow::Continue;
         }
+        // A broken last file: said now, the next start clears it.
+        if let Some(msg) = self.state.decode_error.lock().ok().and_then(|mut e| e.take()) {
+            self.report_skip(msg);
+        }
         self.ended_at = Some(Instant::now());
         match ui::next_after_end(&self.state, &self.ui, &self.playlist, self.state.reported_pick().as_ref()) {
             Some(next) => ui::advance_to(&mut self.ui, &self.state, next),
@@ -2056,21 +2078,7 @@ impl Player {
             self.ui.dirty = true;
         }
 
-        // Check if background lyrics fetch has completed
-        if let Some(ref rx) = self.ui.lyrics_receiver {
-            if let Ok(answer) = rx.try_recv() {
-                match answer {
-                    crate::lyrics::LyricsAnswer::Found(parsed, source) => {
-                        self.ui.set_lyrics(Some(parsed));
-                        self.ui.lyrics_source = Some(source);
-                    }
-                    crate::lyrics::LyricsAnswer::Missing => {}
-                    crate::lyrics::LyricsAnswer::Unavailable(why) => self.ui.lyrics_unavailable = Some(why),
-                }
-                self.ui.lyrics_receiver = None;
-                self.ui.dirty = true;
-            }
-        }
+        self.ui.poll_lyrics();
 
         // The tab panel: a tab to look for (opened, or another track), and
         // the worker's answer.
@@ -2732,10 +2740,32 @@ pub(crate) fn buffering_note(on: bool, paused: bool) -> Option<&'static str> {
     (on && !paused).then_some("buffering…")
 }
 
-/// Whether the play `key` of `track` is another than `prev`.
-/// (A held next track restarts with neither count moving: the track tells.)
-pub(crate) fn new_play(prev: Option<&((usize, u64), Option<crate::track::Track>)>, key: (usize, u64), track: &Option<crate::track::Track>) -> bool {
-    prev.is_none_or(|p| p.0 != key || p.1 != *track)
+/// The play last told to a server: its key, its track, and whether it counted.
+type ToldPlay = ((usize, u64), Option<crate::track::Track>, bool);
+
+/// What to tell a server now: a new play (false), or that the play counts
+/// (true). One taken up past the point where it counts (a resumed session)
+/// has counted already.
+/// (A held next track restarts with neither count of `key` moving: the track
+/// tells.)
+fn scrobble_step(
+    last: &mut Option<ToldPlay>,
+    key: (usize, u64),
+    track: &Option<crate::track::Track>,
+    clock: f64,
+    paused: bool,
+    duration: impl Fn() -> Option<f64>,
+) -> Option<bool> {
+    if last.as_ref().is_none_or(|p| p.0 != key || p.1 != *track) {
+        *last = Some((key, track.clone(), scrobble_due(clock, duration())));
+        return Some(false);
+    }
+    let done = &mut last.as_mut()?.2;
+    if *done || paused || !scrobble_due(clock, duration()) {
+        return None;
+    }
+    *done = true;
+    Some(true)
 }
 
 fn scrobble(track: crate::track::RemoteTrack, submission: bool) {
@@ -2842,31 +2872,37 @@ const SERVER_CHECK_AFTER: u32 = 3;
 
 /// A track held because its server went away (`PlayerState::set_server_lost`):
 /// tried again once the ring has played out, after 1, 2, 4, then every 8 s
-/// (`recovery_backoff`), the count starting afresh once a retry has played
-/// for `OUTPUT_PROVEN_AFTER`.
+/// (`recovery_backoff`), the count starting afresh once a retry has brought
+/// `OUTPUT_PROVEN_AFTER` more of the song.
 #[derive(Default)]
 pub(crate) struct ServerHold {
     lost: Option<(state::Pick, f64)>,
     retry_at: Option<Instant>,
-    failures: u32,
-    resumed_at: Option<Instant>,
-    /// Losses in a row of this one track (see `should_check`).
-    same_track: (Option<crate::track::Track>, u32),
+    /// The track last lost, and where in it.
+    last: Option<(crate::track::Track, f64)>,
+    /// Its losses in a row: the wait grows with them (see also `should_check`).
+    losses: u32,
+    /// Its server answered during them (see `server_answered`).
+    answered: bool,
+    /// Whether its server is up, being asked (see `should_check`).
+    check: Option<std::sync::mpsc::Receiver<bool>>,
 }
 
 impl ServerHold {
     /// Hold `pick` at `at` seconds; the wait before the next try.
     pub(crate) fn lose(&mut self, pick: state::Pick, at: f64, now: Instant) -> Duration {
-        if self.resumed_at.is_some_and(|t| now.saturating_duration_since(t) >= OUTPUT_PROVEN_AFTER) {
-            self.failures = 0;
-            self.same_track.1 = 0;
+        // Whether it has played on goes by the place, not the time: a try can
+        // sit out the server's timeouts, longer than `OUTPUT_PROVEN_AFTER`.
+        let stuck = self.last.as_ref().is_some_and(|(track, was)| {
+            *track == pick.track && (at - was).abs() < OUTPUT_PROVEN_AFTER.as_secs_f64()
+        });
+        if !stuck {
+            self.last = Some((pick.track.clone(), at));
+            self.losses = 0;
+            self.answered = false;
         }
-        if self.same_track.0.as_ref() != Some(&pick.track) {
-            self.same_track = (Some(pick.track.clone()), 0);
-        }
-        self.same_track.1 += 1;
-        let wait = crate::recovery_backoff(self.failures);
-        self.failures = self.failures.saturating_add(1);
+        let wait = crate::recovery_backoff(self.losses);
+        self.losses = self.losses.saturating_add(1);
         self.lost = Some((pick, at));
         self.retry_at = Some(now + wait);
         wait
@@ -2879,7 +2915,13 @@ impl ServerHold {
     /// The held track failed `SERVER_CHECK_AFTER` times in a row: time to ask
     /// whether its server is up (then the fault is the track's: skip it).
     pub(crate) fn should_check(&self) -> bool {
-        self.lost.is_some() && self.same_track.1 >= SERVER_CHECK_AFTER
+        self.lost.is_some() && self.losses >= SERVER_CHECK_AFTER
+    }
+
+    /// Its server answered a ping: whether the track is at fault. Not at the
+    /// first answer: a server just back gets one more try.
+    pub(crate) fn server_answered(&mut self) -> bool {
+        std::mem::replace(&mut self.answered, true)
     }
 
     /// The track to try again, once its wait is over and the ring has run dry.
@@ -2887,15 +2929,13 @@ impl ServerHold {
         if !ring_empty || self.retry_at.is_none_or(|t| now < t) {
             return None;
         }
-        self.resumed_at = Some(now);
         self.retry_at = None;
         self.lost.take()
     }
 
-    /// Let go of the held track (a skip, a jump).
+    /// Let go of the held track (a skip, a jump), its losses forgotten.
     pub(crate) fn clear(&mut self) -> Option<(state::Pick, f64)> {
-        self.retry_at = None;
-        self.lost.take()
+        std::mem::take(self).lost
     }
 }
 
@@ -2904,16 +2944,24 @@ mod tests {
     use super::{scrobble_due, Buffering};
 
     #[test]
-    fn a_held_next_track_is_its_own_play() {
+    fn a_play_is_told_once_and_counted_once() {
         use crate::track::{RemoteTrack, ServerId, Track};
         let song = |id: &str| Some(Track::Remote(RemoteTrack { server: ServerId(0), id: id.into(), suffix: "flac".into() }));
         let (a, b) = (song("1"), song("2"));
+        let mut last = None;
+        let mut step = |key, track: &Option<Track>, at| super::scrobble_step(&mut last, key, track, at, false, || Some(240.0));
+        assert_eq!(step((0, 0), &a, 0.0), Some(false));
+        assert_eq!(step((0, 0), &a, 119.0), None);
+        assert_eq!(step((0, 0), &a, 120.0), Some(true));
+        assert_eq!(step((0, 0), &a, 121.0), None);
+        assert_eq!(step((0, 0), &a, 5.0), None, "a restart where it stopped is the same play");
         // The next track held and restarted: same transition and start counts,
         // another track.
-        assert!(super::new_play(Some(&((0, 1), a.clone())), (0, 1), &b));
-        assert!(!super::new_play(Some(&((0, 1), a.clone())), (0, 1), &a), "a restart where it stopped is the same play");
-        assert!(super::new_play(Some(&((0, 1), a.clone())), (1, 1), &a), "repeat-one: a new play");
-        assert!(super::new_play(None, (0, 0), &a));
+        assert_eq!(step((0, 0), &b, 0.0), Some(false));
+        assert_eq!(step((1, 0), &b, 0.0), Some(false), "repeat-one: a new play");
+        // A session resumed past the half: the last one counted it.
+        assert_eq!(step((1, 1), &a, 180.0), Some(false));
+        assert_eq!(step((1, 1), &a, 181.0), None);
     }
 
     /// A broken first file with one at another rate after it: the producer
@@ -3091,28 +3139,51 @@ mod tests {
         let t0 = Instant::now();
         let mut hold = super::ServerHold::default();
         let mut waits = Vec::new();
-        for _ in 0..5 {
-            waits.push(hold.lose(pick(1), 3.5, t0).as_secs());
+        // A host that is off answers nothing: each try takes 5 s to fail, and
+        // was taken for 5 s of playing.
+        for now in (0..5).map(|i| t0 + Duration::from_secs(i * (9 + 5))) {
+            waits.push(hold.lose(pick(1), 3.5, now).as_secs());
             assert!(hold.holding());
             // Not before the wait, nor while the ring still plays.
-            assert!(hold.take_due(t0, true).is_none());
-            assert!(hold.take_due(t0 + Duration::from_secs(9), false).is_none());
-            let (p, at) = hold.take_due(t0 + Duration::from_secs(9), true).expect("due");
+            assert!(hold.take_due(now, true).is_none());
+            assert!(hold.take_due(now + Duration::from_secs(9), false).is_none());
+            let (p, at) = hold.take_due(now + Duration::from_secs(9), true).expect("due");
             assert_eq!((p.index, at), (1, 3.5));
             assert!(!hold.holding());
         }
         assert_eq!(waits, [1, 2, 4, 8, 8]);
-        // Lost again after 5 s of playing: the count starts again.
-        let later = t0 + Duration::from_secs(9 + 5);
-        assert_eq!(hold.lose(pick(1), 7.0, later), Duration::from_secs(1));
+        // Lost again 5 s further into the song: the count starts again.
+        let later = t0 + Duration::from_secs(90);
+        assert_eq!(hold.lose(pick(1), 8.5, later), Duration::from_secs(1));
         // A skip or a jump lets go of it.
         hold.clear();
         assert!(!hold.holding() && hold.take_due(later + Duration::from_secs(9), true).is_none());
     }
 
+    /// Left after three losses, the counts stayed: at the next dropout, minutes
+    /// later, a server that answered got the good song skipped.
+    #[test]
+    fn letting_go_of_a_held_song_forgets_its_losses() {
+        let pick = crate::state::Pick { index: 1, track: crate::track::Track::Local("/a.flac".into()), gen: 0 };
+        let t0 = Instant::now();
+        let mut hold = super::ServerHold::default();
+        for i in 0..3 {
+            hold.lose(pick.clone(), 10.0, t0 + Duration::from_secs(i * 20));
+            if i < 2 {
+                hold.take_due(t0 + Duration::from_secs(i * 20 + 9), true).expect("due");
+            }
+        }
+        assert!(hold.should_check());
+        hold.check = Some(std::sync::mpsc::channel().1); // the server is being asked
+        hold.clear(); // `←`, or Enter on the same song
+        assert!(hold.check.is_none(), "its answer was about the song held then");
+        let wait = hold.lose(pick, 610.0, t0 + Duration::from_secs(660));
+        assert_eq!((wait, hold.should_check()), (Duration::from_secs(1), false));
+    }
+
     #[test]
     fn a_track_lost_three_times_in_a_row_asks_whether_the_server_is_up() {
-        use std::time::{Duration, Instant};
+        use std::time::Instant;
         let song = |id: &str| crate::state::Pick {
             index: 0,
             track: crate::track::Track::Remote(crate::track::RemoteTrack { server: crate::track::ServerId(0), id: id.into(), suffix: "flac".into() }),
@@ -3132,11 +3203,32 @@ mod tests {
         // So does a track that played on for a while.
         hold.lose(song("2"), 0.0, t0);
         hold.lose(song("2"), 0.0, t0);
-        hold.lose(song("2"), 0.0, t0 + Duration::from_secs(1));
         assert!(hold.should_check());
-        hold.take_due(t0 + Duration::from_secs(20), true);
-        hold.lose(song("2"), 0.0, t0 + Duration::from_secs(30));
-        assert!(!hold.should_check());
+        // The first answer may be a server just back: one more try, then the
+        // track is at fault.
+        assert!(!hold.server_answered());
+        hold.lose(song("2"), 4.0, t0);
+        assert!(hold.server_answered());
+        hold.lose(song("2"), 9.0, t0);
+        assert!(!hold.should_check(), "it played 5 s on");
+    }
+
+    #[test]
+    fn a_track_the_server_never_sends_is_found_out_however_long_each_try_takes() {
+        use std::time::{Duration, Instant};
+        let pick = crate::state::Pick { index: 0, track: crate::track::Track::Local("/a.flac".into()), gen: 0 };
+        let mut hold = super::ServerHold::default();
+        let mut now = Instant::now();
+        for _ in 0..3 {
+            now += hold.lose(pick.clone(), 0.0, now);
+            assert!(hold.holding());
+            if hold.should_check() {
+                return;
+            }
+            hold.take_due(now, true);
+            now += Duration::from_secs(15); // the answer's timeout
+        }
+        panic!("the server is never asked");
     }
 
     #[test]

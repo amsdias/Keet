@@ -11,9 +11,9 @@ pub enum AsioChoice {
     NotAsio,
     /// The installed driver to load.
     Driver(String),
-    /// Named (by `entry`, or by `--asio` when None) but no installed driver
-    /// matches: the notice lists `drivers`.
-    NoDriver { entry: Option<String>, drivers: Vec<String> },
+    /// Named, but none of the installed drivers (listed, for the notice)
+    /// matches.
+    NoDriver(Vec<String>),
 }
 
 /// The driver for `device`. An `asio_devices` entry that names the device
@@ -38,10 +38,7 @@ pub fn driver_for(entries: &[String], flag: bool, device: &str, drivers: &[Strin
     if let Some(d) = found {
         return AsioChoice::Driver(d.clone());
     }
-    match by_shared_words(device, drivers) {
-        AsioChoice::NoDriver { drivers, .. } => AsioChoice::NoDriver { entry: entry.cloned(), drivers },
-        driver => driver,
-    }
+    by_shared_words(device, drivers)
 }
 
 /// Words any device or driver has in its name: they say nothing of whose it is.
@@ -63,7 +60,7 @@ fn by_shared_words(device: &str, drivers: &[String]) -> AsioChoice {
     let shared = |d: &String| words(d).iter().filter(|w| dev.contains(w)).count();
     match drivers.iter().filter(|d| shared(d) > 0).max_by_key(|d| (shared(d), std::cmp::Reverse(d.len()))) {
         Some(d) => AsioChoice::Driver(d.clone()),
-        None => AsioChoice::NoDriver { entry: None, drivers: drivers.to_vec() },
+        None => AsioChoice::NoDriver(drivers.to_vec()),
     }
 }
 
@@ -332,7 +329,7 @@ mod tests {
     #[test]
     fn a_listed_device_without_a_driver_says_so() {
         let r = driver_for(&s(&["Topping"]), false, "Topping E30", &s(&["FiiO ASIO Driver"]));
-        assert!(matches!(r, AsioChoice::NoDriver { entry: Some(e), .. } if e == "Topping"));
+        assert_eq!(r, AsioChoice::NoDriver(s(&["FiiO ASIO Driver"])));
     }
 
     #[test]
@@ -355,7 +352,7 @@ mod tests {
         );
         assert!(matches!(
             driver_for(&[], true, "Topping E30", &s(&["ASIO4ALL v2", "Focusrite USB ASIO"])),
-            AsioChoice::NoDriver { entry: None, .. }
+            AsioChoice::NoDriver(_)
         ));
     }
     #[test]

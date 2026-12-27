@@ -177,16 +177,22 @@ fn error(msg: &Message, name: &'static str) -> Message {
 /// The server closes the card after answering, not always before: the
 /// open would meet it still busy. Wait (bounded) for its playback stream to
 /// read "closed"; false when it never did.
-fn wait_closed(card: u32, dev: u32) -> bool {
-    let status = format!("/proc/asound/card{card}/pcm{dev}p/sub0/status");
+fn wait_closed(card: u32, dev: Option<u32>) -> bool {
     let start = Instant::now();
     while start.elapsed() < TIMEOUT {
-        match std::fs::read_to_string(&status) {
-            Ok(s) if s.trim() != "closed" => std::thread::sleep(Duration::from_millis(50)),
-            _ => return true,
+        if statuses(card, dev).iter().all(|s| s.trim() == "closed") {
+            return true;
         }
+        std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+/// What /proc says of the card's playback device `dev`, or of each it has.
+fn statuses(card: u32, dev: Option<u32>) -> Vec<String> {
+    dev.map_or(0..32, |d| d..d + 1)
+        .filter_map(|d| std::fs::read_to_string(format!("/proc/asound/card{card}/pcm{d}p/sub0/status")).ok())
+        .collect()
 }
 
 /// Whether a program other than Keet and the sound server has the card of
@@ -194,14 +200,13 @@ fn wait_closed(card: u32, dev: u32) -> bool {
 /// program keeps it until it is done.
 pub fn held_by_another(hw_id: &str) -> bool {
     let Some((card, dev)) = card_and_device(hw_id) else { return false };
-    let Ok(status) = std::fs::read_to_string(format!("/proc/asound/card{card}/pcm{dev}p/sub0/status")) else { return false };
-    another_holds(&status, std::process::id(), |tid| {
+    statuses(card, dev).iter().any(|status| another_holds(status, std::process::id(), |tid| {
         // The status names the THREAD that opened the card.
         let of = std::fs::read_to_string(format!("/proc/{tid}/status")).ok()?;
         let pid = of.lines().find_map(|l| l.strip_prefix("Tgid:"))?.trim().parse().ok()?;
         let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
         Some((pid, name.trim().to_string()))
-    })
+    }))
 }
 
 /// `held_by_another` on a card's `status` text; `process`: the process (id,
@@ -218,9 +223,10 @@ fn another_holds(status: &str, me: u32, process: impl Fn(u32) -> Option<(u32, St
     }
 }
 
-/// Card index and device number of a `hw:` id: `hw:CARD=KA17,DEV=0` (the
-/// card's name, found through /proc/asound's link to `cardN`) or `hw:2,0`.
-fn card_and_device(hw_id: &str) -> Option<(u32, u32)> {
+/// Card index and device number (None: not named) of a `hw:` id:
+/// `hw:CARD=KA17,DEV=0` (the card's name, found through /proc/asound's link
+/// to `cardN`) or `hw:2,0`.
+fn card_and_device(hw_id: &str) -> Option<(u32, Option<u32>)> {
     let (card, dev) = parse_hw(hw_id)?;
     let index = card.parse().ok().or_else(|| {
         let link = std::fs::read_link(format!("/proc/asound/{card}")).ok()?;
@@ -230,17 +236,17 @@ fn card_and_device(hw_id: &str) -> Option<(u32, u32)> {
 }
 
 /// The card (name or number) and device of a `hw:` id.
-fn parse_hw(hw_id: &str) -> Option<(String, u32)> {
+fn parse_hw(hw_id: &str) -> Option<(String, Option<u32>)> {
     let rest = hw_id.strip_prefix("hw:")?;
     let mut card = None;
-    let mut dev = 0;
+    let mut dev = None;
     for (i, part) in rest.split(',').map(str::trim).enumerate() {
         match part.split_once('=') {
             Some(("CARD", v)) => card = Some(v.to_string()),
-            Some(("DEV", v)) => dev = v.parse().ok()?,
+            Some(("DEV", v)) => dev = Some(v.parse().ok()?),
             Some(_) => {}
             None if i == 0 => card = Some(part.to_string()),
-            None if i == 1 => dev = part.parse().ok()?,
+            None if i == 1 => dev = Some(part.parse().ok()?),
             None => {}
         }
     }
@@ -268,10 +274,11 @@ mod tests {
 
     #[test]
     fn a_hw_id_names_its_card_and_device() {
-        assert_eq!(parse_hw("hw:CARD=KA17,DEV=0"), Some(("KA17".into(), 0)));
-        assert_eq!(parse_hw("hw:CARD=PCH,DEV=3"), Some(("PCH".into(), 3)));
-        assert_eq!(parse_hw("hw:2,1"), Some(("2".into(), 1)));
-        assert_eq!(parse_hw("hw:1"), Some(("1".into(), 0)));
+        assert_eq!(parse_hw("hw:CARD=KA17,DEV=0"), Some(("KA17".into(), Some(0))));
+        assert_eq!(parse_hw("hw:CARD=PCH,DEV=3"), Some(("PCH".into(), Some(3))));
+        assert_eq!(parse_hw("hw:CARD=PCH"), Some(("PCH".into(), None)), "its HDMI: any of its devices");
+        assert_eq!(parse_hw("hw:2,1"), Some(("2".into(), Some(1))));
+        assert_eq!(parse_hw("hw:1"), Some(("1".into(), None)));
         assert_eq!(parse_hw("front:CARD=KA17,DEV=0"), None);
         assert_eq!(parse_hw("hw:"), None);
     }

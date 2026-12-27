@@ -5,10 +5,6 @@
 /// A song: its played bars and the parts (tracks) that have notes in them.
 #[derive(Debug)]
 pub struct Score {
-    #[allow(dead_code)] // read from the file, shown nowhere yet (no task in the plan uses it)
-    pub title: String,
-    #[allow(dead_code)] // as `title`
-    pub artist: String,
     pub bars: Vec<Bar>,
     pub parts: Vec<Part>,
     /// Sung syllables (quarters, text), from the first track that has any.
@@ -110,12 +106,6 @@ pub fn note_name(midi: u8) -> String {
     NAMES[midi as usize % 12].to_string()
 }
 
-/// "A2": with the octave (MIDI 45 = A2).
-#[allow(dead_code)] // the panel's `n` shows pitch classes (two cells); no task in the plan uses this yet
-pub fn note_name_oct(midi: u8) -> String {
-    format!("{}{}", note_name(midi), midi as i32 / 12 - 1)
-}
-
 /// "E standard", "Drop D", "E♭ standard", else the notes, lowest string first.
 pub fn tuning_name(tuning: &[u8]) -> String {
     const STANDARDS: [&[u8]; 2] = [&[40, 45, 50, 55, 59, 64], &[28, 33, 38, 43]];
@@ -202,13 +192,12 @@ mod tests {
         assert_eq!(tuning_name(&[39, 44, 49, 54, 58, 63]), "E♭ standard");
         assert_eq!(tuning_name(&[38, 45, 50, 55, 59, 62]), "D A D G B D");
         assert_eq!(note_name(68), "G♯");
-        assert_eq!(note_name_oct(45), "A2");
     }
 
     #[test]
     fn bar_lookup() {
         let bar = |s: f64| Bar { start_q: s, len_q: 4.0, time_sig: (4, 4), tempos: vec![(0.0, 90.0)], section: None };
-        let s = Score { title: String::new(), artist: String::new(), bars: vec![bar(0.0), bar(4.0)], parts: vec![], lyrics: vec![] };
+        let s = Score { bars: vec![bar(0.0), bar(4.0)], parts: vec![], lyrics: vec![] };
         assert_eq!((s.bar_at(-1.0), s.bar_at(3.9), s.bar_at(4.0), s.bar_at(99.0)), (0, 0, 1, 1));
         assert_eq!(s.len_q(), 8.0);
     }
