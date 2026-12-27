@@ -2,6 +2,7 @@
 //! what can go wrong with it, and one `Client` for every kind.
 
 use crate::config::{ServerConfig, ServerKind};
+use crate::remote_reader::Stream;
 
 /// A playlist of 50,000 songs is about 40 MB of JSON; ureq stops at 10 MB.
 pub const BODY_LIMIT: u64 = 64 << 20;
@@ -185,20 +186,20 @@ impl Client {
     }
 
     /// The song's own file, never a transcode. Holds credentials: never shown.
-    pub fn stream_url(&self, id: &str) -> String {
+    pub fn stream(&self, id: &str) -> Stream {
         match self {
-            Client::Subsonic(c) => c.stream_url(id),
-            Client::Jellyfin(c) => c.stream_url(id),
+            Client::Subsonic(c) => Stream { url: c.stream_url(id), auth: None },
+            Client::Jellyfin(c) => c.stream(id),
         }
     }
 
-    /// Its URL after the server refused the sign-in in `refused`; None when
+    /// The same after the server refused the sign-in in `refused`; None when
     /// there is no other (Subsonic's carries the password's own proof). May
     /// wait for the network.
-    pub fn fresh_stream_url(&self, id: &str, refused: &str) -> Option<String> {
+    pub fn fresh_stream(&self, id: &str, refused: &Stream) -> Option<Stream> {
         match self {
             Client::Subsonic(_) => None,
-            Client::Jellyfin(c) => c.fresh_stream_url(id, refused),
+            Client::Jellyfin(c) => c.fresh_stream(id, refused),
         }
     }
 

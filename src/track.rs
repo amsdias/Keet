@@ -231,9 +231,9 @@ pub fn open_track(
             let client = crate::catalog::client(r.server)
                 .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such server in config.json"))?;
             let id = r.id.clone();
-            let address = std::sync::Arc::new(move |refused: Option<&str>| match refused {
-                None => Some(client.stream_url(&id)),
-                Some(url) => client.fresh_stream_url(&id, url),
+            let address = std::sync::Arc::new(move |refused: Option<&crate::remote_reader::Stream>| match refused {
+                None => Some(client.stream(&id)),
+                Some(stream) => client.fresh_stream(&id, stream),
             });
             Box::new(crate::remote_reader::open(address, cancel, waiting)?)
         }

@@ -49,15 +49,24 @@ pub fn is_network_error(e: &io::Error) -> bool {
     e.get_ref().is_some_and(|inner| inner.is::<NetworkError>())
 }
 
-/// Where the stream is: `None` asks for its URL now, `Some(url)` for another
+/// How a stream is asked for: its URL, and the `Authorization` header of a
+/// server that takes the sign-in there (Subsonic's is in the URL).
+#[derive(Clone, PartialEq)]
+#[cfg_attr(test, derive(Debug))]
+pub struct Stream {
+    pub url: String,
+    pub auth: Option<String>,
+}
+
+/// Where the stream is: `None` asks for it now, `Some(stream)` for another
 /// one after the server refused the sign-in in that one (None: there is none).
 /// Called on the threads that wait for the network, and may wait for it too.
-pub type Address = Arc<dyn Fn(Option<&str>) -> Option<String> + Send + Sync>;
+pub type Address = Arc<dyn Fn(Option<&Stream>) -> Option<Stream> + Send + Sync>;
 
 #[derive(Clone)]
 enum Failure {
     NotFound,
-    /// The sign-in in the URL is not good.
+    /// The sign-in is not good.
     Refused,
     Network(String),
 }
@@ -106,25 +115,28 @@ pub struct RemoteReader {
     waiting: Arc<AtomicBool>,
 }
 
-/// The stream from `at`, under a new URL when the sign-in in it is refused:
+/// The stream from `at`, asked for anew when its sign-in is refused:
 /// the first may be one another Keet saved, no longer good either.
 fn request(address: &Address, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
-    let mut url = address(None).ok_or(Failure::NotFound)?;
+    let mut stream = address(None).ok_or(Failure::NotFound)?;
     for _ in 0..2 {
-        match get(&url, at) {
-            Err(Failure::Refused) => url = address(Some(&url)).ok_or(Failure::Refused)?,
+        match get(&stream, at) {
+            Err(Failure::Refused) => stream = address(Some(&stream)).ok_or(Failure::Refused)?,
             answer => return answer,
         }
     }
-    get(&url, at)
+    get(&stream, at)
 }
 
-/// GET `url` from `at` (a Range request past 0).
-fn get(url: &str, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
+/// GET `stream` from `at` (a Range request past 0).
+fn get(stream: &Stream, at: u64) -> Result<ureq::http::Response<ureq::Body>, Failure> {
     let mut req = crate::lyrics::http_agent()
-        .get(url)
+        .get(&stream.url)
         // Ranges index the file itself, never a compressed body.
         .header("Accept-Encoding", "identity");
+    if let Some(auth) = &stream.auth {
+        req = req.header("Authorization", auth);
+    }
     if at > 0 {
         req = req.header("Range", format!("bytes={at}-"));
     }
@@ -455,7 +467,7 @@ mod tests {
 
     /// An address that stays as it is, refused or not.
     fn fixed(url: String) -> Address {
-        Arc::new(move |refused| refused.is_none().then(|| url.clone()))
+        Arc::new(move |refused| refused.is_none().then(|| Stream { url: url.clone(), auth: None }))
     }
 
     fn reader(url: &str) -> io::Result<RemoteReader> {
@@ -467,7 +479,8 @@ mod tests {
         let refused_once = AtomicBool::new(false);
         Arc::new(move |refused| {
             refused_once.fetch_or(refused.is_some(), Ordering::SeqCst);
-            Some(format!("{url}/s?k={}", if refused_once.load(Ordering::SeqCst) { "b" } else { "a" }))
+            let k = if refused_once.load(Ordering::SeqCst) { "b" } else { "a" };
+            Some(Stream { url: format!("{url}/s?k={k}"), auth: None })
         })
     }
 

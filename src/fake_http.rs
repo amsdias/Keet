@@ -116,8 +116,7 @@ pub fn jellyfin(ctl: &Arc<JellyfinCtl>, rest: impl Fn(&Req) -> Resp + Send + Syn
             ctl.tokens.lock().unwrap().insert(field("DeviceId").unwrap_or_default(), token.clone());
             return Resp::ok(format!(r#"{{"AccessToken":"{token}"}}"#));
         }
-        let token = field("Token").or_else(|| r.query.get("ApiKey").cloned());
-        if !token.is_some_and(|t| ctl.tokens.lock().unwrap().values().any(|good| *good == t)) {
+        if !field("Token").is_some_and(|t| ctl.tokens.lock().unwrap().values().any(|good| *good == t)) {
             return Resp::status(401);
         }
         rest(r)

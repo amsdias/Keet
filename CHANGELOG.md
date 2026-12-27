@@ -22,8 +22,10 @@ https://github.com/amsdias/Keet
 - A song chosen just as the list was being sorted could play a different one.
 - A folder that cannot be read for a while, such as one on a network drive, no longer loses its songs at `r` or when the list repeats.
 - With several folders or servers, `r` says when one of them could not be read, also when another one had new songs.
+- `r` always says what it found. In a folder or a server's list, "Sorted by tags" could replace the answer at once.
 - Songs you removed from the list are back when you open their folder again. The next `r` used to hide them once more.
 - With a song in the list twice, turning shuffle off gives the list its own order back. It used to be sorted by file name.
+- A song played from a search keeps the list's cursor. It went to the top, where a second Enter played the first song.
 - In the library tree, removing a song leaves the cursor where it was.
 - A file that crashes the tag reader costs only its own tags. A few of them could leave the rest of the library without any.
 - A damaged value in the saved session costs only that value, not the whole session.
@@ -34,7 +36,7 @@ https://github.com/amsdias/Keet
 - With a server switched off, the message about it kept disappearing. It now stays until the server is back, and the wait between tries grows as it should.
 - A good song could be skipped when its server had just come back, or at a short dropout after an earlier one.
 - A song that the server never manages to send is skipped, with a message. When each try took long, Keet went on trying it forever.
-- A seek made while the server is away counts: the song goes on from there.
+- A seek made while the server is away counts: the song goes on from there. The clock follows every press at once, also while Keet still waits for the server.
 - With a crossfade set, a server lost during a pause could freeze Keet.
 - Quitting while a server's song was still connecting lost the place in it.
 - A song resumed after its middle was counted as played a second time.
@@ -46,8 +48,8 @@ https://github.com/amsdias/Keet
 ### Devices
 
 - Windows, with four speakers: quad songs play on all four, and the centre channel no longer comes from a back one.
-- Linux: exclusive mode refuses names such as `hdmi:...`, which do not say which output of the card they are, and could open another one. Use the card's `hw:...` name.
-- Linux: an HDMI output that another program is using is recognised as busy, and Keet plays on the default output.
+- Linux: exclusive mode refuses names such as `hdmi:...`, which do not say which output of the card they are, and could open another one. Use the card's `hw:...` name. With the others Keet plays in shared mode on that card.
+- Linux: an HDMI output that another program is using is recognised as busy, and Keet plays on the default output, also when that is on the same card.
 - Linux: a seek from the desktop, such as `playerctl position 2.5+`, keeps its fraction of a second.
 
 ## 2.4.1

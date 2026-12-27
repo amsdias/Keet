@@ -154,6 +154,25 @@ fn startup_rate<E>(bluetooth: Option<u32>, default: Result<u32, E>, card: bool) 
     Ok(bluetooth.unwrap_or(default))
 }
 
+/// How long the sound server may take to have its output back once Keet has
+/// given it the card (0.13 s measured on PipeWire).
+const CARD_BACK_WAIT: Duration = Duration::from_secs(3);
+
+/// `open`, tried again while it fails, for `wait` at most: the last failure
+/// then. Tried once with no wait.
+fn retry_for<T, E: std::fmt::Display>(wait: Duration, mut open: impl FnMut() -> Result<T, E>) -> Result<T, E> {
+    let start = std::time::Instant::now();
+    loop {
+        match open() {
+            Err(e) if start.elapsed() < wait => {
+                trace::trace!("startup: the default output did not open ({e}), trying again");
+                thread::sleep(Duration::from_millis(100));
+            }
+            done => return done,
+        }
+    }
+}
+
 /// What startup says when the output asked for was refused and it plays on
 /// `now` instead. What happens comes first and the reason last: the line is
 /// cut to the window.
@@ -346,7 +365,12 @@ fn open_startup_output(
             state.set_stream_mode(dsd::PlayMode::Pcm);
             let shared = audio::shared_instead(host, selected);
             audio::claim_card_for(&shared);
-            let mut out = open_startup_output(host, shared, selected, false, first_track, current_output_rate, state, restore, false)?;
+            // The default can be on the very card just given back: the sound
+            // server lists its output again a moment later.
+            let wait = if cfg!(target_os = "linux") { CARD_BACK_WAIT } else { Duration::ZERO };
+            let mut out = retry_for(wait, || {
+                open_startup_output(host, shared.clone(), selected, false, first_track, current_output_rate, state, restore, false)
+            })?;
             let name = |d: &cpal::Device| {
                 d.description().map(|d| ansi::sanitize_display(d.name().trim())).unwrap_or_else(|_| "the device".into())
             };
@@ -1918,8 +1942,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // cannot be exclusive is left as it is: open_startup_output says why.
     let selected = device.clone();
     if exclusive && cfg!(target_os = "linux") {
-        if let Ok(d) = audio::prepare_exclusive_device(&host, &device) {
-            device = d;
+        match audio::prepare_exclusive_device(&host, &device) {
+            Ok(d) => device = d,
+            // It plays shared, and may name a card all the same (`iec958:`):
+            // unasked for, a card PipeWire has open is "busy".
+            Err(_) => audio::claim_card_for(&device),
         }
     } else {
         // Not exclusive, the card a named device plays on is reserved too.
@@ -2477,6 +2504,25 @@ mod main_tests {
         assert_eq!(startup_rate(None, Err("busy"), false), Err("busy"));
         assert_eq!(startup_rate(None, Ok::<_, &str>(44_100), true), Ok(44_100));
         assert_eq!(startup_rate(Some(48_000), Ok::<_, &str>(16_000), false), Ok(48_000));
+    }
+
+    /// The default output on the card just given back is gone for a moment:
+    /// Keet ended on the first failure.
+    #[test]
+    fn an_output_that_comes_back_is_waited_for() {
+        let mut tries = 0;
+        let mut back_on = |n: i32, wait| {
+            tries = 0;
+            let out = retry_for(wait, || {
+                tries += 1;
+                if tries >= n { Ok(tries) } else { Err("not available") }
+            });
+            (out, tries)
+        };
+        assert_eq!(back_on(3, Duration::from_secs(60)), (Ok(3), 3));
+        assert_eq!(back_on(1, Duration::ZERO), (Ok(1), 1));
+        assert_eq!(back_on(2, Duration::ZERO), (Err("not available"), 1));
+        assert_eq!(back_on(i32::MAX, Duration::from_millis(150)).0, Err("not available"));
     }
 
     #[test]

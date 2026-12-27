@@ -1915,10 +1915,9 @@ fn handle_text_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<c
                 };
                 state.jump_to(target);
             }
-            ui.input_mode = InputMode::Normal;
-            ui.filtered_indices.clear();
-            ui.cursor = 0;
-            ui.scroll_offset = 0;
+            // The cursor stays on the song played: at the top of the list, a
+            // second Enter played the first one.
+            cancel_field(ui);
         }
         (InputMode::Search(_), Edit::Changed) => rebuild_filter(ui, playlist),
         (InputMode::Search(_), Edit::Ignored) => match key.code {
@@ -3845,16 +3844,18 @@ fn finish_rescan(
     refilter_to(ui, playlist, keep);
     ui.scroll_offset = ui.scroll_offset.min(ui.cursor);
 
-    if playlist.is_empty() || (playlist.len() == 1 && total_removed > 0 && current_track_path.is_some()) {
-        ui.set_status("All files removed, finishing current track".to_string());
+    let said = if playlist.is_empty() || (playlist.len() == 1 && total_removed > 0 && current_track_path.is_some()) {
+        "All files removed, finishing current track".to_string()
     } else {
-        ui.set_status(match (news, had_error) {
+        match (news, had_error) {
             (None, false) => "No changes found".to_string(),
             (None, true) => "Rescan failed for some sources".to_string(),
             (Some(news), false) => news,
             (Some(news), true) => format!("{news}, rescan failed for some sources"),
-        });
-    }
+        }
+    };
+    // Queued: the sort's own message would replace a plain one at once.
+    ui.queue_notice(said, std::time::Duration::from_secs(2));
 }
 
 /// Opens a native folder-picker dialog on macOS via AppleScript.
@@ -8757,6 +8758,26 @@ mod ui_tests {
         assert_eq!(ui.active_status().as_deref(), Some("list not updated: home: no songs"));
     }
 
+    /// Played from a search, a song was left for the top of the list: a second
+    /// Enter played the first one.
+    #[test]
+    fn a_song_played_from_a_search_keeps_the_cursor() {
+        for (query, jump, cursor) in [("six", 2, 2), ("", 1, 1), ("zz", -1, 0)] {
+            let state = PlayerState::new();
+            let mut playlist = vec![p("/one.flac"), p("/two.flac"), p("/six.flac")];
+            let mut ui = test_ui(3);
+            ui.view_mode = ViewMode::Playlist;
+            ui.cursor = 1;
+            ui.input_mode = InputMode::Search(Default::default());
+            for ch in query.chars() {
+                handle_text_input(&state, &mut ui, &mut playlist, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            }
+            handle_text_input(&state, &mut ui, &mut playlist, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            assert_eq!((state.jump_to_track.load(Ordering::Relaxed), ui.cursor), (jump, cursor), "query {query:?}");
+            assert!(matches!(ui.input_mode, InputMode::Normal) && ui.filtered_indices.is_empty());
+        }
+    }
+
     /// `r` on a server's playlist dropped the second copy of a song, and moved
     /// the song playing to the first.
     #[test]
@@ -8908,6 +8929,16 @@ mod ui_tests {
         press(&state, &mut ui, &mut playlist, &[KeyCode::Char('r')]);
         assert_eq!(ui.active_status().as_deref(), Some("Rescanning…"));
         poll_rescan(&state, &mut ui, &mut playlist);
+        assert_eq!(ui.active_status().as_deref(), Some("No changes found"));
+        // The sort that follows says so too, and wiped the answer at once.
+        ui.scan_handle.take().unwrap().join().unwrap();
+        ui.scan_handle = Some(std::thread::spawn(|| {}));
+        while !ui.scan_handle.as_ref().is_some_and(|h| h.is_finished()) {
+            std::thread::yield_now();
+        }
+        ui.auto_sort_pending = true;
+        poll_auto_sort(&state, &mut ui, &mut playlist);
+        assert!(!ui.auto_sort_pending);
         assert_eq!(ui.active_status().as_deref(), Some("No changes found"));
     }
 

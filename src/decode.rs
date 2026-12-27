@@ -342,6 +342,36 @@ fn unstick(state: &Arc<PlayerState>) -> Arc<dyn Fn() -> bool + Send + Sync> {
     Arc::new(move || producer_should_unstick(&state) || state.skip_next.load(Ordering::Relaxed))
 }
 
+/// Lets a seek end a read that waits on the server: it is asked for
+/// somewhere else then, and the clock follows every press at once.
+#[derive(Default)]
+struct SeekBreak {
+    /// The producer is in the packet loop, whose top takes a seek. A track
+    /// still opening goes on: the seek can be meant for the one heard.
+    on: AtomicBool,
+    /// A read was ended so. Remembered, because `→` then `←` leave no seek to
+    /// tell it from a server that went away.
+    broke: AtomicBool,
+}
+
+impl SeekBreak {
+    /// `unstick`, and this.
+    fn cancel(self: &Arc<Self>, state: &Arc<PlayerState>) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let (this, state, unstick) = (Arc::clone(self), Arc::clone(state), unstick(state));
+        Arc::new(move || {
+            let seek = this.on.load(Ordering::Relaxed) && state.seek_request.load(Ordering::Relaxed) != 0;
+            if seek {
+                this.broke.store(true, Ordering::Relaxed);
+            }
+            seek || unstick()
+        })
+    }
+
+    fn broke(&self) -> bool {
+        self.broke.load(Ordering::Relaxed)
+    }
+}
+
 /// A server track's source that remembers a read the network failed (or a
 /// cancel ended): symphonia swallows one while it looks for the format, and
 /// calls the file one it does not know.
@@ -1370,7 +1400,8 @@ pub fn decode_playlist(
         // Where this track starts: where it is taken up again if its server
         // goes away before any of it is decoded.
         let opened_at = initial_seek.unwrap_or(0.0);
-        let (source, hint) = match crate::track::open_track(path, unstick(state), Arc::clone(&state.net_waiting)) {
+        let seek_break = Arc::new(SeekBreak::default());
+        let (source, hint) = match crate::track::open_track(path, seek_break.cancel(state), Arc::clone(&state.net_waiting)) {
             Ok(opened) => opened,
             // The server went away, not the song: hold here (see `lost`).
             Err(e) if crate::remote_reader::is_network_error(&e) => {
@@ -1861,11 +1892,15 @@ pub fn decode_playlist(
 
             // Handle seek. `initial_seek` is an absolute target carried in by a
             // reopen; relative requests made meanwhile stack on top of it.
+            // `broke`: one ended the read below. It counts even when the
+            // presses add up to nothing, the reader being between two packets.
+            seek_break.on.store(true, Ordering::Relaxed);
+            let broke = seek_break.broke.swap(false, Ordering::Relaxed);
             let rel = state.take_seek();
             // A seek while this track is queued but not heard is the heard
             // track's: reopen that at its target (past its end: the first
             // queued track from its start).
-            if rel != 0.0 && initial_seek.is_none() {
+            if (rel != 0.0 || broke) && initial_seek.is_none() {
                 if let Some(front) = state.pending_track() {
                     reopen = match audible_seek_target(state, rel) {
                         Some(t) => Some((audible_track(state, &last_track).unwrap_or(front), Some(t))),
@@ -1882,7 +1917,7 @@ pub fn decode_playlist(
                     reopened = true;
                     Some((t + rel).max(0.0))
                 }
-                None if rel != 0.0 => Some((state.time_secs() + rel).max(0.0)),
+                None if rel != 0.0 || broke => Some((state.time_secs() + rel).max(0.0)),
                 None => None,
             };
             if let Some(new_time) = seek_to {
@@ -1926,6 +1961,10 @@ pub fn decode_playlist(
                             _ => break, // no further link: past the end, below
                         }
                     }
+                    if seek_break.broke() {
+                        initial_seek = Some(new_time); // the next one goes on from it
+                        continue;
+                    }
                 }
                 let track_len = state.total_secs();
                 // Within a link found by the walk it is not past the end,
@@ -1955,6 +1994,15 @@ pub fn decode_playlist(
 
                 state.reset_consumer_counter.store(true, Ordering::Release);
                 await_consumer_drain(state);
+
+                // The clock moves now: the seek below can wait on a server.
+                let set_clock = |secs: f64| {
+                    state.samples_played.store((secs * output_rate as f64).round() as u64, Ordering::Relaxed);
+                    // Drawn now, not at the next idle frame (up to 250 ms later).
+                    state.note_remote_change();
+                };
+                set_clock(new_time);
+                net_failed.store(false, Ordering::Relaxed); // of this seek, below
 
                 // 0.6 replaced the infallible From<f64> with a checked
                 // constructor; an unrepresentable target just skips the seek.
@@ -2009,6 +2057,11 @@ pub fn decode_playlist(
                         }
                         links.start_secs
                     }
+                    // Another seek ended this one: it goes on from here.
+                    _ if seek_break.broke() => {
+                        initial_seek = Some(new_time);
+                        continue;
+                    }
                     // The server went away: held at the target (`lost`).
                     _ if net_failed.load(Ordering::Relaxed) => new_time,
                     // The seek failed after the ring was already drained: the
@@ -2022,11 +2075,7 @@ pub fn decode_playlist(
                     break;
                 }
                 decoded_end_secs = clock_at;
-                state
-                    .samples_played
-                    .store((clock_at * output_rate as f64).round() as u64, Ordering::Relaxed);
-                // Drawn now, not at the next idle frame (up to 250 ms later).
-                state.note_remote_change();
+                set_clock(clock_at);
             }
 
             // Throttle when buffer is full
@@ -2076,7 +2125,11 @@ pub fn decode_playlist(
 
             // Decode next packet. 0.6 signals end-of-stream with Ok(None)
             // rather than an error, so both arms end the track.
-            let packet = match format.next_packet() {
+            let next = format.next_packet();
+            if seek_break.broke() {
+                continue; // whatever symphonia made of it: the loop's top takes the seek
+            }
+            let packet = match next {
                 Ok(Some(p)) => p,
                 Ok(None) => break,  // end of stream
                 // A chained stream (concatenated Ogg files, many internet-radio
@@ -4527,11 +4580,12 @@ mod chain_tests {
     /// server down when asked to go on from there; `stall` makes song
     /// `id`'s bodies go silent at byte `bytes` (those asked from before it);
     /// `refuse` answers song `id` with Subsonic error `code`; `one_way` takes
-    /// no ranges.
+    /// no ranges; `mute` answers with a body that never comes.
     #[derive(Default)]
     struct ServerCtl {
         refuse: std::sync::Mutex<Option<(usize, i64)>>,
         one_way: std::sync::atomic::AtomicBool,
+        mute: std::sync::atomic::AtomicBool,
         down: std::sync::atomic::AtomicBool,
         cut: std::sync::Mutex<Option<(usize, usize)>>,
         stall: std::sync::Mutex<Option<(usize, usize)>>,
@@ -4560,6 +4614,10 @@ mod chain_tests {
                 None => Resp::ok(body.clone()),
             };
             resp.headers.push(("Accept-Ranges".into(), "bytes".into()));
+            if ctl.mute.load(Ordering::SeqCst) {
+                resp.stall_after = Some(0);
+                return resp;
+            }
             // Every body that reaches byte `bytes` stops there; asked to go
             // on from there, the server is gone.
             let cut = *ctl.cut.lock().unwrap();
@@ -4704,6 +4762,75 @@ mod chain_tests {
         assert!((state.time_secs() - at).abs() < 0.01, "the clock reads it too: {}", state.time_secs());
     }
 
+    /// With the server silent, the clock stood still at `→` until it was back:
+    /// the first press waited in the seek, the next ones behind it.
+    #[test]
+    fn every_seek_moves_the_clock_at_once_while_the_server_is_silent() {
+        let path = tmp_wav("silent_seeks");
+        let ramp: Vec<f32> = (0..44100 * 60).map(|i| i as f32 / (44100.0 * 120.0)).collect();
+        write_wav(&path, 44100, 2, WavFmt::F32, &interleave(&[ramp.clone(), ramp.clone()]));
+        let ctl = Arc::new(ServerCtl::default());
+        *ctl.stall.lock().unwrap() = Some((0, 8 * 44100 * 4));
+        let (_guard, _server, remote) = serve_songs_with(&[path], Arc::clone(&ctl));
+        let state = Arc::new(PlayerState::new());
+        state.rg_mode.store(RgMode::Off as u8, Ordering::Relaxed);
+        let (handle, mut consumer) = spawn_on_ring(&remote, &state, crate::state::ring_capacity(44100, 2));
+        until_waiting(&state, &mut consumer);
+        let clock_reaches = |consumer: &mut rtrb::Consumer<f32>, secs: f64| {
+            let t = Instant::now();
+            while (state.time_secs() - secs).abs() > 0.01 && t.elapsed() < Duration::from_secs(2) {
+                state.take_drain_request(|| while consumer.pop().is_ok() {});
+                thread::sleep(Duration::from_millis(5));
+            }
+            state.time_secs()
+        };
+        ctl.mute.store(true, Ordering::SeqCst);
+        // The first ends a read, the next two a seek.
+        let clocks = [(20, 20.0), (10, 30.0), (-5, 25.0)].map(|(by, to)| {
+            state.seek(by);
+            (clock_reaches(&mut consumer, to), to)
+        });
+        let held = state.server_lost_pending() || handle.is_finished();
+        // Back: the song goes on from exactly there.
+        ctl.mute.store(false, Ordering::SeqCst);
+        *ctl.stall.lock().unwrap() = None;
+        state.seek(10);
+        let last = clock_reaches(&mut consumer, 35.0);
+        let mut heard = Vec::new();
+        let t = Instant::now();
+        while heard.len() < 2000 && t.elapsed() < Duration::from_secs(10) {
+            state.take_drain_request(|| while consumer.pop().is_ok() {});
+            match consumer.pop() {
+                Ok(s) => heard.push(s),
+                Err(_) => thread::sleep(Duration::from_millis(1)),
+            }
+        }
+        state.quit();
+        handle.join().unwrap();
+        assert!(clocks.iter().all(|(at, to)| (at - to).abs() < 0.01), "clock, asked: {clocks:?}");
+        assert!(!held, "a key press is no lost server");
+        assert!((last - 35.0).abs() < 0.01, "clock {last}");
+        let first = ramp[35 * 44100];
+        assert!((heard[0] - first).abs() < 1e-6 && heard.len() == 2000, "{} samples from {} s", heard.len(), heard[0] * 120.0);
+    }
+
+    /// `→` then `←` while the read waits: ended for a seek of nothing, it is
+    /// neither a lost server nor a gap in the song.
+    #[test]
+    fn a_seek_taken_back_while_the_server_is_silent_loses_nothing() {
+        let state = Arc::new(PlayerState::new());
+        let brk = Arc::new(SeekBreak::default());
+        let cancel = brk.cancel(&state);
+        state.seek(10);
+        assert!(!cancel() && !brk.broke(), "a track still opening goes on");
+        brk.on.store(true, Ordering::Relaxed);
+        assert!(cancel());
+        state.seek(-10);
+        assert!(!cancel() && brk.broke(), "the ended read is remembered");
+        state.quit();
+        assert!(cancel(), "and every other reason still counts");
+    }
+
     #[test]
     fn a_jellyfin_flac_plays_bit_identical_to_the_file() {
         let path = fixture("hires_24_96.flac");
@@ -4712,7 +4839,9 @@ mod chain_tests {
         crate::catalog::client(crate::track::ServerId(0)).unwrap().ping().unwrap();
         let (remote, _) = run_tracks_state(&tracks, 96_000, RgMode::Off, 0, false, None);
         assert!(remote.len() == local.len() && remote.iter().zip(&local).all(|(a, b)| a.to_bits() == b.to_bits()), "not the file's samples");
-        assert!(ctl.seen.lock().unwrap().iter().any(|r| r.path == "/Audio/0/stream" && r.query["static"] == "true"));
+        let seen = ctl.seen.lock().unwrap();
+        let asked = seen.iter().find(|r| r.path == "/Audio/0/stream").unwrap();
+        assert!(asked.query.len() == 1 && asked.query["static"] == "true", "no token in the address, which servers log");
     }
 
     #[test]

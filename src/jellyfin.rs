@@ -2,11 +2,12 @@
 //! URLs a song streams and its cover from, play counts and lyrics. Blocking
 //! `ureq` through the shared agent, on worker threads.
 //!
-//! Requests carry a token in their header, a stream's URL carries it itself:
-//! neither is ever logged or shown. An error names the server's base URL only.
+//! Requests carry a token in their header, never in the URL, which servers and
+//! proxies log. It is never logged or shown. An error names the server's base URL only.
 
 use crate::config::{ServerConfig, ServerKind};
 use crate::cover::urlencoded;
+use crate::remote_reader::Stream;
 use crate::server::{shown_url, ServerError, Song, BODY_LIMIT};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -140,11 +141,8 @@ impl Client {
         good(self.ask(method, path, body, token.as_deref(), 10)?)
     }
 
-    /// One request: the answer's status and text. A server that cannot be
-    /// reached, or has trouble of its own (5xx: still starting), is an error.
-    fn ask(&self, method: &str, path: &str, body: Option<&serde_json::Value>, token: Option<&str>, redirects: u32) -> Result<(u16, String), ServerError> {
-        let unreachable = || ServerError::Unreachable(shown_url(&self.0.base));
-        let url = format!("{}{path}", self.0.base);
+    /// The `Authorization` header.
+    fn auth(&self, token: Option<&str>) -> String {
         let mut auth = format!(
             r#"MediaBrowser Client="Keet", Device="Keet", DeviceId="{}", Version="{}""#,
             locked(&self.0.sign_in).device,
@@ -153,6 +151,15 @@ impl Client {
         if let Some(t) = token {
             auth.push_str(&format!(r#", Token="{t}""#));
         }
+        auth
+    }
+
+    /// One request: the answer's status and text. A server that cannot be
+    /// reached, or has trouble of its own (5xx: still starting), is an error.
+    fn ask(&self, method: &str, path: &str, body: Option<&serde_json::Value>, token: Option<&str>, redirects: u32) -> Result<(u16, String), ServerError> {
+        let unreachable = || ServerError::Unreachable(shown_url(&self.0.base));
+        let url = format!("{}{path}", self.0.base);
+        let auth = self.auth(token);
         let agent = crate::lyrics::http_agent();
         // The two kinds of request are two types in ureq.
         macro_rules! with_config {
@@ -335,25 +342,28 @@ impl Client {
 impl Client {
     /// The song's own file, never a transcode. Never waits for the network:
     /// without a sign-in yet it has no token (12.4 sends the file even so, and
-    /// a server that refuses it gets `fresh_stream_url`).
-    pub fn stream_url(&self, id: &str) -> String {
-        self.stream(id, locked(&self.0.sign_in).token.as_deref())
+    /// a server that refuses it gets `fresh_stream`).
+    pub fn stream(&self, id: &str) -> Stream {
+        let token = locked(&self.0.sign_in).token.clone();
+        self.stream_with(id, token.as_deref())
     }
 
-    /// The stream's URL after the server refused the sign-in in `refused`:
-    /// None when there is no other to be had.
-    pub fn fresh_stream_url(&self, id: &str, refused: &str) -> Option<String> {
+    /// The stream after the server refused the sign-in in `refused`: None when
+    /// there is no other to be had.
+    pub fn fresh_stream(&self, id: &str, refused: &Stream) -> Option<Stream> {
         let token = locked(&self.0.sign_in).token.clone();
-        let now = self.stream(id, token.as_deref());
-        if now != refused {
+        let now = self.stream_with(id, token.as_deref());
+        if now != *refused {
             return Some(now);
         }
-        self.renew(token.as_deref()).ok().map(|t| self.stream(id, Some(&t)))
+        self.renew(token.as_deref()).ok().map(|t| self.stream_with(id, Some(&t)))
     }
 
-    fn stream(&self, id: &str, token: Option<&str>) -> String {
-        let key = token.map(|t| format!("&ApiKey={}", urlencoded(t))).unwrap_or_default();
-        format!("{}/Audio/{}/stream?static=true{key}", self.0.base, urlencoded(id))
+    fn stream_with(&self, id: &str, token: Option<&str>) -> Stream {
+        Stream {
+            url: format!("{}/Audio/{}/stream?static=true", self.0.base, urlencoded(id)),
+            auth: token.map(|t| self.auth(Some(t))),
+        }
     }
 
     pub fn cover_url(&self, cover_id: &str, size: u32) -> String {
@@ -650,7 +660,7 @@ mod tests {
             let asked = || ctl.seen.lock().unwrap().iter().filter(|r| r.path == "/Users/AuthenticateByName").count() - 1;
             c.scrobble("s1", false);
             c.scrobble("s1", true);
-            assert!(c.lyrics("s1").is_err() && c.fresh_stream_url("s1", &c.stream_url("s1")).is_none());
+            assert!(c.lyrics("s1").is_err() && c.fresh_stream("s1", &c.stream("s1")).is_none());
             let _ = c.ping(); // a held song asking whether its server is there
             assert_eq!(asked(), 1, "{refusal}: by itself");
             crate::catalog::set_servers(vec![crate::server::Client::Jellyfin(c.clone())]);
@@ -845,9 +855,12 @@ mod tests {
     fn the_addresses_name_the_song() {
         let (_, fake) = fake();
         let c = Client::at(&config(&fake.url()), None);
-        assert_eq!(c.stream_url("s1"), format!("{}/Audio/s1/stream?static=true", fake.url()));
+        let url = format!("{}/Audio/s1/stream?static=true", fake.url());
+        assert_eq!(c.stream("s1"), Stream { url: url.clone(), auth: None });
         c.ping().unwrap();
-        assert_eq!(c.stream_url("s1"), format!("{}/Audio/s1/stream?static=true&ApiKey=t1", fake.url()));
+        let signed_in = c.stream("s1");
+        assert_eq!(signed_in.url, url, "the token stays out of it");
+        assert!(signed_in.auth.unwrap().ends_with(r#", Token="t1""#));
         assert_eq!(c.cover_url("al1", 600), format!("{}/Items/al1/Images/Primary?maxWidth=600", fake.url()));
     }
 
@@ -856,14 +869,14 @@ mod tests {
         let (ctl, fake) = fake();
         let c = Client::at(&config(&fake.url()), None);
         c.ping().unwrap();
-        let old = c.stream_url("s1");
+        let old = c.stream("s1");
         ctl.tokens.lock().unwrap().clear();
-        let new = c.fresh_stream_url("s1", &old).unwrap();
-        assert!(new.ends_with("ApiKey=t2"));
-        assert_eq!(c.fresh_stream_url("s1", &old), Some(new));
+        let new = c.fresh_stream("s1", &old).unwrap();
+        assert!(new.auth.as_ref().unwrap().ends_with(r#", Token="t2""#));
+        assert_eq!(c.fresh_stream("s1", &old), Some(new));
         assert_eq!(ctl.sign_ins.load(SeqCst), 2);
         *ctl.sign_in_answer.lock().unwrap() = Some(Resp::status(503));
-        assert_eq!(c.fresh_stream_url("s1", &c.stream_url("s1")), None);
+        assert_eq!(c.fresh_stream("s1", &c.stream("s1")), None);
     }
 
     /// The producer asks for it, and main joins the producer.
@@ -876,7 +889,7 @@ mod tests {
         let ping = std::thread::spawn(move || asking.ping());
         std::thread::sleep(Duration::from_millis(200));
         let t = std::time::Instant::now();
-        assert!(c.stream_url("s1").ends_with("static=true"));
+        assert_eq!(c.stream("s1").auth, None);
         assert!(t.elapsed() < Duration::from_millis(50) && !ping.is_finished());
     }
 
