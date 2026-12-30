@@ -5064,15 +5064,17 @@ mod chain_tests {
             let mut buffering = crate::player::Buffering::default();
             let from = Instant::now();
             assert!(buffering.update(0.0, true, false, from), "the server was slow");
-            let mut secs = 0.0;
-            while buffering.update(secs, state.net_waiting.load(Ordering::Relaxed), state.ring_fed.load(Ordering::Relaxed), Instant::now()) {
+            let queued = || consumer.slots() as f64 / (44100 * 2) as f64;
+            // Its clock stands still, so only the producer's word ends it, not
+            // `BUFFER_DONE_AFTER` (nor a slow machine).
+            while buffering.update(queued(), state.net_waiting.load(Ordering::Relaxed), state.ring_fed.load(Ordering::Relaxed), from) {
+                assert!(from.elapsed() < Duration::from_secs(10), "{what}: held with {:.2} s queued", queued());
                 thread::sleep(Duration::from_millis(1));
-                secs = consumer.slots() as f64 / (44100 * 2) as f64;
             }
-            let took = from.elapsed();
+            // Read now: the level the loop saw is from before that word.
+            let secs = queued();
             state.quit();
             handle.join().unwrap();
-            assert!(took < Duration::from_millis(400), "{what}: held {took:?} with {secs:.2} s queued");
             assert!(secs >= 0.5, "{what}: started with only {secs:.2} s");
         }
     }
