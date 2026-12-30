@@ -490,6 +490,7 @@ pub fn run(
             let area = f.area();
             let lines = frame(t, area.width as usize, area.height as usize, &view);
             tui::draw_lines(f.buffer_mut(), area, &lines);
+            tui::paint_ground(f.buffer_mut(), palette);
         });
         crate::term::out!("\x1B[?2026l");
         crate::term::flush();

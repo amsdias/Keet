@@ -25,6 +25,9 @@ use crate::ui::Ctx;
 /// Rows of the transport unit: its borders and five inside (the big clock
 /// and the display window, both boxed).
 const TRANSPORT_H: u16 = 7;
+/// The units' frames, darker than any text, so they stay behind it; also the
+/// unlit rail of the progress bar.
+pub(crate) const FRAME: Style = Style::new().fg(Color::Rgb(122, 94, 58));
 /// Rows of the meter unit: its borders and five inside.
 const METER_H: u16 = 7;
 /// The EQ unit's rows besides its sliders: its borders, the three label
@@ -57,6 +60,9 @@ const EQ_MAX_SLIDERS: u16 = 9;
 pub struct Stack {
     pub transport: Rect,
     pub meters: Rect,
+    /// The signal lamps in a box of their own: the window is too narrow for
+    /// them in the meter unit and too short for the EQ, and has the rows.
+    pub signal: Option<Rect>,
     /// The EQ unit, when there are the rows for it.
     pub eq: Option<Rect>,
     /// The key bar (or the status line), right under the last unit.
@@ -83,11 +89,13 @@ pub fn stack(area: Rect, need: u16) -> Stack {
         let h = EQ_FIXED + crate::eq_ui::slider_rows(sliders as usize) as u16;
         tui::rows(area, below as usize, h as usize)
     });
-    let keys = tui::rows(area, (below + eq.map_or(0, |r| r.height)) as usize, 1);
+    let signal = (eq.is_none() && !signal_shown(area.width) && spare >= METER_H + need)
+        .then(|| tui::rows(area, below as usize, METER_H as usize));
+    let keys = tui::rows(area, (below + eq.or(signal).map_or(0, |r| r.height)) as usize, 1);
     let top = keys.y + 1;
     let rows = area.bottom().saturating_sub(top);
     let dock = (need > 0 && rows >= need).then_some(Rect { x: area.x, y: top, width: area.width, height: rows });
-    Stack { transport, meters, eq, keys, dock }
+    Stack { transport, meters, signal, eq, keys, dock }
 }
 
 /// The rows a docked panel needs under the key bar: the library showing
@@ -177,6 +185,12 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
     let s = stack(area, dock_need(&sharing(&cx.ui.docked, &cx.ui.panel_recent), area.width));
     draw_transport(f, cx, s.transport, p);
     draw_meters(f, cx, s.meters, p);
+    if let Some(r) = s.signal {
+        let block = Block::bordered().border_style(FRAME).title_top(border_title("─", FRAME, "SIGNAL", p.fg));
+        let inner = block.inner(r);
+        f.render_widget(block, r);
+        draw_signal(f, cx, inner, p);
+    }
     cx.ui.eq_in_stack = s.eq.is_some();
     if let Some(eq) = s.eq {
         draw_eq(f, cx, eq, p);
@@ -215,7 +229,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     // PAUSE's width, so SHUF and RPT stay where they are.
     let play_label = if state.is_paused() { "‖ PAUSE" } else { "▶ PLAY " };
     let mut head = LineBuf::new();
-    head.styled("═", p.fg).reset().push(' ').styled("K E E T", p.accent.patch(p.bold)).reset().push_str("  ").styled("│", p.dim).reset().push_str("  ");
+    head.styled("═", FRAME).reset().push(' ').styled("K E E T", p.accent.patch(p.bold)).reset().push_str("  ").styled("│", p.dim).reset().push_str("  ");
     let head = head.into_line();
     // Spelled out, like RPT-OFF/ALL/ONE: brightness alone is colour alone.
     let modes = [
@@ -228,7 +242,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let sep = sep.into_line();
     let mut right = LineBuf::new();
     right.push(' ').styled("TRACK", p.dim).reset().push(' ').styled(&format!("{track_n:02}"), p.fg).reset().push(' ');
-    right.styled(&format!("/ {track_total}"), p.dim).reset().push(' ').styled("═", p.fg);
+    right.styled(&format!("/ {track_total}"), p.dim).reset().push(' ').styled("═", FRAME);
     let right = right.into_line();
     // Narrow window: the track counter goes first, then the modes, whole,
     // from the end (`fit_segments`: cut, `SHUF-O` and a `·` dangled).
@@ -240,7 +254,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
         left.spans.push(ratatui::text::Span::raw(" "));
         tui::truncate(left, width)
     };
-    let mut block = Block::bordered().border_type(BorderType::Double).border_style(p.fg);
+    let mut block = Block::bordered().border_type(BorderType::Double).border_style(FRAME);
     let whole = fit(usize::MAX);
     if whole.cols() + 2 + right.cols() <= room {
         block = block.title_top(right.right_aligned());
@@ -263,7 +277,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let small_w = tui::width(&cur) as u16 + 2;
     let (clock_w, big) = if inner.width >= big_w + 4 + 1 + DISPLAY_MIN_W + 2 { (big_w + 4, Some(big)) } else { (small_w + 2, None) };
     let clock = Rect { x: inner.x + 1, width: clock_w, ..inner }.intersection(inner);
-    let clock_block = Block::bordered().border_style(p.fg);
+    let clock_block = Block::bordered().border_style(FRAME);
     let clock_in = clock_block.inner(clock);
     f.render_widget(clock_block, clock);
     match big {
@@ -282,11 +296,18 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let format = format_text(state);
     let verdict = crate::signal::verdict(&crate::signal::PathInputs::from_state(state, cx.fx_name, cx.cf_name));
     let text_w = (window.width as usize).saturating_sub(4);
-    let mut block = Block::bordered().border_style(p.fg);
+    let mut block = Block::bordered().border_style(FRAME);
+    // The output device at the left of it, in what the verdict leaves.
+    let mut room = text_w;
     if let Some((ok, text)) = crate::signal::fitted(&verdict, "  ·  ", text_w.saturating_sub(2)) {
+        room = room.saturating_sub(tui::width(&text) + 3);
         let mut l = LineBuf::new();
         l.push(' ').styled(&text.to_uppercase(), if ok { p.good } else { p.warn }).reset().push(' ');
         block = block.title_bottom(l.into_line().right_aligned());
+    }
+    if !cx.ui.device_name.is_empty() && room >= 12 {
+        let device = crate::ansi::truncate_plain(&cx.ui.device_name.to_uppercase(), room - 2);
+        block = block.title_bottom(border_title("─", FRAME, &device, p.dim));
     }
     let shown = block.inner(window);
     f.render_widget(block, window);
@@ -407,8 +428,9 @@ fn meter_layout(w: u16) -> MeterLayout {
     }
 }
 
-/// A divider down a unit's inside at column `x`, joined to its borders.
-fn divider(f: &mut Frame, r: Rect, x: u16, p: &Palette) {
+/// A divider down a unit's inside at column `x`, joined to its borders and
+/// in their style.
+fn divider(f: &mut Frame, r: Rect, x: u16, border: Style) {
     let buf = f.buffer_mut();
     for y in r.y..r.bottom() {
         let glyph = if y == r.y {
@@ -419,7 +441,7 @@ fn divider(f: &mut Frame, r: Rect, x: u16, p: &Palette) {
             "│"
         };
         if let Some(c) = buf.cell_mut((x, y)) {
-            c.set_symbol(glyph).set_style(p.fg);
+            c.set_symbol(glyph).set_style(border);
         }
     }
 }
@@ -432,16 +454,16 @@ pub(crate) fn border_title(rule: &str, rule_style: Style, name: &str, style: Sty
 }
 
 /// A section's name in the top border of the unit `r`, from column `x`.
-fn section_title(f: &mut Frame, r: Rect, x: u16, name: &str, p: &Palette) {
+fn section_title(f: &mut Frame, r: Rect, x: u16, name: &str, border: Style, p: &Palette) {
     let row = Rect { x, y: r.y, width: r.right().saturating_sub(x + 1), height: 1 }.intersection(r);
-    tui::draw_lines(f.buffer_mut(), row, &[border_title("─", p.fg, name, p.dim)]);
+    tui::draw_lines(f.buffer_mut(), row, &[border_title("─", border, name, p.fg)]);
 }
 
 /// The meter unit: the peak meter (L, the dB scale, R, the clip lamp), the
 /// signal lamps and the volume gauge.
 fn draw_meters(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let state = cx.state;
-    let block = Block::bordered().border_style(p.fg).title_top(border_title("─", p.fg, "PEAK METER", p.dim));
+    let block = Block::bordered().border_style(FRAME).title_top(border_title("─", FRAME, "PEAK METER", p.fg));
     let inner = block.inner(r);
     f.render_widget(block, r);
     if inner.is_empty() {
@@ -484,31 +506,38 @@ fn draw_meters(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
 
     let mut x = inner.x + m.vu_w;
     if m.signal_w > 0 {
-        divider(f, r, x, p);
-        section_title(f, r, x + 1, "SIGNAL", p);
-        let buf = state.buffer_level.load(Ordering::Relaxed);
-        let ring_cap = state.ring_capacity.load(Ordering::Relaxed).max(1);
-        cx.stats.update_buf(buf as f32 / ring_cap as f32 * 100.0);
-        let (text_w, spectrum_w) = signal_split(m.signal_w);
-        let lines = signal_lines(cx, cx.stats.smoothed_buf_pct as u32, text_w as usize, p);
-        let area = Rect { x: x + 2, width: text_w, ..inner }.intersection(inner);
-        tui::draw_lines(f.buffer_mut(), area, &lines);
-        if spectrum_w > 0 {
-            let (l, r) = (state.get_spectrum(), state.get_spectrum_r());
-            let mono: [f32; crate::state::SPECTRUM_BANDS] = std::array::from_fn(|i| (l[i] + r[i]) / 2.0);
-            let (w, h) = (spectrum_w as usize, inner.height as usize);
-            let lines = if dots { spectrum_dots(&mono, &state.get_dots(), w, h, p) } else { spectrum_lines(&mono, &state.get_dots(), w, h, p) };
-            let area = Rect { x: x + 2 + text_w + 2, width: spectrum_w, ..inner }.intersection(inner);
-            tui::draw_lines(f.buffer_mut(), area, &lines);
-        }
+        divider(f, r, x, FRAME);
+        section_title(f, r, x + 1, "SIGNAL", FRAME, p);
+        draw_signal(f, cx, Rect { x: x + 1, width: m.signal_w, ..inner }.intersection(inner), p);
         x += 1 + m.signal_w;
     }
     if m.vol_w > 0 {
-        divider(f, r, x, p);
-        section_title(f, r, x + 1, "VOL", p);
+        divider(f, r, x, FRAME);
+        section_title(f, r, x + 1, "VOL", FRAME, p);
         let vol = state.volume.load(Ordering::Relaxed);
         let lines = if dots { volume_dots(vol, inner.height as usize, m.vol_w as usize, p) } else { volume_gauge(vol, inner.height as usize, m.vol_w as usize, p) };
         let area = Rect { x: x + 1, width: m.vol_w, ..inner }.intersection(inner);
+        tui::draw_lines(f.buffer_mut(), area, &lines);
+    }
+}
+
+/// The signal section inside `at`: the lamps, and the spectrum beside them.
+fn draw_signal(f: &mut Frame, cx: &mut Ctx, at: Rect, p: &Palette) {
+    let state = cx.state;
+    let buf = state.buffer_level.load(Ordering::Relaxed);
+    let ring_cap = state.ring_capacity.load(Ordering::Relaxed).max(1);
+    cx.stats.update_buf(buf as f32 / ring_cap as f32 * 100.0);
+    let (text_w, spectrum_w) = signal_split(at.width);
+    let lines = signal_lines(cx, cx.stats.smoothed_buf_pct as u32, text_w as usize, p);
+    let area = Rect { x: at.x + 1, width: text_w, ..at }.intersection(at);
+    tui::draw_lines(f.buffer_mut(), area, &lines);
+    if spectrum_w > 0 {
+        let (l, r) = (state.get_spectrum(), state.get_spectrum_r());
+        let mono: [f32; crate::state::SPECTRUM_BANDS] = std::array::from_fn(|i| (l[i] + r[i]) / 2.0);
+        let (w, h) = (spectrum_w as usize, at.height as usize);
+        let dots = state.viz_style() == crate::state::VizStyle::Dots;
+        let lines = if dots { spectrum_dots(&mono, &state.get_dots(), w, h, p) } else { spectrum_lines(&mono, &state.get_dots(), w, h, p) };
+        let area = Rect { x: at.x + 1 + text_w + 2, width: spectrum_w, ..at }.intersection(at);
         tui::draw_lines(f.buffer_mut(), area, &lines);
     }
 }
@@ -1135,7 +1164,7 @@ fn draw_eq(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let editing = cx.ui.focus == ViewMode::Eq || (cx.ui.focus.is_over() && cx.ui.help_return == ViewMode::Eq);
     let focused = editing && crate::ui::eq_returns_to_stack(cx.ui);
     let name = if state.is_eq_custom() { "CUSTOM".to_string() } else { cx.eq_preset.name.to_uppercase() };
-    let (border, title) = if focused { (p.accent, p.accent.patch(p.bold)) } else { (p.fg, p.dim) };
+    let (border, title) = if focused { (p.accent, p.accent.patch(p.bold)) } else { (FRAME, p.fg) };
     let mut block = Block::bordered().border_style(border).title_top(border_title("─", border, &format!("GRAPHIC EQUALIZER · {name}"), title));
     // A window too narrow for the SIGNAL section shows FX, crossfeed,
     // ReplayGain and balance nowhere else: in the bottom border.
@@ -1161,8 +1190,8 @@ fn draw_eq(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let faders = Rect { width: inner.width - if list_w > 0 { list_w + 2 } else { 0 }, ..inner };
     if list_w > 0 {
         let x = faders.right() + 1;
-        divider(f, r, x, p);
-        section_title(f, r, x + 1, "PRESETS", p);
+        divider(f, r, x, border);
+        section_title(f, r, x + 1, "PRESETS", border, p);
         let current = (!state.is_eq_custom()).then(|| state.eq_index());
         let list = Rect { x: x + 1, width: list_w, ..inner }.intersection(inner);
         let (first, lines) = preset_list(&cx.ui.eq_preset_names, current, list.width as usize, list.height as usize, p);
@@ -1185,7 +1214,7 @@ fn draw_eq(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     };
     let pre_db = state.eq_preamp_db();
     let headroom = cx.ui.headroom_cache.get(&bands, pre_db, rate);
-    lines.push(crate::eq_ui::headroom_line(&headroom, pre_db, focused, p));
+    lines.push(crate::eq_ui::headroom_line(&headroom, pre_db, focused, p, area.width as usize));
     let mut keys = eq_keys(p, focused, area.width as usize);
     light_pressed(&mut keys, cx.ui, ViewMode::Eq);
     lines.push(keys.line.clone());
@@ -1291,20 +1320,11 @@ fn repeat_short(mode: crate::state::RepeatMode) -> &'static str {
 
 fn render_db_scale(meter_w: usize, p: &Palette) -> Line<'static> {
     // The label and the block it starts at (`meter_frac`); the unit comes first.
-    let labels: &[(&str, usize, bool /*red*/)] = &[
-        ("dB", 0, false),
-        ("-30", 2, false),
-        ("-20", 4, false),
-        ("-12", 6, false),
-        ("-6", 8, false),
-        ("-3", 10, false),
-        ("0", 12, false),
-        ("+4", 14, true),
-    ];
+    let labels = [("dB", 0), ("-30", 2), ("-20", 4), ("-12", 6), ("-6", 8), ("-3", 10), ("0", 12), ("+4", 14)];
     let (blocks, block_w) = meter_blocks(meter_w);
     let mut out = LineBuf::new();
     let mut placed: usize = 0;
-    for (i, (label, frac, red)) in labels.iter().enumerate() {
+    for (i, (label, frac)) in labels.iter().enumerate() {
         let target = frac * blocks / METER_BLOCKS * block_w;
         let lw = tui::width(label);
         // For first label, place at column 0; for last, anchor flush to meter_w end.
@@ -1321,7 +1341,7 @@ fn render_db_scale(meter_w: usize, p: &Palette) -> Line<'static> {
             out.reset().spaces(col - placed);
             placed = col;
         }
-        out.styled(label, if *red { p.danger } else { p.dim });
+        out.styled(label, p.dim);
         placed += lw;
     }
     out.into_line()
@@ -1333,14 +1353,16 @@ fn hifi_marquee_keys(p: &Palette, term_w: usize) -> crate::hints::Bar {
     // while Hi-Fi is active (see the key handler in ui.rs); the panel is fed
     // whatever the setting (`state.shown_viz`).
     const KEYS: &[(&str, &str)] = &[
-        ("␣",   "PLAY"),
+        ("␣",   "PLAY/PAUSE"),
+        ("?",   "KEYS"),
         ("←→",  "SEEK"),
         ("↑↓",  "TRACK"),
         ("+/−", "VOL"),
+        ("q",   "QUIT"),
         ("e",   "EQ"),
         ("x",   "FX"),
         ("c",   "XFEED"),
-        ("l",   "LIB"),
+        ("l",   "PLAYLIST"),
         ("y",   "LYRICS"),
         ("t",   "THEME"),
         ("b",   "STYLE"),
@@ -1348,9 +1370,6 @@ fn hifi_marquee_keys(p: &Palette, term_w: usize) -> crate::hints::Bar {
     // As many keys as the window holds: a key cut in half reads as noise.
     crate::hints::indent(crate::hints::bar(KEYS, &crate::ui::key_look(crate::theme::ThemeKind::HiFi, p), term_w.saturating_sub(2)), 2)
 }
-
-/// The dim amber of the progress rail.
-const RAIL: Color = Color::Rgb(122, 94, 58);
 
 /// The progress bar: lit braille cells meeting a rail of unlit (dim) ones,
 /// the cell being filled lit one dot column at a time — half a cell a step.
@@ -1370,7 +1389,7 @@ fn render_solid_bar(progress: f64, width: usize, p: &Palette) -> Line<'static> {
     }
     // Without colour, unlit dots would read as lit: a dotted line.
     let rail = if crate::term::no_color() { '⠤' } else { '⣿' };
-    s.style(Style::new().fg(RAIL)).push_str(&rail.to_string().repeat(width - full - usize::from(half)));
+    s.style(FRAME).push_str(&rail.to_string().repeat(width - full - usize::from(half)));
     s.into_line()
 }
 
@@ -1407,7 +1426,7 @@ mod hifi_tests {
         }
         // The rail: dim dots, every cell not lit.
         let bar = render_solid_bar(0.53, 20, p);
-        let rail: String = bar.spans.iter().filter(|s| s.style.fg == Some(RAIL)).map(|s| s.content.as_ref()).collect();
+        let rail: String = bar.spans.iter().filter(|s| s.style == FRAME).map(|s| s.content.as_ref()).collect();
         assert_eq!(rail, "⣿".repeat(9));
     }
 
@@ -1485,7 +1504,7 @@ mod hifi_tests {
         let bar = tui::plain(&hifi_marquee_keys(p, 200).line);
         assert!(!bar.contains("VIZ"), "Hi-Fi key bar still offers VIZ: {bar:?}");
         // The controls it does have must survive.
-        for expected in ["PLAY", "SEEK", "TRACK", "VOL", "EQ", "FX", "LIB", "LYRICS", "THEME"] {
+        for expected in ["PLAY/PAUSE", "KEYS", "SEEK", "TRACK", "VOL", "QUIT", "EQ", "FX", "PLAYLIST", "LYRICS", "THEME"] {
             assert!(bar.contains(expected), "key bar lost {expected}: {bar:?}");
         }
     }
@@ -1583,7 +1602,9 @@ mod hifi_tests {
         }
         // Between labels, linear in dB.
         assert!((meter_frac(-9.0) * 14.0 - 7.0).abs() < 1e-4);
-        let scale = tui::plain(&render_db_scale(42, palette(ThemeKind::HiFi)));
+        let scale = render_db_scale(42, palette(ThemeKind::HiFi));
+        assert!(scale.spans.iter().all(|s| s.style.fg != palette(ThemeKind::HiFi).danger.fg), "red is for a level that is there");
+        let scale = tui::plain(&scale);
         assert!(scale.starts_with("dB"), "{scale}");
         for (label, col) in [("-30 ", 6), ("-6 ", 24), (" 0 ", 35), ("+4", 40)] {
             assert_eq!(scale.find(label), Some(col), "{scale}");

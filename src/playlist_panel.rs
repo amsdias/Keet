@@ -26,9 +26,8 @@ pub fn title(kind: ThemeKind, ui: &UiState, tracks: usize) -> String {
     // The rows' format (one copy of it: `ui::format_time`).
     let total = crate::ui::format_time(ui.metadata_cache.total_duration());
     match kind {
-        ThemeKind::Classic => format!("Playlist · {tracks} tracks · {total}"),
-        ThemeKind::Minimal => format!("Library · {tracks} tracks · {total}"),
-        ThemeKind::HiFi => format!("LIBRARY · {tracks} TRK · {total}"),
+        ThemeKind::HiFi => format!("PLAYLIST · {tracks} TRK · {total}"),
+        _ => format!("Playlist · {tracks} tracks · {total}"),
     }
 }
 
@@ -190,10 +189,10 @@ fn flat_pane(f: &mut Frame, cx: &mut Ctx, kind: ThemeKind, p: &Palette, area: Re
         let mut l = LineBuf::new();
         l.push_str("  ").styled(marker, mark_style).reset().push_str("  ").styled(&format!("{:0>num_w$}", idx + 1), if playing { p.accent } else { p.dim });
         l.reset().push_str("  ");
-        // Minimal follows the title with its artist, dim.
+        // The artist follows the title, dim (HiFi has a column for it).
         let mut t = LineBuf::new();
         t.styled(&title, row_style);
-        if kind == ThemeKind::Minimal && !artist.is_empty() {
+        if !hifi && !artist.is_empty() {
             t.reset().push_str("  ").styled(&artist, p.dim);
         }
         l.append(tui::pad(tui::truncate_ellipsis(t.into_line(), title_w.saturating_sub(1)), title_w));

@@ -58,33 +58,32 @@ pub fn band_readout(selected: usize, b: &BandSettings, p: &Palette) -> Line<'sta
 /// The headroom row: the curve's highest boost against the preamp, whether
 /// loud tracks will reach the limiter, and the key that fixes it.
 /// `with_key`: offer the `a` key (only where it works: the EQ has the keys).
-pub fn headroom_line(h: &crate::eq::Headroom, preamp_db: f32, with_key: bool, p: &Palette) -> Line<'static> {
-    let mut line = LineBuf::new();
-    let sep = |line: &mut LineBuf| {
-        line.reset().push_str("  ").styled("·", p.rule).reset().push_str("  ");
-    };
-    line.push_str("  ").styled("HEADROOM", p.dim).reset().push_str("  ");
-    if h.max_boost_db < 0.05 {
-        line.styled("no boost", p.fg);
-    } else {
-        line.styled(&format!("max boost {:+.1} dB", h.max_boost_db), p.fg)
-            .reset()
-            .push(' ')
-            .styled(&format!("@ {}", freq_with_unit(h.at_hz)), p.dim);
-    }
-    sep(&mut line);
-    line.styled(&format!("preamp {:+.1} dB", preamp_db), p.fg);
+/// What matters most first: whole items are dropped from the end to fit `w`.
+pub fn headroom_line(h: &crate::eq::Headroom, preamp_db: f32, with_key: bool, p: &Palette, w: usize) -> Line<'static> {
+    let mut state = LineBuf::new();
     if h.over_db >= 0.05 {
-        sep(&mut line);
-        line.styled(&format!("▲ {:.1} dB over", h.over_db), p.warn);
+        state.styled(&format!("▲ {:.1} dB over", h.over_db), p.warn);
     } else if h.max_boost_db >= 0.05 {
-        sep(&mut line);
-        line.styled("✓ covered", p.good);
+        state.styled("✓ covered", p.good);
+    } else {
+        state.styled("no boost", p.fg);
     }
-    if let Some(s) = h.suggested_preamp.filter(|_| with_key) {
-        sep(&mut line);
-        line.styled("[a]", p.accent).reset().push(' ').styled(&format!("set preamp {:+.1} dB", s), p.dim);
+    if with_key && h.suggested_preamp.is_some() {
+        state.reset().push_str("  ").styled("[a]", p.accent).reset().push(' ').styled("fix", p.dim);
     }
+    let mut items = vec![state.into_line()];
+    if h.max_boost_db >= 0.05 {
+        let mut l = LineBuf::new();
+        l.styled(&format!("max boost {:+.1} dB", h.max_boost_db), p.fg).reset().push(' ').styled(&format!("@ {}", freq_with_unit(h.at_hz)), p.dim);
+        items.push(l.into_line());
+    }
+    items.push(crate::tui::line(format!("preamp {preamp_db:+.1} dB"), p.fg));
+    let mut sep = LineBuf::new();
+    sep.push_str("  ").styled("·", p.rule).reset().push_str("  ");
+    let mut line = LineBuf::new();
+    line.push_str("  ").styled("HEADROOM", p.dim).reset().push_str("  ");
+    let room = w.saturating_sub(line.width());
+    line.append(crate::tui::fit_segments(&items, &sep.into_line(), room));
     line.into_line()
 }
 
@@ -123,7 +122,6 @@ pub fn eq_body(
         (t * (slider_h - 1) as f32).round().clamp(0.0, (slider_h - 1) as f32) as usize
     };
     let mut out = Vec::with_capacity(slider_h + 3);
-    let rail = faders != Faders::Lines;
     // Dots: four a row, the last unused so 0 dB is a dot row of its own.
     let travel = (4 * slider_h).saturating_sub(2);
     let dot_of = |g: f32| -> usize {
@@ -133,7 +131,6 @@ pub fn eq_body(
 
     // Slider grid.
     let knob = knob.to_string();
-    let rail_style = if rail { p.dim } else { p.rule };
     for r in 0..slider_h {
         let major = r == 0 || r == center || r == slider_h - 1;
         let scale = if r == 0 {
@@ -146,12 +143,8 @@ pub fn eq_body(
             String::new()
         };
         let mut line = LineBuf::new();
-        if rail {
-            let tick = if major { "─" } else { "╴" };
-            line.push(' ').styled(&format!("{scale:>3}"), p.fg).reset().styled(tick, if major { p.fg } else { p.dim }).reset().push(' ');
-        } else {
-            line.push_str("  ").styled(&format!("{scale:>3}"), p.dim).reset().push(' ');
-        }
+        let tick = if major { "─" } else { "╴" };
+        line.push(' ').styled(&format!("{scale:>3}"), p.fg).reset().styled(tick, if major { p.fg } else { p.dim }).reset().push(' ');
         for (b, band) in bands.iter().enumerate() {
             let is_sel = selected == Some(b);
             if faders == Faders::Dots {
@@ -172,17 +165,9 @@ pub fn eq_body(
                 };
                 (knob.as_str(), col)
             } else if (r > center && r < knob_row) || (r < center && r > knob_row) {
-                if rail {
-                    ("┃", if is_sel { p.accent } else { p.fg })
-                } else {
-                    ("│", if is_sel { p.accent } else { p.dim })
-                }
-            } else if r == center {
-                (if rail { "┼" } else { "─" }, rail_style)
-            } else if rail {
-                ("│", rail_style)
+                ("┃", if is_sel { p.accent } else { p.fg })
             } else {
-                (" ", Style::new())
+                (if r == center { "┼" } else { "│" }, p.dim)
             };
             center_cell(&mut line, glyph, style, 1, band_w);
         }
@@ -248,9 +233,7 @@ pub fn eq_body(
 /// How `eq_body` draws a band.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Faders {
-    /// The editor dialog's: the knob, and the stretch from 0 dB to it.
-    Lines,
-    /// HiFi's bars: a full-height rail (`│`, `┃` from 0 dB to the knob) and
+    /// The editor dialog's and HiFi's bars: a full-height rail (`│`, `┃` from 0 dB to the knob) and
     /// a scale with a tick per row (longer at ±12 and 0), the fixed parts
     /// brighter than the knobs' travel.
     Rails,
@@ -296,6 +279,7 @@ pub fn render_eq_screen(
     title: &str,
     knob: char,
     p: &Palette,
+    width: usize,
     height: usize,
 ) -> Vec<Line<'static>> {
     // Header, blank, sliders, three label rows, blank, readout.
@@ -305,7 +289,8 @@ pub fn render_eq_screen(
     header.push_str("  ").styled("E Q U A L I Z E R", p.accent.patch(p.bold)).reset().push_str("   ").styled(title, p.dim);
     out.push(header.into_line());
     out.push(Line::default());
-    out.extend(eq_body(bands, Some(selected), knob, Faders::Lines, p, 6, slider_h));
+    let band_w = (width.saturating_sub(SCALE_W) / EQ_BANDS).clamp(6, 12);
+    out.extend(eq_body(bands, Some(selected), knob, Faders::Rails, p, band_w, slider_h));
     out.push(Line::default());
     out.push(band_readout(selected, &bands[selected], p));
     out
@@ -326,7 +311,7 @@ mod tests {
         bands[1].gain = 2.5; // fractional gain (fine-step editing)
         bands[9].gain = -6.0; // cut the 16k band
         let p = crate::theme::palette(crate::theme::ThemeKind::HiFi);
-        let lines = render_eq_screen(&bands, 0, "Custom", '◆', p, 24);
+        let lines = render_eq_screen(&bands, 0, "Custom", '◆', p, 80, 24);
 
         let joined = lines.iter().map(crate::tui::plain).collect::<Vec<_>>().join("\n");
         assert!(joined.contains("E Q U A L I Z E R"));
@@ -358,7 +343,7 @@ mod tests {
             q: 0.71,
         };
         let p = crate::theme::palette(crate::theme::ThemeKind::Classic);
-        let lines = render_eq_screen(&bands, 2, "Custom", '█', p, 26);
+        let lines = render_eq_screen(&bands, 2, "Custom", '█', p, 80, 26);
         let joined = lines.iter().map(crate::tui::plain).collect::<Vec<_>>().join("\n");
 
         // Selected-band readout: full parametric detail.
@@ -379,8 +364,8 @@ mod tests {
     fn eq_screen_line_count_scales_with_height() {
         let bands = flat_bands();
         let p = crate::theme::palette(crate::theme::ThemeKind::Classic);
-        let short = render_eq_screen(&bands, 0, "Flat", '█', p, 16);
-        let tall = render_eq_screen(&bands, 0, "Flat", '█', p, 30);
+        let short = render_eq_screen(&bands, 0, "Flat", '█', p, 80, 16);
+        let tall = render_eq_screen(&bands, 0, "Flat", '█', p, 80, 30);
         assert!(tall.len() > short.len());
     }
 

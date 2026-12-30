@@ -30,15 +30,15 @@ use crate::ui::Ctx;
 /// Do I Wanna Know?                                         ← bold title
 /// Arctic Monkeys · AM                   ▄▄▄▄▄▄▄▄  │ SIGNAL
 ///                                       ████████  │ output   48.0k
-/// NOW PLAYING                           ████████  │ volume   80%
-/// 02:28  ████████░░░░░░░░░░░░  04:32    ████████  │ buffer   76%
+/// NOW PLAYING · FiiO KA17               ████████  │ volume   80%
+/// 02:28  ━━━━━━━━────────────  04:32    ████████  │ buffer   76%
 /// track 5 of 34 · 24-bit stereo · 44.1k ████████  │ fader    post
 ///                                       ████████  │ balance  centred
-///                                       ████████  │ cpu      0.4%
-///                                       ▀▀▀▀▀▀▀▀  │ mem      17M
+///                                       ████████  │ shuffle  off
+///                                       ▀▀▀▀▀▀▀▀  │ repeat   all
 ///
 /// ┌──────────────────────────────────────────────────────┐
-/// │ ␣ play  ←→ seek  ↑↓ track  V viz  L library  … │
+/// │ ␣ play/pause  ? keys  ←→ seek  ↑↓ track  …           │
 /// └──────────────────────────────────────────────────────┘
 ///
 /// SPECTRUM                                                 ← dim small-caps (if viz on)
@@ -108,6 +108,16 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
     let vol = state.volume.load(Ordering::Relaxed);
     let bal_str = crate::ui::balance_label(state.balance_value());
     let fader = if state.is_pre_fader() { "pre" } else { "post" };
+    let stats = state.show_stats();
+    let cpu = ("cpu", format!("{:.1}%", cx.stats.cpu_usage), cx.stats.cpu_usage >= 25.0);
+    let mem = ("mem", format!("{:.0}M", cx.stats.memory_mb), false);
+    let shuffle = ("shuffle", if cx.ui.shuffle { "on" } else { "off" }.to_string(), cx.ui.shuffle);
+    let (rep, rep_on) = match state.repeat_mode() {
+        crate::state::RepeatMode::Off => ("off", false),
+        crate::state::RepeatMode::All => ("all", true),
+        crate::state::RepeatMode::One => ("one", true),
+    };
+    let repeat = ("repeat", rep.to_string(), rep_on);
     let signal_rows: Vec<(&'static str, String, bool /*good*/)> = vec![
         // Exclusive mode also shows the DAC's format ("96.0k · 24-bit").
         ("output",  output_value(state), false),
@@ -117,12 +127,11 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
         // alignment with the cover. Longest value "100% · 999 xruns" fits.
         ("buffer",  buffer_value(buf_pct, state.xrun_count.load(Ordering::Relaxed)),
                     buf_pct >= 60 && state.xrun_count.load(Ordering::Relaxed) == 0),
-        ("fader",   fader.to_string(), false),
-        ("balance", bal_str, false),
-        // cpu/mem live here permanently rather than on the meta line, where the
-        // column was too narrow to fit both and silently dropped `mem`.
-        ("cpu",     format!("{:.1}%", cx.stats.cpu_usage), cx.stats.cpu_usage >= 25.0),
-        ("mem",     format!("{:.0}M", cx.stats.memory_mb), false),
+        // `i`: cpu/mem in the place of these two (the rows are the cover's).
+        if stats { cpu.clone() } else { ("fader", fader.to_string(), false) },
+        if stats { mem.clone() } else { ("balance", bal_str, false) },
+        shuffle.clone(),
+        repeat.clone(),
     ];
 
     // === Identity block: title → artist → NOW PLAYING → time → meta ===
@@ -144,7 +153,14 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
         None => Line::default(),
     });
 
-    ident.push(tui::line(if state.is_paused() { "PAUSED" } else { "NOW PLAYING" }, p.dim));
+    let mut now = vec![if state.is_paused() { "PAUSED" } else { "NOW PLAYING" }.to_string()];
+    if !show_signal {
+        // No SIGNAL block to read these on: here, those that are on.
+        now.extend([(cpu, stats), (mem, stats), (shuffle, cx.ui.shuffle), (repeat, rep_on)].into_iter().filter(|s| s.1).map(|((k, v, _), _)| format!("{k} {v}")));
+    }
+    now.push(cx.ui.device_name.clone());
+    now.retain(|s| !s.is_empty());
+    ident.push(tui::line(truncate_plain(&now.join(" · "), ident_w), p.dim));
 
     let progress = if state.total_secs() > 0.0 {
         (state.time_secs() / state.total_secs()).min(1.0)
@@ -170,13 +186,13 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
     // from the end before it (never the lamp, nor a "·" left dangling).
     // Shape as well as colour: ● clipping, ○ idle (NO_COLOR, colour blindness).
     let (clip_color, clip_glyph) = if state.is_clipping() { (p.danger, "●") } else { (p.good, "○") };
-    let text = crate::ansi::fit_segments(&segments, "  ·  ", ident_w.saturating_sub(3));
+    let text = crate::ansi::fit_segments(&segments, "  ·  ", ident_w.saturating_sub(8));
     let mut meta = LineBuf::new();
-    meta.styled(&text, p.dim).reset().push_str("  ").styled(clip_glyph, clip_color);
+    meta.styled(&text, p.dim).reset().push_str("  ").styled("clip", p.dim).reset().push(' ').styled(clip_glyph, clip_color);
     ident.push(meta.into_line());
 
     // Right column: SIGNAL's label sits a row below the block's top so its
-    // eight rows (label + six values + mem) finish level with the meta line.
+    // eight rows (label + seven values) finish level with the meta line.
     const SIGNAL_TOP: usize = 1;
     let mut right_col: Vec<Line<'static>> = vec![Line::default(); SIGNAL_TOP];
     right_col.push(tui::line("SIGNAL", p.dim));
@@ -193,7 +209,7 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
         let rows = ident.len().max(right_col.len());
         tui::draw_lines(f.buffer_mut(), ident_area(rows), &ident);
         // The cover is vertically aligned with SIGNAL: its top row sits on the
-        // SIGNAL label and its bottom on `mem`, so the two right-hand blocks
+        // SIGNAL label and its bottom on `repeat`, so the two right-hand blocks
         // read as one group rather than two staggered ones.
         let mut x = 2 + ident_w + gap;
         if show_cover {
@@ -310,7 +326,7 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
 fn draw_tabs(f: &mut Frame, hits: &mut Vec<(Rect, Hit)>, p: &Palette, current: ViewMode) {
     use ratatui::widgets::Tabs;
     const TABS: [(&str, ViewMode); 3] =
-        [("player", ViewMode::Player), ("library", ViewMode::Playlist), ("lyrics", ViewMode::Lyrics)];
+        [("player", ViewMode::Player), ("playlist", ViewMode::Playlist), ("lyrics", ViewMode::Lyrics)];
     const DIVIDER: &str = "  ·  ";
     // Columns, not bytes: `·` is two bytes and one column, and counting
     // bytes put every tab after the first a column or two right of its hit.
@@ -329,7 +345,7 @@ fn draw_tabs(f: &mut Frame, hits: &mut Vec<(Rect, Hit)>, p: &Palette, current: V
             .select(selected)
             .style(p.dim)
             .highlight_style(p.accent)
-            .divider(ratatui::text::Span::styled(DIVIDER, p.rule))
+            .divider(ratatui::text::Span::styled(DIVIDER, p.dim))
             .padding("", ""),
         at,
     );
@@ -484,13 +500,16 @@ fn render_signal_row(p: &Palette, key: &str, value: &str, good: bool, width: usi
 /// The player's key bar, inside the command tray, `width` columns at most.
 fn slim_cmd_bar_inner(p: &Palette, width: usize) -> crate::hints::Bar {
     const KEYS: &[(&str, &str)] = &[
-        ("␣", "play"),
+        ("␣", "play/pause"),
+        ("?", "keys"),
         ("←→", "seek"),
         ("↑↓", "track"),
+        ("+−", "vol"),
+        ("q", "quit"),
         ("v", "viz"),
-        ("l", "library"),
-        ("y", "lyrics"),
         ("e", "eq"),
+        ("l", "playlist"),
+        ("y", "lyrics"),
         ("t", "theme"),
     ];
     crate::hints::bar(KEYS, &crate::ui::key_look(crate::theme::ThemeKind::Minimal, p), width)
@@ -518,19 +537,11 @@ fn viz_section_label(mode: VizMode, meter: crate::state::VuKind) -> &'static str
 // The one clock format (h:mm:ss past an hour), shared by every theme.
 use crate::ui::format_time;
 
-/// Editorial progress bar: solid accent fill + 1/8 partial + dotted rule rail.
+/// The progress bar: a thin line, heavy in the accent as far as it has played.
 fn render_progress_bar(progress: f64, width: usize, p: &Palette) -> Line<'static> {
-    const PARTIALS: &[char] = &['▏', '▎', '▍', '▌', '▋', '▊', '▉', '█'];
-    let sub = (progress * width as f64).max(0.0);
-    let full = sub as usize;
-    let frac = ((sub - full as f64) * 8.0) as usize;
-    let mut fill = "█".repeat(full.min(width));
-    if full < width && frac > 0 {
-        fill.push(PARTIALS[(frac - 1).min(PARTIALS.len() - 1)]);
-    }
-    let tail = width.saturating_sub(full + if frac > 0 { 1 } else { 0 });
+    let full = ((progress.max(0.0) * width as f64) as usize).min(width);
     let mut l = LineBuf::new();
-    l.styled(&fill, p.accent).styled(&"─".repeat(tail), p.rule);
+    l.styled(&"━".repeat(full), p.accent).styled(&"─".repeat(width - full), p.rule);
     l.into_line()
 }
 
@@ -605,6 +616,13 @@ mod minimal_tests {
         let v = output_value(&st);
         assert_eq!(v, "ASIO · 352.8k · 32-bit");
         assert!(tui::width("output") + 1 + tui::width(&v) <= SIGNAL_W, "fits the SIGNAL column");
+    }
+
+    #[test]
+    fn the_progress_bar_is_a_thin_line_of_its_width() {
+        let p = crate::theme::palette(crate::theme::ThemeKind::Minimal);
+        let bar = |at| tui::plain(&render_progress_bar(at, 10, p));
+        assert_eq!((bar(0.0), bar(0.5), bar(1.0)), ("─".repeat(10), format!("{}{}", "━".repeat(5), "─".repeat(5)), "━".repeat(10)));
     }
 
     #[test]
@@ -690,7 +708,7 @@ mod minimal_tests {
         let c = crate::cover::CoverSize::CLASSIC;
         assert!(m.cols < c.cols && m.rows < c.rows, "Minimal slot is the smaller one");
         // SIGNAL is a label plus seven values (output, volume, buffer, fader,
-        // balance, cpu, mem), and the cover is aligned to exactly that block.
+        // balance, shuffle, repeat), and the cover is aligned to exactly that block.
         assert_eq!(m.rows, 8);
         // Cells are roughly 1:2, so keep the slot near square rather than wide.
         let aspect = m.cols as f32 / (m.rows as f32 * 2.0);

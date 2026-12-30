@@ -4,7 +4,7 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 
 ## Features
 
-- **Switchable themes**: Three UI themes — **Classic** (the terminal's own colours, or truecolor ones of your choice), **Minimal** (warm-cyan editorial), **Hi-Fi** (an amber hi-fi stack: transport, peak meters, graphic EQ and tape-deck library, one unit above the other) — cycled at runtime with `T`, with a launch default via `--theme` or `~/.config/keet/config.json`. Every screen (Player, Library, Lyrics, EQ) is themed
+- **Switchable themes**: Three UI themes — **Classic** (the terminal's own colours, or truecolor ones of your choice), **Minimal** (warm-cyan editorial), **Hi-Fi** (an amber hi-fi stack: transport, peak meters, graphic EQ and tape-deck playlist, one unit above the other) — cycled at runtime with `T`, with a launch default via `--theme` or `~/.config/keet/config.json`. Every screen (Player, Playlist, Lyrics, EQ) is themed
 - **Multi-format support**: MP3, FLAC, WAV, OGG, AAC/M4A, ALAC, AIFF — decoded by symphonia 0.6 with SIMD enabled — and DSD (DSF, DFF)
 - **DSD**: native in exclusive mode, bit-perfect — on Linux in ALSA's own DSD formats when the DAC's driver offers them (no setup), on Windows through the DAC's ASIO driver (`asio_devices`), else over DoP for a DAC you name in `config.json` `dop_devices` (or `--dop` for one run); everywhere else converted to PCM (`dsd_filter`, `dsd_pcm_rate`, `dsd_gain_db`), gapless across tracks
 - **Any channel layout**: mono, stereo, quad, 5.1 and 7.1 sources all play correctly. On an output with the channels (a 5.1/7.1 system, a virtual surround headset), surround plays discrete, each channel to its own speaker, routed by position; on a stereo output it is downmixed (ITU-style: centre at -3 dB into both sides, LFE dropped). On Linux, name the card itself to get discrete surround (`--device hw:…`, see `--list-devices`): PipeWire and PulseAudio do not say how many speakers they play to, so through them surround is downmixed. The track info says which: `5.1 → 5.1` or `5.1 → stereo`. EQ, ReplayGain, balance and the limiter work on every channel; crossfeed and the effects are stereo-only
@@ -29,10 +29,10 @@ A high-performance, low-CPU terminal audio player with real-time spectrum visual
 - **Clipping indicator**: Persistent dot that turns red when signal exceeds 0dBFS, with peak safety limiter
 - **Smart audio processing**: Automatic sample rate switching (macOS), Bluetooth detection, conditional resampling, seamless device switching
 - **Volume control**: Adjustable 0-150% with per-sample gain
-- **Floating and docked panels**: The playlist (`L`), the lyrics (`Y`) and the guitar tab (`G`) float over the running player, or dock into its layout with `K` (`Shift+K` closes a docked one); Hi-Fi docks the library by itself when the window has room under its EQ
+- **Floating and docked panels**: The playlist (`L`), the lyrics (`Y`) and the guitar tab (`G`) float over the running player, or dock into its layout with `K` (`Shift+K` closes a docked one); Hi-Fi docks the playlist by itself when the window has room under its EQ
 - **Guitar tabs**: A tab panel (`G`) draws the guitar or bass part of a Guitar Pro 7/8 file beside the track and scrolls it with the song, following the recording's beat once you mark bar 1; bar loops for practice
 - **Music servers**: plays a Jellyfin or a Subsonic / OpenSubsonic server (Navidrome, Gonic, Airsonic, Ampache …) or one of its playlists as a source, with the same gapless playback, DSP chain and bit-perfect output as local files; covers, lyrics and play counts come from the server (see [Music Servers](#music-servers-subsonic-jellyfin))
-- **Library browser**: The library (`L`) has a flat track list *and* an artist → album → track **tree** (`Tab` to switch) with live filtering (`/`), play-node (`Enter` plays a track / album / artist), and remove; folder sources auto-sort into artist → album order once tags load (when not shuffling; files you list keep your order)
+- **Playlist and library tree**: The playlist (`L`) has a flat track list *and* an artist → album → track **tree** (`Tab` to switch) with live filtering (`/`), play-node (`Enter` plays a track / album / artist), and remove; folder sources auto-sort into artist → album order once tags load (when not shuffling; files you list keep your order)
 - **Playlist features**: Shuffle (toggling off restores the previous order — M3U order survives), repeat (all/one), recursive folder scanning, playlist view with search/sort/track durations/album column, page navigation (Home/End/PgUp/PgDn + vim `g`/`G`/Ctrl+U/D), tag-based sort (artist → album → disc → track), play queue (enqueue tracks after current), M3U import/export, folder rescan, multiple source paths with deduplication
 - **Resume playback**: Save and restore last session (track, position, volume, EQ — including an edited Custom parametric EQ, effects, crossfeed, balance, theme, device, exclusive) automatically: at every track, every 30 seconds while playing, on quitting and when the window is closed
 - **HQ resampler mode**: Optional `--quality` flag for audiophile-grade resampling
@@ -228,13 +228,13 @@ Some ASIO drivers mix Windows sounds in with the ASIO stream (Focusrite's does),
 | `]` | Balance right (5% steps) |
 | `+` / `=` | Volume up (5%) |
 | `-` | Volume down (5%) |
-| `?` | Every key, by view (also closes it; so does `Esc`) |
+| `?` | Every key, by view (`↑` `↓` scroll; `?` or `Esc` closes it) |
 | `N` | What's new in each version (`↑` `↓` scroll) |
 | `Q` | Quit (`Esc` asks first; a second `Esc` within 2 s quits) |
 
-### Library View Controls
+### Playlist View Controls
 
-Press `L` to open the library, a panel floating over the running player; `K` docks it into the player's layout (`K` again floats it, `Shift+K` closes it). A docked panel stays on screen when you hand the keys back (`Esc`, or `L` again); `L` or a click gives it the keys again. `Tab` switches between two presentations of the same library — a **flat list** and an **artist → album → track tree** — each keeping its own position; in a wide panel both show side by side and `Tab` moves the keys between them.
+Press `L` to open the playlist, a panel floating over the running player; `K` docks it into the player's layout (`K` again floats it, `Shift+K` closes it). A docked panel stays on screen when you hand the keys back (`Esc`, or `L` again); `L` or a click gives it the keys again. `Tab` switches between two presentations of the same songs — a **flat list** and an **artist → album → track tree** — each keeping its own position; in a wide panel both show side by side and `Tab` moves the keys between them.
 
 **Flat list:**
 
@@ -250,7 +250,7 @@ Press `L` to open the library, a panel floating over the running player; `K` doc
 | `/` | Search/filter by filename or tags |
 | `D` / `Delete` | Remove selected track |
 | `S` | Save playlist as M3U |
-| `Esc` / `L` | Close the library (docked: hand the keys back) |
+| `Esc` / `L` | Close the playlist (docked: hand the keys back) |
 
 Album and track durations are shown in right-aligned columns. The cursor follows the currently playing track on transitions. Folder sources auto-sort into artist → album order once tags load (unless shuffling; files listed by hand and M3U playlists keep their order); `Shift+S` re-sorts on demand. Sorting turns shuffle off. Untagged tracks fall to the bottom.
 
@@ -265,11 +265,11 @@ Album and track durations are shown in right-aligned columns. The cursor follows
 | `/` | Filter (matches artist, album, or track names at any level; `Esc` clears) |
 | `D` | Remove — a track immediately; an album/artist after a `[y/n]` confirm |
 | `PgUp` / `PgDn` (or `Ctrl+U` / `Ctrl+D`) | Page up / down |
-| `Esc` / `L` | Close the library (docked: hand the keys back) |
+| `Esc` / `L` | Close the playlist (docked: hand the keys back) |
 
 ### Lyrics View Controls
 
-Press `Y` to open the lyrics, a panel floating over the running player (`K` docks it, as for the library). Synced lyrics follow the song, the current line centred; plain lyrics show as static text. Long lines wrap.
+Press `Y` to open the lyrics, a panel floating over the running player (`K` docks it, as for the playlist). Synced lyrics follow the song, the current line centred; plain lyrics show as static text. Long lines wrap.
 
 | Key | Action |
 |-----|--------|
@@ -301,7 +301,7 @@ The tab does not know where the recording's first bar falls: listen, and press `
 | `N` | Fret numbers / note names |
 | `Esc` / `G` | Close the tab (docked: hand the keys back) |
 
-`K` docks it, as for the library and the lyrics. In Hi-Fi the lyrics and the tab share the place beside the library: the one used last shows.
+`K` docks it, as for the playlist and the lyrics. In Hi-Fi the lyrics and the tab share the place beside the playlist: the one used last shows.
 
 ## Themes
 
@@ -313,17 +313,17 @@ Three UI themes, cycled at runtime with `T`:
 | **Minimal** | Editorial monochrome with a warm-cyan (`#9adcd0`) accent |
 | **Hi-Fi** | An amber hi-fi stack as wide as the window (see below) |
 
-All screens (Player, Library, Lyrics, EQ) render in each theme. On truecolor terminals the palettes land exactly; 256-color terminals get the nearest colors.
+All screens (Player, Playlist, Lyrics, EQ) render in each theme. Minimal and Hi-Fi paint their own dark background, so they look the same in a light terminal; Classic keeps the terminal's. On truecolor terminals the palettes land exactly; 256-color terminals get the nearest colors.
 
 ### Hi-Fi
 
 Hi-Fi lays the player out as a vintage hi-fi stack, one unit above the other:
 
-- **Transport** — the play modes and track counter in its frame, a big seven-segment clock (`h:mm:ss` for tracks of an hour or more), the title, artist · album, format, a progress bar and, in exclusive mode, the bit-perfect verdict.
-- **Meter unit** — a peak meter of fixed length (amber, orange from −6 dB, red from −3 dB, with a held peak and its own slow fall), the signal lamps (output rate, bit depth, FX, crossfeed, ReplayGain, balance, buffer), a ten-octave spectrum, and a vertical volume gauge (100% fills two of its three segments).
+- **Transport** — the play modes and track counter in its frame, a big seven-segment clock (`h:mm:ss` for tracks of an hour or more), the title, artist · album, format, a progress bar, the output device and, in exclusive mode, the bit-perfect verdict.
+- **Meter unit** — a peak meter of fixed length (amber, orange from −6 dB, red from −3 dB, with a held peak and its own slow fall), the signal lamps (output rate, bit depth, FX, crossfeed, ReplayGain, balance, buffer), a ten-octave spectrum, and a vertical volume gauge (100% fills two of its three segments). In an 80-column window the lamps and the spectrum are a unit of their own below, when there is no room for the EQ.
 - **Graphic EQ** — the EQ editor itself, always on screen when the window has the rows: `E` gives it the keys, `Esc` hands them back; click a band to select it. On a wide window the preset list sits beside it (click to choose).
 - **Key bar** — the key you just pressed lights up.
-- **Library** — under the EQ, docked by itself when the window has room for five tracks (more as it grows taller): a table of `# TITLE ARTIST ALBUM TIME`, with the artist tree down its left on a wide window. `K` floats it and `Shift+K` closes it, and it then stays out of the dock for the session. Docked lyrics go beside it on the right, or under it (the library back to five tracks) when the window is narrow, or in its place when the window is short; on their own they need only four rows, the current line.
+- **Playlist** — under the EQ, docked by itself when the window has room for five tracks (more as it grows taller): a table of `# TITLE ARTIST ALBUM TIME`, with the artist tree down its left on a wide window. `K` floats it and `Shift+K` closes it, and it then stays out of the dock for the session. Docked lyrics go beside it on the right, or under it (the playlist back to five tracks) when the window is narrow, or in its place when the window is short; on their own they need only four rows, the current line.
 
 `B` switches every level display — meter, spectrum, volume, buffer and the EQ's faders — between an LED dot matrix (the default) and segmented bars.
 
@@ -356,7 +356,7 @@ For a *persistent* default that applies on every launch (including with explicit
 | `viz_style` | `dots` (braille, default) \| `bars`; in Hi-Fi it picks the LED dot matrix or the segmented bars |
 | `vu_meter` | The VU visualization's meter: `dorrough` (default) \| `vu` \| `k14` |
 | `sixel_cell` | your terminal's cell size in pixels, `[width, height]`, for Sixel images (the analysis spectrogram, the cover). Keet never asks the terminal, so it assumes `[10, 20]` in Windows Terminal (which scales Sixel to its font) and `[8, 16]` elsewhere; set this when an image fills only part of its space. Never set it larger than the real cell: an image taller than its space makes the screen scroll on every frame |
-| `docked` | the panels docked into the player at startup: a list of `playlist` and/or `lyrics` (each shows only where the window has room for it; Hi-Fi docks the library by itself anyway) |
+| `docked` | the panels docked into the player at startup: a list of `playlist` and/or `lyrics` (each shows only where the window has room for it; Hi-Fi docks the playlist by itself anyway) |
 | `rg_mode` | `track` \| `album` \| `off` |
 | `eq` | any preset name (built-in or custom). A Custom EQ saved with the session wins over it |
 | `crossfeed` | `off` \| `light` \| `medium` \| `strong` \| any custom preset name |

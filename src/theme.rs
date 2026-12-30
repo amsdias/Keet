@@ -78,6 +78,9 @@ pub struct Palette {
     /// dark text over it (Classic: dark text on its green). Apply it through
     /// [`crate::tui::cursor_row`], never by restyling a coloured row.
     pub cursor_hl: Style,
+    /// The theme's own background and default text, painted under the whole
+    /// frame (`tui::paint_ground`). Classic has none: the terminal's.
+    pub ground: Style,
 }
 
 const DIM: Style = Style::new().add_modifier(Modifier::DIM);
@@ -103,6 +106,7 @@ const CLASSIC_PAL: Palette = Palette {
     danger: Style::new().fg(Color::Red),
     bold: BOLD,
     cursor_hl: Style::new().bg(Color::Green).fg(Color::Black),
+    ground: Style::new(),
 };
 
 /// An RGB colour from `#RRGGBB` (or `RRGGBB`). None for anything else.
@@ -142,19 +146,19 @@ pub fn use_classic_truecolor(hl: (u8, u8, u8), warn: (u8, u8, u8), err: (u8, u8,
     let _ = CLASSIC_TRUECOLOR.set(classic_truecolor_palette(hl, warn, err));
 }
 
-// Minimal: warm cyan accent on the terminal default background. Truecolor for
-// the accent so it lands on #9adcd0 regardless of palette mapping; fg/dim use
-// terminal defaults so the theme inherits the user's chosen background.
+// Minimal: warm cyan accent on its own near-black ground: on a light terminal
+// the accent was 1.5:1. `fg` is the ground's text.
 const MINIMAL_PAL: Palette = Palette {
     fg: Style::new(),
-    dim: DIM,
-    rule: rgb(35, 38, 42),
+    dim: rgb(138, 146, 151),
+    rule: rgb(78, 86, 92),
     accent: rgb(154, 220, 208),
     good: rgb(154, 220, 208),
     warn: rgb(233, 196, 106),
     danger: rgb(224, 122, 122),
     bold: BOLD,
     cursor_hl: Style::new().bg(Color::Rgb(154, 220, 208)).fg(Color::Rgb(16, 20, 22)),
+    ground: rgb(222, 226, 228).bg(Color::Rgb(16, 18, 20)),
 };
 
 // HiFi: amber palette per the design handoff. Truecolor throughout because
@@ -162,7 +166,7 @@ const MINIMAL_PAL: Palette = Palette {
 // back gracefully (most modern terminals support truecolor).
 const HIFI_PAL: Palette = Palette {
     fg: rgb(240, 200, 120),
-    dim: rgb(122, 94, 58),
+    dim: rgb(160, 126, 82),
     rule: rgb(58, 42, 20),
     accent: rgb(255, 179, 71).add_modifier(Modifier::BOLD),
     good: rgb(168, 200, 122),
@@ -172,6 +176,7 @@ const HIFI_PAL: Palette = Palette {
     danger: rgb(232, 72, 56).add_modifier(Modifier::BOLD),
     bold: BOLD,
     cursor_hl: Style::new().bg(Color::Rgb(255, 179, 71)).fg(Color::Rgb(31, 20, 8)),
+    ground: rgb(240, 200, 120).bg(Color::Rgb(18, 13, 8)),
 };
 
 pub fn palette(kind: ThemeKind) -> &'static Palette {

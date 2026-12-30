@@ -419,9 +419,7 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
     let TagFields {
         title, artist, album, lyrics, track_number, disc_number,
     } = fields;
-    // Everything here ends up in frame lines: no control characters (a tag
-    // can carry a newline or an ESC).
-    let clean = |t: Option<String>| t.map(|s| crate::ansi::sanitize_display(&s));
+    let clean = |t: Option<String>| t.and_then(|s| shown_tag(&s));
     let (title, artist, album) = (clean(title), clean(artist), clean(album));
 
     let filename = crate::ansi::sanitize_display(
@@ -449,10 +447,16 @@ fn read_metadata_full(path: &Path) -> Option<CachedMeta> {
     })
 }
 
+/// A tag as frame lines show it: no control characters (it can carry a
+/// newline or an ESC). A blank one counts as missing.
+fn shown_tag(tag: &str) -> Option<String> {
+    Some(crate::ansi::sanitize_display(tag)).filter(|t| !t.trim().is_empty())
+}
+
 /// A server song's entry, from what the server listed (ReplayGain comes from
 /// the stream itself when it is decoded, lyrics from the server when asked).
 fn remote_meta(song: &crate::server::Song) -> CachedMeta {
-    let clean = |t: &Option<Box<str>>| t.as_deref().map(crate::ansi::sanitize_display).filter(|t| !t.is_empty());
+    let clean = |t: &Option<Box<str>>| t.as_deref().and_then(shown_tag);
     let (title, artist, album) = (clean(&song.title), clean(&song.artist), clean(&song.album));
     let display = match (&artist, &title) {
         (Some(a), Some(t)) => format!("{a} - {t}"),
@@ -588,6 +592,13 @@ mod real_file_tests {
             track_number: None,
             disc_number: None,
         }
+    }
+
+    #[test]
+    fn a_blank_tag_is_a_missing_one() {
+        let blank = Some(" ".into());
+        let m = remote_meta(&crate::server::Song { title: Some("T".into()), artist: blank.clone(), album: blank, ..Default::default() });
+        assert_eq!((m.artist, m.album, m.display), (None, None, "T".to_string()));
     }
 
     #[test]

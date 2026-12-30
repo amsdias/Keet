@@ -22,7 +22,6 @@ use crate::media_keys;
 use crate::playlist::{next_cycle, shuffle_list};
 use crate::resume::ResumeState;
 use crate::state::{self, PlayerState, UiState, ViewMode, VizMode, VIZ_BUFFER_SIZE};
-use crate::theme;
 use crate::ui::{self, arm_auto_sort, format_time, poll_auto_sort, poll_input, poll_library_tree};
 use crate::viz::{StatsMonitor, VizAnalyser};
 use crate::{
@@ -2181,9 +2180,7 @@ impl Player {
             }
         }
 
-        // Minimal keeps cpu/mem in its SIGNAL panel permanently, so the
-        // sampler has to run there regardless of the `I` toggle.
-        if state.show_stats() || state.theme_kind() == theme::ThemeKind::Minimal {
+        if state.show_stats() {
             self.stats.update();
         }
 
@@ -3595,7 +3592,7 @@ mod tests {
         assert_eq!(c.viz.as_deref().and_then(VizMode::from_str), Some(VizMode::Galaxy));
         assert_eq!(c.viz_style.as_deref().and_then(state::VizStyle::from_str), Some(st.viz_style()));
         assert_eq!(c.vu_meter.as_deref().and_then(state::VuKind::from_str), Some(st.vu_kind()));
-        assert_eq!(c.theme.as_deref().and_then(theme::ThemeKind::from_str), Some(st.theme_kind()));
+        assert_eq!(c.theme.as_deref().and_then(crate::theme::ThemeKind::from_str), Some(st.theme_kind()));
         assert_eq!(c.rg_mode.as_deref().and_then(state::RgMode::from_str), Some(st.rg_mode()));
         assert_eq!(c.docked, Some(vec!["lyrics".to_string(), "playlist".to_string(), "tab".to_string()]));
         assert_eq!(c.crossfeed.as_deref(), Some("Medium"));

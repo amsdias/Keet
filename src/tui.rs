@@ -550,6 +550,24 @@ pub fn indent(area: Rect, n: u16) -> Rect {
     Rect { x: area.x + n, width: area.width - n, ..area }
 }
 
+/// Put the theme's ground under a finished frame: every cell still on the
+/// terminal's own background or text colour takes the theme's. Last, so
+/// dialogs (which clear their cells) and every view have it.
+pub fn paint_ground(buf: &mut Buffer, p: &Palette) {
+    let (Some(bg), Some(fg), Some(dim)) = (p.ground.bg, p.ground.fg, p.dim.fg) else { return };
+    for c in &mut buf.content {
+        if c.bg == Color::Reset {
+            c.bg = bg;
+        }
+        if c.fg == Color::Reset {
+            // Text dimmed by the terminal (the visualizations') takes the
+            // theme's dim, whose contrast is known.
+            c.fg = if c.modifier.contains(Modifier::DIM) { dim } else { fg };
+            c.modifier.remove(Modifier::DIM);
+        }
+    }
+}
+
 /// A scrollbar down the right column of `area` (a list's rows), for a list
 /// of `total` items showing `area.height` of them from `first`; nothing
 /// when they all fit.

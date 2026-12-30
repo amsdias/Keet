@@ -231,11 +231,13 @@ fn info_lines(
     let mut shuffle = LineBuf::new();
     shuffle.styled("shuffle", p.dim).reset().push(' ');
     lamp(&mut shuffle, ui.shuffle);
-    shuffle.reset().push_str(if ui.shuffle { " on" } else { " off" });
+    let word = |on: bool| if on { p.fg } else { p.dim };
+    shuffle.reset().push(' ').styled(if ui.shuffle { "on" } else { "off" }, word(ui.shuffle));
     let mut rep = LineBuf::new();
     rep.styled("repeat", p.dim).reset().push(' ');
     lamp(&mut rep, repeat != RepeatMode::Off);
-    rep.reset().push(' ').push_str(match repeat { RepeatMode::Off => "off", RepeatMode::All => "all", RepeatMode::One => "one" });
+    let mode = match repeat { RepeatMode::Off => "off", RepeatMode::All => "all", RepeatMode::One => "one" };
+    rep.reset().push(' ').styled(mode, word(repeat != RepeatMode::Off));
     let mut modes = vec![
         shuffle.into_line(),
         rep.into_line(),
@@ -459,8 +461,8 @@ fn viz_next_name(mode: VizMode, meter: crate::state::VuKind) -> &'static str {
 /// Most used first: a narrow window drops keys from the end. The play modes
 /// and presets the header and status row show are all here.
 const PLAYER_KEYS: &[(&str, &str)] = &[
-    ("␣", "pause"), ("?", "keys"), ("←→", "seek"), ("↑↓", "track"), ("+−", "vol"),
-    ("q", "quit"), ("v", "viz"), ("e", "eq"), ("l", "list"), ("y", "lyrics"), ("z", "shuffle"),
+    ("␣", "play/pause"), ("?", "keys"), ("←→", "seek"), ("↑↓", "track"), ("+−", "vol"),
+    ("q", "quit"), ("v", "viz"), ("e", "eq"), ("l", "playlist"), ("y", "lyrics"), ("z", "shuffle"),
     ("⇧R", "repeat"), ("x", "fx"), ("c", "xfeed"), ("⇧F", "full"), ("t", "theme"),
 ];
 
@@ -611,7 +613,7 @@ mod tests {
     fn key_bars_end_on_a_whole_key() {
         let bar = tui::plain(&key_bar(pal(), PLAYER_KEYS, 30).line);
         assert!(tui::width(&bar) <= 30, "{bar:?}");
-        assert!(bar.trim_end().ends_with("seek") || bar.trim_end().ends_with("track"), "{bar:?}");
+        assert!(PLAYER_KEYS.iter().any(|(_, label)| bar.trim_end().ends_with(&format!(" {label}"))), "{bar:?}");
     }
 
     #[test]

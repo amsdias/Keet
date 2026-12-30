@@ -1,7 +1,7 @@
 //! The lyrics panel: the current track's lyrics, drawn into a box (the
 //! floating panel over the player, or a docked one), following the song
 //! when they are synced. One layout for every theme; each keeps its own line
-//! style — Classic with timestamps, Minimal centred, HiFi in capitals.
+//! style — Classic with timestamps, Minimal centred, HiFi with the past dim.
 
 use ratatui::layout::Rect;
 use ratatui::text::Line;
@@ -161,7 +161,7 @@ fn wrap_all(lyrics: &crate::lyrics::Lyrics, text_w: usize, kind: ThemeKind) -> W
                     tui::wrap(text, text_w.saturating_sub(lead))
                 }
                 ThemeKind::Minimal => tui::wrap(text, text_w.saturating_sub(4)),
-                ThemeKind::HiFi => tui::wrap(&text.to_uppercase(), text_w.saturating_sub(6)),
+                ThemeKind::HiFi => tui::wrap(text, text_w.saturating_sub(6)),
             }
         })
         .collect();
@@ -298,10 +298,16 @@ fn lines(
                 ThemeKind::Minimal => {
                     // Centred; the current line in bold accent, the rest plain.
                     let style = if is_current { p.bold.patch(p.accent) } else { p.fg };
-                    l.spaces(wrapped.pads[i][n]).styled(part, style);
+                    // The mark goes in the margin (`wrap_all` leaves two columns).
+                    if is_current && n == 0 && wrapped.pads[i][n] >= 2 {
+                        l.spaces(wrapped.pads[i][n] - 2).styled("▸ ", style);
+                    } else {
+                        l.spaces(wrapped.pads[i][n]);
+                    }
+                    l.styled(part, style);
                 }
                 ThemeKind::HiFi => {
-                    let style = if is_current { p.accent.patch(p.bold) } else { p.dim };
+                    let style = if is_current { p.accent.patch(p.bold) } else if past { p.dim } else { p.fg };
                     let mark = if is_current && n == 0 { "▸ " } else { "  " };
                     l.spaces(2).styled(&format!("{mark}{part}"), style);
                 }

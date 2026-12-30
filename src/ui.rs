@@ -217,6 +217,7 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
         cx.ui.eq_in_stack = false;
     }
     draw_frame(f, cx);
+    tui::paint_ground(f.buffer_mut(), crate::theme::palette(cx.state.theme_kind()));
     let ui = &mut *cx.ui;
     // A notice nothing on screen showed waits to be seen (see
     // `hold_unseen_notice`).
@@ -343,26 +344,20 @@ fn draw_frame(f: &mut Frame, cx: &mut Ctx) {
 
     // Dialogs, over whatever is drawn.
     let p = crate::theme::palette(state.theme_kind());
-    if cx.ui.view_mode == ViewMode::Help {
+    if cx.ui.view_mode.is_over() {
+        let help = cx.ui.view_mode == ViewMode::Help;
         let area = f.area();
-        // Laid out for the dialog's inside first: its title says when the
-        // window cuts the list (the layout's own title row, which said so,
-        // is the dialog's border here).
-        let (w, h) = (area.width.saturating_sub(4), area.height.saturating_sub(2));
-        let (lines, cut) = help_layout(p, w.min(area.width).saturating_sub(3) as usize, h.min(area.height) as usize);
-        let title = if cut { "Keys · cut: widen the window · ? or Esc closes" } else { "Keys · ? or Esc closes" };
+        let (max_w, title) =
+            if help { (u16::MAX, "Keys · ↑↓ scroll · ? or Esc closes") } else { (90, "What's new · ↑↓ scroll · n or Esc closes") };
+        let (w, h) = (area.width.saturating_sub(4).min(max_w), area.height.saturating_sub(2));
         let inner = dialog(f, &mut cx.ui.hits, w, h, title, p);
-        // (Its title row is the dialog's border here. A window too narrow
-        // for any of it lays out nothing at all.)
-        tui::draw_lines(f.buffer_mut(), inner, lines.get(1..).unwrap_or_default());
-    }
-    if cx.ui.view_mode == ViewMode::News {
-        let area = f.area();
-        let (w, h) = (area.width.saturating_sub(4).min(90), area.height.saturating_sub(2));
-        let inner = dialog(f, &mut cx.ui.hits, w, h, "What's new · ↑↓ scroll · n or Esc closes", p);
         // Two columns for the scrollbar and a gap before it.
         let text = Rect { width: inner.width.saturating_sub(2), ..inner };
-        let lines = crate::whats_new::lines(text.width as usize, p);
+        let lines = if help {
+            help_lines(p, text.width as usize, text.height as usize)
+        } else {
+            crate::whats_new::lines(text.width as usize, p)
+        };
         let first = cx.ui.news_scroll.min(lines.len().saturating_sub(text.height as usize));
         cx.ui.news_scroll = first;
         tui::draw_lines(f.buffer_mut(), text, &lines[first..]);
@@ -675,10 +670,18 @@ pub(crate) fn draw_docked(f: &mut Frame, cx: &mut Ctx, panels: &[(ViewMode, Rect
             ViewMode::Tab => crate::tab_panel::title(kind, cx.ui),
             _ => crate::lyrics_panel::title(kind, cx.ui),
         };
-        let title_style = if focused { p.bold.patch(p.accent) } else { p.dim };
-        let block = if kind == crate::theme::ThemeKind::HiFi {
+        let hifi = kind == crate::theme::ThemeKind::HiFi;
+        let title_style = if focused {
+            p.bold.patch(p.accent)
+        } else if hifi {
+            p.fg
+        } else {
+            // Reset first: a title is drawn over the border and kept its colour.
+            ratatui::style::Style::reset().patch(p.dim)
+        };
+        let block = if hifi {
             // A unit of the stack, boxed and titled as the others are.
-            let border = if focused { p.accent } else { p.fg };
+            let border = if focused { p.accent } else { crate::ui_hifi::FRAME };
             Block::bordered().border_style(border).title_top(crate::ui_hifi::border_title("─", border, &title, title_style))
         } else {
             let border = if focused { p.accent } else { p.rule };
@@ -962,10 +965,10 @@ fn eq_lines(cx: &Ctx, p: &crate::theme::Palette, w: usize, h: usize, headroom: &
         }
         _ => dsp_readouts(cx, p, w),
     };
-    let mut body = crate::eq_ui::render_eq_screen(&bands, cx.ui.eq_band, &title, knob, p, h.saturating_sub(4));
+    let mut body = crate::eq_ui::render_eq_screen(&bands, cx.ui.eq_band, &title, knob, p, w, h.saturating_sub(4));
     body.push(Line::default());
     body.push(readouts);
-    body.push(crate::eq_ui::headroom_line(headroom, pre_db, true, p));
+    body.push(crate::eq_ui::headroom_line(headroom, pre_db, true, p, w));
     const KEYS: &[(&str, &str)] = &[
         ("←→", "band"),
         ("↑↓", "gain (⇧ fine)"),
@@ -1015,9 +1018,9 @@ fn dsp_readouts(cx: &Ctx, p: &crate::theme::Palette, w: usize) -> Line<'static> 
 }
 
 /// The `?` screen: every key (`cli::KEYS`), sections flowed into as many
-/// columns as the window holds, cut to its height; and whether that cut
-/// anything (the dialog's title then says so).
-fn help_layout(p: &crate::theme::Palette, term_w: usize, term_h: usize) -> (Vec<Line<'static>>, bool) {
+/// columns as `w` holds, no taller than `h` rows if they can be: taller, the
+/// columns share the length and the dialog scrolls.
+fn help_lines(p: &crate::theme::Palette, w: usize, h: usize) -> Vec<Line<'static>> {
     const KEY_W: usize = 12;
     const GAP: usize = 2;
     let widest = crate::cli::KEYS
@@ -1026,56 +1029,61 @@ fn help_layout(p: &crate::theme::Palette, term_w: usize, term_h: usize) -> (Vec<
         .map(|(_, what)| KEY_W + 1 + tui::width(what))
         .max()
         .unwrap_or(40);
-    // Each section as its lines: title, then one row per key.
-    let sections: Vec<Vec<Line<'static>>> = crate::cli::KEYS
-        .iter()
-        .map(|(title, keys)| {
-            let mut v = vec![tui::line(*title, p.accent.patch(p.bold))];
-            v.extend(keys.iter().map(|(k, what)| {
-                let mut l = LineBuf::new();
-                l.styled(&format!("{k:<KEY_W$}"), p.fg).reset().push(' ').styled(what, p.dim);
-                l.into_line()
-            }));
-            v.push(Line::default());
+    let col_w = widest + GAP;
+    // As many columns as fit side by side, `GAP` apart.
+    let cols = ((w + GAP) / col_w).max(1);
+    // Fill columns top to bottom, each section whole with a blank row after
+    // it: which sections go in each, and the longest column's rows.
+    let flow = |rows: usize| {
+        let mut columns: Vec<Vec<usize>> = vec![Vec::new()];
+        let (mut used, mut longest) = (0, 0);
+        for (i, (_, keys)) in crate::cli::KEYS.iter().enumerate() {
+            let len = keys.len() + 1;
+            if used > 0 && used + len > rows && columns.len() < cols {
+                columns.push(Vec::new());
+                used = 0;
+            }
+            columns.last_mut().expect("one column").push(i);
+            longest = longest.max(used + len);
+            used += len + 1;
+        }
+        (columns, longest)
+    };
+    // The fewest rows from `h` up that hold it all.
+    let mut rows = h.max(1);
+    let columns = loop {
+        let (columns, longest) = flow(rows);
+        if longest <= rows {
+            rows = longest;
+            break columns;
+        }
+        rows += 1;
+    };
+    let columns: Vec<Vec<Line<'static>>> = columns
+        .into_iter()
+        .map(|sections| {
+            let mut v = Vec::new();
+            for (title, keys) in sections.into_iter().map(|i| crate::cli::KEYS[i]) {
+                v.push(tui::line(title, p.accent.patch(p.bold)));
+                v.extend(keys.iter().map(|(k, what)| {
+                    let mut l = LineBuf::new();
+                    l.styled(&format!("{k:<KEY_W$}"), p.fg).reset().push(' ').styled(what, p.dim);
+                    l.into_line()
+                }));
+                v.push(Line::default());
+            }
             v
         })
         .collect();
-    let body_h = term_h.saturating_sub(3).max(1); // title row, footer, slack
-    // As many columns as fit side by side, `GAP` apart.
-    let cols = ((term_w.saturating_sub(2) + GAP) / (widest + GAP)).max(1);
-    let col_w = widest + GAP;
-    // Fill columns top to bottom, a section kept whole where it fits.
-    let mut columns: Vec<Vec<Line<'static>>> = vec![Vec::new()];
-    for sec in sections {
-        let last = columns.last_mut().expect("one column");
-        if !last.is_empty() && last.len() + sec.len() > body_h && columns.len() < cols {
-            columns.push(Vec::new());
-        }
-        columns.last_mut().expect("one column").extend(sec);
-    }
-    // Say so when the window cuts the list short, rather than hiding keys.
-    let cut = columns.iter().any(|c| c.iter().skip(body_h).any(|l| l.cols() > 0));
-    let more = if cut { "  ·  widen the window for the rest" } else { "" };
-    let mut title = LineBuf::new();
-    title.push_str("  ").styled("K E Y S", p.accent.patch(p.bold)).reset().push_str("   ").styled(&format!("? or Esc closes{more}"), p.dim);
-    let mut out = vec![tui::truncate(title.into_line(), term_w)];
-    for row in 0..body_h {
-        let mut line = LineBuf::new();
-        line.push_str("  ");
-        for (c, col) in columns.iter().enumerate() {
-            let cell = col.get(row).cloned().unwrap_or_default();
-            let w = cell.cols();
-            line.append(cell);
-            if c + 1 < columns.len() {
-                line.reset().spaces(col_w.saturating_sub(w));
+    (0..rows)
+        .map(|row| {
+            let mut line = LineBuf::new();
+            for col in &columns {
+                line.append(tui::pad(col.get(row).cloned().unwrap_or_default(), col_w));
             }
-        }
-        out.push(tui::truncate(line.into_line(), term_w));
-    }
-    while out.last().is_some_and(|l| tui::plain(l).trim().is_empty()) {
-        out.pop();
-    }
-    (out, cut)
+            tui::truncate(line.into_line(), w)
+        })
+        .collect()
 }
 
 /// Fit the EQ editor into `avail` rows of `term_w` columns: every line cut to
@@ -1543,7 +1551,7 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                 ui.view_mode = ui.help_return;
                 continue;
             }
-            if ui.view_mode == ViewMode::News {
+            if ui.view_mode.is_over() {
                 let rows = match k.code {
                     KeyCode::Up => -1,
                     KeyCode::Down => 1,
@@ -1729,14 +1737,7 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                         ui.set_status("Hi-Fi shows no cpu/mem — press T for another theme".to_string());
                         continue;
                     }
-                    // Minimal shows cpu/mem permanently in SIGNAL, so there is
-                    // nothing to toggle — say so instead of silently flipping a
-                    // flag that changes nothing on screen.
-                    if state.theme_kind() == crate::theme::ThemeKind::Minimal {
-                        ui.set_status("cpu/mem are always shown in this theme".to_string());
-                    } else {
-                        state.toggle_stats();
-                    }
+                    state.toggle_stats();
                 }
                 KeyEvent { code: KeyCode::Char('['), .. } => state.balance_left(),
                 KeyEvent { code: KeyCode::Char(']'), .. } => state.balance_right(),
@@ -2174,7 +2175,7 @@ fn mouse(state: &PlayerState, ui: &mut UiState, playlist: &[crate::track::Track]
         }
         K::ScrollUp | K::ScrollDown => {
             let down = matches!(m.kind, K::ScrollDown);
-            if ui.view_mode == ViewMode::News {
+            if ui.view_mode.is_over() {
                 ui.news_scroll = ui.news_scroll.saturating_add_signed(if down { WHEEL_ROWS as isize } else { -(WHEEL_ROWS as isize) });
                 return;
             }
@@ -4163,15 +4164,15 @@ mod ui_tests {
     fn the_key_list_fits_the_window_and_lists_every_key() {
         let p = crate::theme::palette(crate::theme::ThemeKind::Minimal);
         for (w, h) in [(40, 10), (80, 24), (120, 40), (200, 60)] {
-            let lines = help_layout(p, w, h).0;
-            assert!(lines.len() < h, "{w}×{h}: {} rows", lines.len());
+            let lines = help_lines(p, w, h);
             assert!(lines.iter().all(|l| visible_len(l) <= w), "{w}×{h}: a line overflows");
         }
         // A 100-column window holds two columns.
-        let two = help_layout(p, 100, 30).0;
-        assert!(two.iter().any(|l| tui::plain(l).contains("PLAYLIST")), "{two:#?}");
+        assert!(help_lines(p, 100, 30).iter().any(|l| tui::plain(l).contains("PLAYER") && tui::plain(l).chars().count() > 50));
         // Wide and tall enough: every key is there.
-        let text = help_layout(p, 200, 60).0.iter().map(|l| tui::plain(l)).collect::<Vec<_>>().join("\n");
+        let whole = help_lines(p, 200, 60);
+        assert!(whole.len() <= 60, "{} rows", whole.len());
+        let text = whole.iter().map(|l| tui::plain(l)).collect::<Vec<_>>().join("\n");
         for (_, keys) in crate::cli::KEYS {
             for (_, what) in *keys {
                 assert!(text.contains(what), "missing {what:?}");
@@ -4786,7 +4787,7 @@ mod ui_tests {
         let footer = "  [←→] band  [↑↓] gain (⇧ fine)  [t] type  [,.] Q  [<>] freq  [[]] preset  [0] reset  [e/Esc] close";
         for term_w in 10usize..130 {
             for avail in 0usize..45 {
-                let body = crate::eq_ui::render_eq_screen(&bands, 0, "Flat", '█', p, avail.saturating_sub(1));
+                let body = crate::eq_ui::render_eq_screen(&bands, 0, "Flat", '█', p, term_w, avail.saturating_sub(1));
                 let lines = fit_eq_screen(body, Line::raw(footer), term_w, avail);
                 assert!(lines.len() <= avail, "{} rows in a {avail}-row budget at width {term_w}", lines.len());
                 for l in &lines {
@@ -4968,7 +4969,7 @@ mod ui_tests {
         let analyser = VizAnalyser::new(48_000);
         for (kind, expect) in [
             (ThemeKind::Classic, ["Undertow", "pause", "clip ○"]),
-            (ThemeKind::Minimal, ["K  E  E  T", "Undertow", "NOW PLAYING"]),
+            (ThemeKind::Minimal, ["clip ○", "Undertow", "NOW PLAYING"]),
             (ThemeKind::HiFi, ["╔═ K E E T", "UNDERTOW", "┌─ PEAK METER"]),
         ] {
             state.set_theme(kind);
@@ -5034,7 +5035,7 @@ mod ui_tests {
             let text: String = (r.x..r.right()).map(|x| buf[(x, r.y)].symbol().to_string()).collect();
             let want = match view {
                 ViewMode::Player => "player",
-                ViewMode::Playlist => "library",
+                ViewMode::Playlist => "playlist",
                 _ => "lyrics",
             };
             assert_eq!(text, want, "the {view:?} tab's hit is off its title");
@@ -6360,7 +6361,6 @@ mod ui_tests {
                 whole += 1;
                 let shown: String = rows.concat().chars().filter(|c| *c != ' ').collect();
                 for line in lines {
-                    let line = if kind == ThemeKind::HiFi { line.to_uppercase() } else { line.to_string() };
                     let want: String = line.chars().filter(|c| *c != ' ').collect();
                     assert!(shown.contains(&want), "{kind:?} at {w}: {line:?} not whole in {rows:#?}");
                 }
@@ -7023,18 +7023,6 @@ mod ui_tests {
         ui.lyrics_unavailable = Some("LRCLIB busy, try again later");
         ui.set_lyrics(Some(crate::lyrics::parse_lyrics("words")));
         assert_eq!(ui.lyrics_unavailable, None);
-    }
-
-    #[test]
-    fn the_key_list_says_when_the_window_cuts_it() {
-        let state = PlayerState::new();
-        let playlist = vec![p("/a.flac")];
-        let mut ui = test_ui(1);
-        ui.view_mode = ViewMode::Help;
-        let rows = tui::testing::rows(&frame(&state, &mut ui, &playlist, 70, 16));
-        assert!(rows.iter().any(|r| r.contains("widen the window")), "cut, and says so: {rows:#?}");
-        let rows = tui::testing::rows(&frame(&state, &mut ui, &playlist, 240, 80));
-        assert!(!rows.iter().any(|r| r.contains("widen the window")), "whole: nothing to say");
     }
 
     #[test]
@@ -9044,5 +9032,227 @@ mod ui_tests {
         };
         assert!(placed(30));
         assert!(!placed(MIN_WINDOW.1 as u16), "{} rows of cover in a {}-row window", size.rows, MIN_WINDOW.1);
+    }
+
+    /// Where `text` starts in the frame.
+    fn find(buf: &ratatui::buffer::Buffer, text: &str) -> Option<(u16, u16)> {
+        let a = buf.area;
+        let first = text.chars().next()?.to_string();
+        (a.top()..a.bottom()).flat_map(|y| (a.left()..a.right()).map(move |x| (x, y))).find(|&(x, y)| {
+            buf[(x, y)].symbol() == first
+                && (x..a.right()).map(|x| buf[(x, y)].symbol()).collect::<String>().starts_with(text)
+        })
+    }
+
+    const THEMES: [crate::theme::ThemeKind; 3] =
+        [crate::theme::ThemeKind::Classic, crate::theme::ThemeKind::Minimal, crate::theme::ThemeKind::HiFi];
+
+    #[test]
+    fn the_key_list_scrolls_to_every_key() {
+        use event::MouseEventKind as K;
+        let state = PlayerState::new();
+        let mut playlist = vec![p("/a.flac")];
+        for (w, h) in [(80, 24), (120, 30), (200, 30)] {
+            let mut ui = test_ui(1);
+            press(&state, &mut ui, &mut playlist, &[KeyCode::Char('?')]);
+            let mut seen = String::new();
+            for _ in 0..crate::cli::KEYS.iter().map(|(_, k)| k.len() + 2).sum() {
+                seen.push_str(&tui::testing::rows(&frame(&state, &mut ui, &playlist, w, h)).join("\n"));
+                press(&state, &mut ui, &mut playlist, &[KeyCode::Down]);
+            }
+            for (_, what) in crate::cli::KEYS.iter().flat_map(|(_, k)| k.iter()) {
+                assert!(seen.contains(what), "{w}x{h}: {what:?} is out of reach");
+            }
+            assert!(!state.take_skip_next() && !state.take_skip_prev(), "the arrows scroll, and skip no song");
+            let end = tui::testing::rows(&frame(&state, &mut ui, &playlist, w, h));
+            mouse(&state, &mut ui, &playlist, click(K::ScrollUp, 40, 10));
+            assert_ne!(tui::testing::rows(&frame(&state, &mut ui, &playlist, w, h)), end, "{w}x{h}: the wheel too");
+        }
+    }
+
+    #[test]
+    fn a_standard_window_offers_the_key_list_and_the_way_out() {
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        for kind in THEMES {
+            state.set_theme(kind);
+            let text = tui::testing::rows(&frame(&state, &mut test_ui(1), &playlist, 80, 24)).join("\n").to_lowercase();
+            for hint in ["play/pause", "keys", "vol", "quit"] {
+                assert!(text.contains(hint), "{kind:?}: no {hint:?} in\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn minimal_shows_the_play_modes_and_the_stats_on_request() {
+        let state = PlayerState::new();
+        state.set_theme(crate::theme::ThemeKind::Minimal);
+        let mut playlist = vec![p("/a.flac")];
+        let mut ui = test_ui(1);
+        ui.shuffle = true;
+        state.repeat_mode.store(crate::state::RepeatMode::All as u8, Ordering::Relaxed);
+        // 80 columns have no SIGNAL block: the line under the bar has them.
+        for w in [80, 120] {
+            let text = tui::testing::rows(&frame(&state, &mut ui, &playlist, w, 40)).join("\n");
+            assert!(text.contains("shuffle") && text.contains("repeat"), "{w}:\n{text}");
+            assert!(!text.contains("cpu"), "{w}:\n{text}");
+        }
+        press(&state, &mut ui, &mut playlist, &[KeyCode::Char('i')]);
+        for w in [80, 120] {
+            let text = tui::testing::rows(&frame(&state, &mut ui, &playlist, w, 40)).join("\n");
+            assert!(text.contains("cpu") && text.contains("mem") && text.contains("shuffle"), "{w}:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_docked_panels_title_is_not_drawn_in_its_borders_colour() {
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        for kind in THEMES {
+            state.set_theme(kind);
+            let mut ui = test_ui(1);
+            ui.docked = vec![ViewMode::Lyrics];
+            let buf = frame(&state, &mut ui, &playlist, 160, 60);
+            assert!(ui.docked_shown.contains(&ViewMode::Lyrics), "{kind:?}");
+            let (r, _) = *ui.hits.iter().find(|(_, h)| *h == Hit::Panel(ViewMode::Lyrics)).unwrap();
+            let title = (r.x..r.right()).find(|&x| buf[(x, r.y)].symbol().eq_ignore_ascii_case("l")).unwrap();
+            assert_ne!(buf[(title, r.y)].fg, buf[(r.x, r.y)].fg, "{kind:?}");
+        }
+    }
+
+    /// WCAG contrast of two truecolours.
+    fn contrast(a: ratatui::style::Color, b: ratatui::style::Color) -> f32 {
+        let luma = |c| {
+            let ratatui::style::Color::Rgb(r, g, b) = c else { panic!("{c:?} is not a truecolour") };
+            let lin = |v: u8| { let v = v as f32 / 255.0; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } };
+            0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+        };
+        let (a, b) = (luma(a), luma(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    /// Minimal and Hi-Fi bring their own ground, so their colours read on a
+    /// light terminal too; Classic keeps the terminal's.
+    #[test]
+    fn minimal_and_hifi_paint_their_ground_under_everything() {
+        use ratatui::style::{Color, Modifier};
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        for kind in THEMES {
+            state.set_theme(kind);
+            let pal = crate::theme::palette(kind);
+            for (view, too_small) in [(ViewMode::Player, false), (ViewMode::Playlist, false), (ViewMode::Help, false), (ViewMode::Eq, false), (ViewMode::Player, true)] {
+                let mut ui = test_ui(1);
+                ui.view_mode = view;
+                ui.too_small = too_small;
+                let buf = frame(&state, &mut ui, &playlist, 120, 40);
+                if kind == crate::theme::ThemeKind::Classic {
+                    assert_eq!(buf[(0, 0)].bg, Color::Reset, "Classic leaves the ground to the terminal");
+                    continue;
+                }
+                let ground = buf[(0, 0)].bg;
+                assert!(contrast(pal.dim.fg.expect("a dim colour"), ground) >= 4.5, "{kind:?}: dim text");
+                for c in &buf.content {
+                    assert!(c.bg != Color::Reset && c.fg != Color::Reset, "{kind:?} {view:?}: {c:?}");
+                    assert!(!c.modifier.contains(Modifier::DIM), "{kind:?} {view:?}: dimmed twice: {c:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lyrics_mark_the_current_line_and_dim_only_the_past() {
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        for kind in THEMES {
+            state.set_theme(kind);
+            let pal = crate::theme::palette(kind);
+            let mut ui = test_ui(1);
+            ui.set_lyrics(Some(crate::lyrics::parse_lyrics("[00:01.00]Gone by\n[00:02.00]Right now\n[00:09.00]Yet to come")));
+            ui.lyrics_offset = 3.0;
+            ui.view_mode = ViewMode::Lyrics;
+            let buf = frame(&state, &mut ui, &playlist, 120, 40);
+            assert!(find(&buf, "▸ Right now").is_some(), "{kind:?}: {:#?}", tui::testing::rows(&buf));
+            let fg = |t| buf[find(&buf, t).unwrap_or_else(|| panic!("{kind:?}: no {t:?}"))].fg;
+            assert_ne!(Some(fg("Yet to come")), pal.dim.fg, "{kind:?}");
+            if kind == crate::theme::ThemeKind::HiFi {
+                assert_eq!(Some(fg("Gone by")), pal.dim.fg);
+            }
+        }
+    }
+
+    #[test]
+    fn hifi_keeps_its_signal_lamps_in_a_standard_window() {
+        let (state, mut ui, playlist) = hifi(1);
+        let rows = tui::testing::rows(&frame(&state, &mut ui, &playlist, 80, 24));
+        for row in ["SIGNAL", "OUT", "XFEED", "BUF", "PLAY"] {
+            assert!(rows.iter().any(|r| r.contains(row)), "no {row}: {rows:#?}");
+        }
+    }
+
+    #[test]
+    fn the_eq_offers_its_fix_whole_and_spreads_its_faders() {
+        let (state, mut ui, playlist) = hifi(1);
+        let mut bands = state.eq_bands_array();
+        bands[9].gain = 12.0;
+        state.set_eq_bands(&bands);
+        state.eq_custom.store(true, Ordering::Relaxed);
+        ui.view_mode = ViewMode::Eq;
+        for (kind, w) in [(THEMES[0], 120), (THEMES[1], 120), (THEMES[2], 80), (THEMES[2], 120)] {
+            state.set_theme(kind);
+            let buf = frame(&state, &mut ui, &playlist, w, 40);
+            assert!(find(&buf, "[a] fix").is_some(), "{kind:?} {w}: {:#?}", tui::testing::rows(&buf));
+            if w == 120 {
+                assert!(find(&buf, "16k").unwrap().0 > 85, "{kind:?}: the faders stay on the left");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_and_minimal_name_the_artist_in_the_playlist() {
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac"), p("/b.flac")];
+        for kind in [THEMES[0], THEMES[1]] {
+            state.set_theme(kind);
+            let mut ui = test_ui(2);
+            ui.metadata_cache.set_artist_album_for_test(1, "Arctic Monkeys", "AM");
+            ui.view_mode = ViewMode::Playlist;
+            // One pane, so the tree does not name it.
+            let buf = frame(&state, &mut ui, &playlist, 80, 40);
+            let (_, y) = find(&buf, "Arctic Monkeys").unwrap_or_else(|| panic!("{kind:?}"));
+            assert!(tui::testing::rows(&buf)[y as usize].contains("02"), "{kind:?}: on the track's row");
+        }
+    }
+
+    #[test]
+    fn every_theme_names_the_output_device_and_the_playlist() {
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        for kind in THEMES {
+            state.set_theme(kind);
+            let mut ui = test_ui(1);
+            ui.device_name = "FiiO KA17".into();
+            let player = tui::testing::rows(&frame(&state, &mut ui, &playlist, 120, 40)).join("\n").to_lowercase();
+            assert!(player.contains("fiio ka17"), "{kind:?}:\n{player}");
+            ui.view_mode = ViewMode::Playlist;
+            let panel = tui::testing::rows(&frame(&state, &mut ui, &playlist, 120, 40)).join("\n").to_lowercase();
+            for text in [player, panel] {
+                assert!(text.contains("playlist") && !text.contains("library"), "{kind:?}:\n{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn classic_dims_the_play_modes_that_are_off() {
+        use ratatui::style::Modifier;
+        let state = PlayerState::new();
+        let playlist = vec![p("/a.flac")];
+        let mut ui = test_ui(1);
+        for on in [false, true] {
+            ui.shuffle = on;
+            let buf = frame(&state, &mut ui, &playlist, 120, 40);
+            let (x, y) = find(&buf, if on { "shuffle ● on" } else { "shuffle ○ off" }).expect("the shuffle lamp");
+            assert_eq!(buf[(x + 10, y)].modifier.contains(Modifier::DIM), !on);
+        }
     }
 }
