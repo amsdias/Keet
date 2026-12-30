@@ -949,7 +949,7 @@ dependencies = [
 
 [[package]]
 name = "keet"
-version = "2.5.0"
+version = "2.5.1"
 dependencies = [
  "alsa",
  "audioadapter-buffers",

@@ -2,6 +2,36 @@
 
 https://github.com/amsdias/Keet
 
+## 2.5.1
+
+A release of fixes, after a design review of the three themes and a second review of the program.
+
+### Themes
+
+- Minimal and Hi-Fi paint their own dark background, so they can be read in a light terminal too. Classic keeps the terminal's.
+- The key list (`?`) scrolls with the arrows and the mouse wheel. In a small window some keys could not be seen.
+- The key bars of Minimal and Hi-Fi name `?`, the volume and `q`, also in an 80-column window.
+- Minimal and Hi-Fi show the output device.
+- Minimal shows shuffle and repeat, and `i` now turns its CPU and memory numbers on and off.
+- Hi-Fi has its signal lamps in an 80x24 window too, and shows lyrics as they are written, no longer in capitals.
+- The current line of the lyrics has a mark in Minimal too.
+- The EQ window spreads its faders over its width, and `a`, which sets the right preamp, is offered first. It could be cut off.
+- The list of songs is called "playlist" in every theme.
+- Classic names the artist after each title in the playlist, as Minimal does.
+- An artist tag with only spaces in it shows as "Unknown Artist".
+
+### Playback
+
+- With repeat on, a drive that was away for a moment no longer leaves only the first song playing: each new round tries every file again.
+- A new round waits at most 5 seconds for a server that does not answer.
+- No theme says "track 3 of 2" between two rounds any more.
+- A saved volume above 150% is brought back to 150%.
+
+### Starting Keet
+
+- When the last session cannot be opened, because its server is off or its folder is empty, Keet shows the folder picker and says why. It used to close.
+- A theme, preset or mode name that Keet does not know, in `config.json` or in an option, is said on screen. It used to be ignored in silence.
+
 ## 2.5.0
 
 ### New
