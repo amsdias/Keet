@@ -248,8 +248,8 @@ fn info_lines(
     let modes_line = fit_segments(&modes, &Line::raw("   "), width);
 
     // track 4 of 11 · next Glasswork — Ines Varela
-    let total = state.total_tracks.load(Ordering::Relaxed);
-    let mut next_items = vec![tui::line(format!("track {} of {total}", idx + 1), p.dim)];
+    let (track, total) = state.place();
+    let mut next_items = vec![tui::line(format!("track {track} of {total}"), p.dim)];
     match next_index(ui, state, playlist) {
         Some(n) => {
             let mut l = LineBuf::new();
@@ -490,8 +490,7 @@ pub fn draw(f: &mut Frame, cx: &mut Ctx) {
         }
         cx.ui.cover_block_intact = false;
         let state = cx.state;
-        let track = state.current_track.load(Ordering::Relaxed) + 1;
-        let total = state.total_tracks.load(Ordering::Relaxed);
+        let (track, total) = state.place();
         let (icon, icon_style) = if state.is_paused() { ("‖", p.fg) } else { ("▶", p.accent) };
         let mut head = LineBuf::new();
         head.styled(&format!("[{track}/{total}]"), p.dim).reset().push(' ').styled(icon, icon_style).reset().push(' ');

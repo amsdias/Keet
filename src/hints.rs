@@ -81,8 +81,6 @@ pub struct Look {
     pub sep: Line<'static>,
 }
 
-/// The keys in a hint's key text, each with its column offset and width
-/// within it.
 /// The key a glyph in key text stands for (None: a separator).
 fn key_of_glyph(c: char) -> Option<KeyCode> {
     match c {
@@ -100,6 +98,8 @@ fn key_of_glyph(c: char) -> Option<KeyCode> {
     }
 }
 
+/// The keys in a hint's key text, each with its column offset and width
+/// within it.
 pub fn keys_of(text: &str) -> Vec<(usize, usize, Key)> {
     let none = KeyModifiers::NONE;
     match text {

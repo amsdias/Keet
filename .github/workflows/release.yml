@@ -32,11 +32,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      # The release's text is this version's part of CHANGELOG.md, which Keet
-      # also shows after an update: no tag without it.
-      - name: Check the release notes
+      # No tag without its version in Cargo.toml, nor without its part of
+      # CHANGELOG.md: the release's text, which Keet also shows after an update.
+      - name: Check the version and the release notes
         if: runner.os == 'Linux'
-        run: grep -qxF "## ${GITHUB_REF_NAME#v}" CHANGELOG.md
+        run: |
+          grep -qxF "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          grep -qxF "## ${GITHUB_REF_NAME#v}" CHANGELOG.md
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@7e38f4b43b4db5c8dd498af069a4f6196df1d067 # master
@@ -48,8 +50,7 @@ jobs:
         uses: ./.github/actions/linux-deps
 
       # --locked, here and below: a Cargo.lock that no longer matches
-      # Cargo.toml (a tag with no version bump) stops the release instead of
-      # being rewritten in silence.
+      # Cargo.toml stops the release instead of being rewritten in silence.
       - name: Test
         run: cargo test --workspace --locked
 
@@ -87,20 +88,6 @@ jobs:
         with:
           toolchain: ${{ env.RUST_VERSION }}
           targets: ${{ matrix.extra_target && format('{0},{1}', matrix.target, matrix.extra_target) || matrix.target }}
-
-      # Sync Cargo.toml version with the git tag (strip leading 'v')
-      - name: Set version from tag (Linux/macOS)
-        if: matrix.os != 'windows-latest'
-        run: |
-          VERSION="${{ github.ref_name }}"
-          VERSION="${VERSION#v}"
-          sed -i.bak "s/^version = \".*\"/version = \"$VERSION\"/" Cargo.toml
-
-      - name: Set version from tag (Windows)
-        if: matrix.os == 'windows-latest'
-        run: |
-          $version = "${{ github.ref_name }}" -replace '^v', ''
-          (Get-Content Cargo.toml) -replace '^version = ".*"', "version = `"$version`"" | Set-Content Cargo.toml
 
       - name: Install Linux deps
         if: matrix.os == 'ubuntu-latest'

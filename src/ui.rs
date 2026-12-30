@@ -1165,6 +1165,209 @@ pub fn input_waiting(ui: &UiState) -> bool {
     !ui.pressed.is_empty() || ui.deferred_event.is_some()
 }
 
+/// What a panel did with a key.
+enum Took {
+    /// Not one of its own: the player's keys may have it.
+    No,
+    /// Done: on to the next key waiting.
+    Next,
+    /// Done, and main must act on it (a jump, an edited list) before the
+    /// next key: the rest waits for the next pass.
+    Pass,
+}
+
+/// The lyrics' own keys; false: not one of them.
+fn lyrics_key(ui: &mut UiState, playlist: &[crate::track::Track], k: KeyEvent) -> bool {
+    match k {
+        // Screen rows (wrapped lines take several), applied by
+        // the next frame (`UiState::lyrics_step`).
+        KeyEvent { code: KeyCode::Char('w'), .. } => ui.scroll_lyrics(-1),
+        KeyEvent { code: KeyCode::Char('s'), .. } => ui.scroll_lyrics(1),
+        // Back to the song after scrolling away: focusing the
+        // panel keeps it where it was left, so this is the way.
+        KeyEvent { code: KeyCode::Enter, .. } => {
+            ui.lyrics_auto_scroll = true;
+            ui.lyrics_step = 0;
+        }
+        KeyEvent { code: KeyCode::Char('d'), .. } => set_lyrics_offset(ui, playlist, ui.lyrics_offset + 0.5),
+        KeyEvent { code: KeyCode::Char('a'), .. } => set_lyrics_offset(ui, playlist, ui.lyrics_offset - 0.5),
+        KeyEvent { code: KeyCode::Char('0'), .. } => set_lyrics_offset(ui, playlist, 0.0),
+        KeyEvent { code: KeyCode::Esc, .. } |
+        KeyEvent { code: KeyCode::Char('y'), .. } => ui.view_mode = ViewMode::Player,
+        _ => return false, // Fall through to global keys
+    }
+    true
+}
+
+/// The EQ editor's own keys: arrows select and adjust bands; t / , . / < >
+/// edit the selected band's filter type, Q and frequency; brackets cycle
+/// presets. False: not one of them.
+fn eq_key(state: &PlayerState, ui: &mut UiState, k: KeyEvent) -> bool {
+    match k {
+        KeyEvent { code: KeyCode::Left, .. } => ui.eq_band = ui.eq_band.saturating_sub(1),
+        KeyEvent { code: KeyCode::Right, .. } => {
+            if ui.eq_band + 1 < crate::eq::EQ_BANDS {
+                ui.eq_band += 1;
+            }
+        }
+        KeyEvent { code: KeyCode::Up, modifiers, .. } => {
+            // Plain: 0.5 dB. Shift: 0.1 dB fine step, enough to
+            // dial in AutoEq-style fractional gains exactly.
+            let step = if modifiers.contains(KeyModifiers::SHIFT) { 0.1 } else { 0.5 };
+            state.nudge_eq_gain(ui.eq_band, step);
+        }
+        KeyEvent { code: KeyCode::Down, modifiers, .. } => {
+            let step = if modifiers.contains(KeyModifiers::SHIFT) { 0.1 } else { 0.5 };
+            state.nudge_eq_gain(ui.eq_band, -step);
+        }
+        KeyEvent { code: KeyCode::Char('['), .. } => state.step_eq_preset(-1),
+        KeyEvent { code: KeyCode::Char(']'), .. } => state.step_eq_preset(1),
+        KeyEvent { code: KeyCode::Char('t'), .. } => { state.cycle_eq_type(ui.eq_band, 1); }
+        KeyEvent { code: KeyCode::Char('T'), .. } => { state.cycle_eq_type(ui.eq_band, -1); }
+        KeyEvent { code: KeyCode::Char(','), .. } => { state.nudge_eq_q(ui.eq_band, -1); }
+        KeyEvent { code: KeyCode::Char('.'), .. } => { state.nudge_eq_q(ui.eq_band, 1); }
+        KeyEvent { code: KeyCode::Char('<'), .. } => { state.nudge_eq_freq(ui.eq_band, -1); }
+        KeyEvent { code: KeyCode::Char('>'), .. } => { state.nudge_eq_freq(ui.eq_band, 1); }
+        KeyEvent { code: KeyCode::Char('a'), .. } => {
+            // Set the preamp the headroom row suggests.
+            let rate = match state.output_rate.load(Ordering::Relaxed) {
+                0 => 48_000.0,
+                r => r as f32,
+            };
+            let h = crate::eq::headroom(&state.eq_bands_array(), state.eq_preamp_db(), rate);
+            if let Some(db) = h.suggested_preamp {
+                state.set_eq_preamp_edited(db);
+            }
+        }
+        KeyEvent { code: KeyCode::Char('0'), .. } => {
+            // Restore the selected band's graphic default
+            // (peak, ISO centre, 0 dB, Q 1.41).
+            state.reset_eq_band(ui.eq_band);
+        }
+        KeyEvent { code: KeyCode::Esc, .. } => ui.view_mode = ui.eq_return,
+        _ => return false, // Fall through to global keys (E/L close, q, space, …)
+    }
+    true
+}
+
+/// The library's own keys, in the list or the tree. Tab flips between them.
+fn library_key(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>, k: KeyEvent) -> Took {
+    if k.code == KeyCode::Tab {
+        set_pane(ui, !ui.library_tree_mode);
+        if ui.library_tree_mode {
+            ui.tree_dirty = true;
+        }
+        return Took::Pass;
+    }
+    if ui.library_tree_mode { tree_key(state, ui, playlist, k) } else { list_key(state, ui, playlist, k) }
+}
+
+fn tree_key(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>, k: KeyEvent) -> Took {
+    // The key before this one, in the same pass, may have
+    // edited the list: the rows' positions were the old ones,
+    // and `d` removed the track beside the one it was on.
+    if ui.tree_gen != ui.playlist_gen {
+        rebuild_library_tree(ui, playlist);
+    }
+    match k {
+        KeyEvent { code: KeyCode::Up, .. } => tree_move(ui, -1),
+        KeyEvent { code: KeyCode::Down, .. } => tree_move(ui, 1),
+        KeyEvent { code: KeyCode::Left, .. } => tree_collapse_under_cursor(ui),
+        KeyEvent { code: KeyCode::Right, .. } => tree_expand_under_cursor(ui),
+        KeyEvent { code: KeyCode::Enter, .. } => {
+            if let Some(idx) = tree_cursor_play_index(ui).filter(|&i| i < playlist.len()) {
+                state.jump_to(idx);
+            }
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Char('/'), .. } => {
+            // Seed with the current filter so `/` edits, not resets it.
+            ui.input_mode = InputMode::Search(TextInput::with(&ui.tree_filter));
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::PageUp, .. } => tree_page(ui, -1),
+        KeyEvent { code: KeyCode::PageDown, .. } => tree_page(ui, 1),
+        KeyEvent { code: KeyCode::Char('u'), modifiers, .. }
+            if modifiers.contains(KeyModifiers::CONTROL) => tree_page(ui, -1),
+        KeyEvent { code: KeyCode::Char('d'), modifiers, .. }
+            if modifiers.contains(KeyModifiers::CONTROL) => tree_page(ui, 1),
+        KeyEvent { code: KeyCode::Char('d'), .. }
+        | KeyEvent { code: KeyCode::Delete, .. } => {
+            tree_remove_under_cursor(state, ui, playlist);
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Home, .. } => ui.tree_cursor = 0,
+        KeyEvent { code: KeyCode::End, .. } => ui.tree_cursor = tree_visible_len(ui).saturating_sub(1),
+        KeyEvent { code: KeyCode::Char('g'), .. } => ui.tree_cursor = 0,
+        KeyEvent { code: KeyCode::Char('G'), .. } => ui.tree_cursor = tree_visible_len(ui).saturating_sub(1),
+        KeyEvent { code: KeyCode::Esc, .. } => {
+            // Esc clears an active filter first, then exits the library.
+            if ui.tree_filter.is_empty() {
+                ui.view_mode = ViewMode::Player;
+            } else {
+                ui.tree_filter.clear();
+                refresh_tree_rows(ui);
+                ui.tree_cursor = 0;
+                ui.tree_scroll = 0;
+            }
+            return Took::Pass;
+        }
+        _ => return Took::No, // fall through to global keys (L, Y, space, q, v, b, …)
+    }
+    Took::Next
+}
+
+fn list_key(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>, k: KeyEvent) -> Took {
+    match k {
+        KeyEvent { code: KeyCode::Up, .. } => playlist_cursor_up(ui),
+        KeyEvent { code: KeyCode::Down, .. } => playlist_cursor_down(ui, playlist),
+        KeyEvent { code: KeyCode::Home, .. } => playlist_cursor_home(ui),
+        KeyEvent { code: KeyCode::End, .. } => playlist_cursor_end(ui, playlist),
+        KeyEvent { code: KeyCode::PageUp, .. } => playlist_cursor_page_up(ui),
+        KeyEvent { code: KeyCode::PageDown, .. } => playlist_cursor_page_down(ui, playlist),
+        // Vim-style fallbacks for Mac keyboards that lack Home/End/PgUp/PgDn.
+        KeyEvent { code: KeyCode::Char('g'), .. } => playlist_cursor_home(ui),
+        KeyEvent { code: KeyCode::Char('G'), .. } => playlist_cursor_end(ui, playlist),
+        KeyEvent { code: KeyCode::Char('u'), modifiers, .. } if modifiers.contains(KeyModifiers::CONTROL) => playlist_cursor_page_up(ui),
+        KeyEvent { code: KeyCode::Char('d'), modifiers, .. } if modifiers.contains(KeyModifiers::CONTROL) => playlist_cursor_page_down(ui, playlist),
+        KeyEvent { code: KeyCode::Char('S'), .. } => {
+            sort_playlist_by_tags(state, ui, playlist, false);
+            if !list_search_open(ui) {
+                ui.cursor = ui.current;
+            }
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Enter, .. } => {
+            let Some(target) = shown_track(ui, ui.cursor) else { return Took::Pass };
+            // Never a jump past the end: the playlist loop would
+            // see current >= len, and with repeat off Keet exits.
+            if target < playlist.len() {
+                state.jump_to(target);
+            }
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Char('/'), .. } => {
+            ui.input_mode = InputMode::Search(TextInput::new());
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Char('a'), .. } => {
+            enqueue_track(state, ui, playlist);
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Char('d'), .. } |
+        KeyEvent { code: KeyCode::Delete, .. } => {
+            remove_track(state, ui, playlist);
+            return Took::Pass;
+        }
+        KeyEvent { code: KeyCode::Esc, .. } => {
+            ui.view_mode = ViewMode::Player;
+            return Took::Pass;
+        }
+        _ => return Took::No, // Fall through to global keys
+    }
+    Took::Next
+}
+
 pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crate::track::Track>) -> bool {
     serve_producer(state, ui, playlist);
     // Drain all pending events for responsive input
@@ -1305,47 +1508,14 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                 continue;
             }
 
-            // Lyrics view keys (when in Normal input mode), never with Ctrl or
-            // Alt: Ctrl+D pages the playlist, and pressed here by habit it
-            // shifted the lyrics half a second and saved that for the track.
-            if ui.view_mode == ViewMode::Lyrics && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) {
-                match k {
-                    // Screen rows (wrapped lines take several), applied by
-                    // the next frame (`UiState::lyrics_step`).
-                    KeyEvent { code: KeyCode::Char('w'), .. } => {
-                        ui.scroll_lyrics(-1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('s'), .. } => {
-                        ui.scroll_lyrics(1);
-                        continue;
-                    }
-                    // Back to the song after scrolling away: focusing the
-                    // panel keeps it where it was left, so this is the way.
-                    KeyEvent { code: KeyCode::Enter, .. } => {
-                        ui.lyrics_auto_scroll = true;
-                        ui.lyrics_step = 0;
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('d'), .. } => {
-                        set_lyrics_offset(ui, playlist, ui.lyrics_offset + 0.5);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('a'), .. } => {
-                        set_lyrics_offset(ui, playlist, ui.lyrics_offset - 0.5);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('0'), .. } => {
-                        set_lyrics_offset(ui, playlist, 0.0);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Esc, .. } |
-                    KeyEvent { code: KeyCode::Char('y'), .. } => {
-                        ui.view_mode = ViewMode::Player;
-                        continue;
-                    }
-                    _ => {} // Fall through to global keys
-                }
+            // Never with Ctrl or Alt: Ctrl+D pages the playlist, and pressed
+            // here by habit it shifted the lyrics half a second and saved that
+            // for the track.
+            if ui.view_mode == ViewMode::Lyrics
+                && !k.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && lyrics_key(ui, playlist, k)
+            {
+                continue;
             }
 
             // The tab panel's keys, never with Ctrl or Alt either.
@@ -1389,236 +1559,15 @@ pub fn poll_input(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<crat
                 }
             }
 
-            // EQ editor keys: arrows select/adjust bands; t / , . / < > edit the
-            // selected band's filter type, Q and frequency; brackets cycle presets.
-            if ui.view_mode == ViewMode::Eq {
-                match k {
-                    KeyEvent { code: KeyCode::Left, .. } => {
-                        ui.eq_band = ui.eq_band.saturating_sub(1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Right, .. } => {
-                        if ui.eq_band + 1 < crate::eq::EQ_BANDS {
-                            ui.eq_band += 1;
-                        }
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Up, modifiers, .. } => {
-                        // Plain: 0.5 dB. Shift: 0.1 dB fine step, enough to
-                        // dial in AutoEq-style fractional gains exactly.
-                        let step = if modifiers.contains(KeyModifiers::SHIFT) { 0.1 } else { 0.5 };
-                        state.nudge_eq_gain(ui.eq_band, step);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Down, modifiers, .. } => {
-                        let step = if modifiers.contains(KeyModifiers::SHIFT) { 0.1 } else { 0.5 };
-                        state.nudge_eq_gain(ui.eq_band, -step);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('['), .. } => {
-                        state.step_eq_preset(-1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char(']'), .. } => {
-                        state.step_eq_preset(1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('t'), .. } => {
-                        state.cycle_eq_type(ui.eq_band, 1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('T'), .. } => {
-                        state.cycle_eq_type(ui.eq_band, -1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char(','), .. } => {
-                        state.nudge_eq_q(ui.eq_band, -1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('.'), .. } => {
-                        state.nudge_eq_q(ui.eq_band, 1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('<'), .. } => {
-                        state.nudge_eq_freq(ui.eq_band, -1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('>'), .. } => {
-                        state.nudge_eq_freq(ui.eq_band, 1);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('a'), .. } => {
-                        // Set the preamp the headroom row suggests.
-                        let rate = match state.output_rate.load(Ordering::Relaxed) {
-                            0 => 48_000.0,
-                            r => r as f32,
-                        };
-                        let h = crate::eq::headroom(&state.eq_bands_array(), state.eq_preamp_db(), rate);
-                        if let Some(db) = h.suggested_preamp {
-                            state.set_eq_preamp_edited(db);
-                        }
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('0'), .. } => {
-                        // Restore the selected band's graphic default
-                        // (peak, ISO centre, 0 dB, Q 1.41).
-                        state.reset_eq_band(ui.eq_band);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Esc, .. } => {
-                        ui.view_mode = ui.eq_return;
-                        continue;
-                    }
-                    _ => {} // Fall through to global keys (E/L close, q, space, …)
-                }
+            if ui.view_mode == ViewMode::Eq && eq_key(state, ui, k) {
+                continue;
             }
 
-            // Playlist view keys (when in Normal input mode)
             if ui.view_mode == ViewMode::Playlist {
-                // Tab flips the library between the flat list and the artist→album tree.
-                if matches!(k, KeyEvent { code: KeyCode::Tab, .. }) {
-                    set_pane(ui, !ui.library_tree_mode);
-                    if ui.library_tree_mode {
-                        ui.tree_dirty = true;
-                    }
-                    return false;
-                }
-                if ui.library_tree_mode {
-                    // The key before this one, in the same pass, may have
-                    // edited the list: the rows' positions were the old ones,
-                    // and `d` removed the track beside the one it was on.
-                    if ui.tree_gen != ui.playlist_gen {
-                        rebuild_library_tree(ui, playlist);
-                    }
-                    match k {
-                        KeyEvent { code: KeyCode::Up, .. } => { tree_move(ui, -1); continue; }
-                        KeyEvent { code: KeyCode::Down, .. } => { tree_move(ui, 1); continue; }
-                        KeyEvent { code: KeyCode::Left, .. } => { tree_collapse_under_cursor(ui); continue; }
-                        KeyEvent { code: KeyCode::Right, .. } => { tree_expand_under_cursor(ui); continue; }
-                        KeyEvent { code: KeyCode::Enter, .. } => {
-                            if let Some(idx) = tree_cursor_play_index(ui).filter(|&i| i < playlist.len()) {
-                                state.jump_to(idx);
-                            }
-                            return false;
-                        }
-                        KeyEvent { code: KeyCode::Char('/'), .. } => {
-                            // Seed with the current filter so `/` edits, not resets it.
-                            ui.input_mode = InputMode::Search(TextInput::with(&ui.tree_filter));
-                            return false;
-                        }
-                        KeyEvent { code: KeyCode::PageUp, .. } => { tree_page(ui, -1); continue; }
-                        KeyEvent { code: KeyCode::PageDown, .. } => { tree_page(ui, 1); continue; }
-                        KeyEvent { code: KeyCode::Char('u'), modifiers, .. }
-                            if modifiers.contains(KeyModifiers::CONTROL) => { tree_page(ui, -1); continue; }
-                        KeyEvent { code: KeyCode::Char('d'), modifiers, .. }
-                            if modifiers.contains(KeyModifiers::CONTROL) => { tree_page(ui, 1); continue; }
-                        KeyEvent { code: KeyCode::Char('d'), .. }
-                        | KeyEvent { code: KeyCode::Delete, .. } => {
-                            tree_remove_under_cursor(state, ui, playlist);
-                            return false;
-                        }
-                        KeyEvent { code: KeyCode::Home, .. } => { ui.tree_cursor = 0; continue; }
-                        KeyEvent { code: KeyCode::End, .. } => {
-                            ui.tree_cursor = tree_visible_len(ui).saturating_sub(1);
-                            continue;
-                        }
-                        KeyEvent { code: KeyCode::Char('g'), .. } => { ui.tree_cursor = 0; continue; }
-                        KeyEvent { code: KeyCode::Char('G'), .. } => {
-                            ui.tree_cursor = tree_visible_len(ui).saturating_sub(1);
-                            continue;
-                        }
-                        KeyEvent { code: KeyCode::Esc, .. } => {
-                            // Esc clears an active filter first, then exits the library.
-                            if ui.tree_filter.is_empty() {
-                                ui.view_mode = ViewMode::Player;
-                            } else {
-                                ui.tree_filter.clear();
-                                refresh_tree_rows(ui);
-                                ui.tree_cursor = 0;
-                                ui.tree_scroll = 0;
-                            }
-                            return false;
-                        }
-                        _ => {} // fall through to global keys (L, Y, space, q, v, b, …)
-                    }
-                } else {
-                match k {
-                    KeyEvent { code: KeyCode::Up, .. } => {
-                        playlist_cursor_up(ui);
-                        continue; // Drain remaining events for smooth scrolling
-                    }
-                    KeyEvent { code: KeyCode::Down, .. } => {
-                        playlist_cursor_down(ui, playlist);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Home, .. } => {
-                        playlist_cursor_home(ui);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::End, .. } => {
-                        playlist_cursor_end(ui, playlist);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::PageUp, .. } => {
-                        playlist_cursor_page_up(ui);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::PageDown, .. } => {
-                        playlist_cursor_page_down(ui, playlist);
-                        continue;
-                    }
-                    // Vim-style fallbacks for Mac keyboards that lack Home/End/PgUp/PgDn.
-                    KeyEvent { code: KeyCode::Char('g'), .. } => {
-                        playlist_cursor_home(ui);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('G'), .. } => {
-                        playlist_cursor_end(ui, playlist);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('u'), modifiers, .. } if modifiers.contains(KeyModifiers::CONTROL) => {
-                        playlist_cursor_page_up(ui);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('d'), modifiers, .. } if modifiers.contains(KeyModifiers::CONTROL) => {
-                        playlist_cursor_page_down(ui, playlist);
-                        continue;
-                    }
-                    KeyEvent { code: KeyCode::Char('S'), .. } => {
-                        sort_playlist_by_tags(state, ui, playlist, false);
-                        if !list_search_open(ui) {
-                            ui.cursor = ui.current;
-                        }
-                        return false;
-                    }
-                    KeyEvent { code: KeyCode::Enter, .. } => {
-                        let Some(target) = shown_track(ui, ui.cursor) else { return false };
-                        // Never a jump past the end: the playlist loop would
-                        // see current >= len, and with repeat off Keet exits.
-                        if target < playlist.len() {
-                            state.jump_to(target);
-                        }
-                        return false;
-                    }
-                    KeyEvent { code: KeyCode::Char('/'), .. } => {
-                        ui.input_mode = InputMode::Search(TextInput::new());
-                        return false;
-                    }
-                    KeyEvent { code: KeyCode::Char('a'), .. } => {
-                        enqueue_track(state, ui, playlist);
-                        return false;
-                    }
-                    KeyEvent { code: KeyCode::Char('d'), .. } |
-                    KeyEvent { code: KeyCode::Delete, .. } => {
-                        remove_track(state, ui, playlist);
-                        return false;
-                    }
-                    KeyEvent { code: KeyCode::Esc, .. } => {
-                        ui.view_mode = ViewMode::Player;
-                        return false;
-                    }
-                    _ => {} // Fall through to global keys
-                }
+                match library_key(state, ui, playlist, k) {
+                    Took::No => {}
+                    Took::Next => continue,
+                    Took::Pass => return false,
                 }
             }
 
@@ -3748,7 +3697,7 @@ pub fn poll_rescan(state: &PlayerState, ui: &mut UiState, playlist: &mut Vec<cra
     match (landed, ui.rescan_quiet.take()) {
         (Some(result), None) => finish_rescan(state, ui, playlist, &result),
         (Some(result), Some(name)) => finish_update(state, ui, playlist, &result, &name),
-        (None, _) => {}
+        (None, _) => ui.queue_notice("list not updated: the rescan stopped".into(), std::time::Duration::from_secs(5)),
     }
 }
 
@@ -3898,10 +3847,10 @@ fn has_native_picker() -> bool {
 }
 
 /// The first-launch screen (`welcome.rs`), shown when keet runs with no
-/// sources and no saved session. Returns the chosen folder — one with
+/// sources and no saved session, or one that does not open (`why`). Returns the chosen folder — one with
 /// something to play — or None if the user quit.
-pub fn run_first_launch_picker(kind: crate::theme::ThemeKind) -> Option<PathBuf> {
-    crate::welcome::run(kind, has_native_picker(), pick_folder_native, |p| {
+pub fn run_first_launch_picker(kind: crate::theme::ThemeKind, why: Option<&str>) -> Option<PathBuf> {
+    crate::welcome::run(kind, why, has_native_picker(), pick_folder_native, |p| {
         crate::playlist::build_playlist(p).map(|_| ()).map_err(|e| format!("{e}: {}", p.display()))
     })
 }
@@ -5321,6 +5270,29 @@ mod ui_tests {
             press(&state, &mut ui, &mut playlist, &[KeyCode::Char('u')]);
             assert_eq!(state.vu_kind(), want);
         }
+    }
+
+    /// Between two rounds of repeat-all the place is one past the end: a
+    /// server's list takes a second to read, under "track 3 of 2".
+    #[test]
+    fn the_wait_between_rounds_names_a_track_there_is() {
+        use crate::theme::ThemeKind;
+        let state = PlayerState::new();
+        let playlist = [crate::track::Track::from(PathBuf::from("/a")), crate::track::Track::from(PathBuf::from("/b"))];
+        let mut ui = UiState::new(Vec::new(), crate::metadata::MetadataCache::new(2));
+        state.total_tracks.store(2, Ordering::Relaxed);
+        state.repeat_mode.store(RepeatMode::All as u8, Ordering::Relaxed);
+        ui.current = 2;
+        state.current_track.store(2, Ordering::Relaxed);
+        for (kind, place) in [(ThemeKind::Classic, "track 2 of 2 · next a"), (ThemeKind::Minimal, "track 2 of 2"), (ThemeKind::HiFi, "TRACK 02 / 2")] {
+            state.set_theme(kind);
+            let rows = tui::testing::rows(&frame(&state, &mut ui, &playlist, 120, 40));
+            assert!(rows.iter().any(|r| r.contains(place)), "{kind:?}: {rows:#?}");
+        }
+        state.set_theme(ThemeKind::Classic);
+        state.toggle_viz_fullscreen();
+        let rows = tui::testing::rows(&frame(&state, &mut ui, &playlist, 120, 40));
+        assert!(rows[0].contains("[2/2]"), "{}", rows[0]);
     }
 
     #[test]
@@ -8748,6 +8720,20 @@ mod ui_tests {
         assert_eq!((ui.playlist_gen, ui.enqueue_count, ui.dirty), (gen, 1, false));
         assert_eq!(ui.active_status(), None);
         assert!(ui.rescan_quiet.is_none() && ui.rescan_receiver.is_none());
+    }
+
+    /// Its thread ended without an answer: "Rescanning…" just went away.
+    #[test]
+    fn a_rescan_that_dies_says_so() {
+        for quiet in [None, Some("home".to_string())] {
+            let (state, mut ui, mut playlist) = updating("abcd", &[]);
+            ui.rescan_receiver = Some(std::sync::mpsc::channel().1);
+            ui.rescan_quiet = quiet;
+            poll_rescan(&state, &mut ui, &mut playlist);
+            assert_eq!(playlist.len(), 4);
+            assert_eq!(ui.active_status().as_deref(), Some("list not updated: the rescan stopped"));
+            assert!(ui.rescan_quiet.is_none() && ui.rescan_receiver.is_none());
+        }
     }
 
     #[test]

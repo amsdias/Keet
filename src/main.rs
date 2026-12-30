@@ -600,7 +600,7 @@ fn load_initial_playlist(source_paths: &[crate::track::Source])
         }
     }
     if combined.is_empty() {
-        return Err("No audio files found".into());
+        return Err(if skipped.is_empty() { "No audio files found".into() } else { skipped.join("; ").into() });
     }
     // Deduplicate by canonical path (a server's playlist, alone, is as it is there)
     if !crate::playlist::keeps_repeats(source_paths) {
@@ -635,7 +635,7 @@ fn apply_resume_state(
     fx_presets: &[effects::EffectsPreset],
     cf_presets: &[crossfeed::CrossfeedPreset],
 ) -> i64 {
-    state.volume.store(rs.volume, Ordering::Relaxed);
+    state.volume.store(rs.volume.min(state::MAX_VOLUME), Ordering::Relaxed);
 
     // Restore EQ preset by name
     if let Some(idx) = eq_presets.iter().position(|p| p.name == rs.eq_preset) {
@@ -737,6 +737,25 @@ fn apply_config(
             state.crossfeed_preset_index.store(idx, Ordering::Relaxed);
         }
     }
+}
+
+/// The names in config.json that mean nothing: each is passed over, and said
+/// at startup.
+fn unknown_names(config: &config::Config, eq_presets: &[eq::EqPreset], cf_presets: &[crossfeed::CrossfeedPreset]) -> Vec<String> {
+    let mut bad = Vec::new();
+    let mut check = |key: &str, value: &Option<String>, known: &dyn Fn(&str) -> bool, what: &str| {
+        if let Some(name) = value.as_deref().filter(|n| !known(n)) {
+            bad.push(format!("{key} ({name:?} is {what})"));
+        }
+    };
+    check("theme", &config.theme, &|n| theme::ThemeKind::from_str(n).is_some(), "not classic, minimal or hifi");
+    check("viz", &config.viz, &|n| state::VizMode::from_str(n).is_some(), "not a visualization");
+    check("viz_style", &config.viz_style, &|n| state::VizStyle::from_str(n).is_some(), "not dots or bars");
+    check("vu_meter", &config.vu_meter, &|n| state::VuKind::from_str(n).is_some(), "not dorrough, vu or k14");
+    check("rg_mode", &config.rg_mode, &|n| RgMode::from_str(n).is_some(), "not track, album or off");
+    check("eq", &config.eq, &|n| eq_presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)), "not a preset");
+    check("crossfeed", &config.crossfeed, &|n| cf_presets.iter().any(|p| p.name.eq_ignore_ascii_case(n)), "not a preset");
+    bad
 }
 
 /// Open the output at `target_rate`: in exclusive mode switch the device to it
@@ -1298,11 +1317,6 @@ fn build_resume_state(
     }
 }
 
-/// Build a fresh audio + viz ring-buffer pair and output stream sized for
-/// `stream_rate`, updating `state.ring_capacity` to match. Used at initial setup
-/// and for every stream rebuild (exclusive rate switch, stream-error device swap)
-/// so those paths can't drift apart. Returns the audio producer, viz consumer, and
-/// stream; the caller calls `stream.play()`.
 /// Audio producer, viz consumer, output stream, and the rate the stream
 /// ACTUALLY runs at, returned by `rebuild_stream`. The rate is part of the
 /// result because the fallback path can land on a different rate than the one
@@ -1310,6 +1324,11 @@ fn build_resume_state(
 /// resampling for the rejected rate, playing everything off-speed.
 type StreamParts = (rtrb::Producer<f32>, rtrb::Consumer<f32>, audio::Output, u32);
 
+/// Build a fresh audio + viz ring-buffer pair and output stream sized for
+/// `stream_rate`, updating `state.ring_capacity` to match. Used at initial setup
+/// and for every stream rebuild (exclusive rate switch, stream-error device swap)
+/// so those paths can't drift apart. Returns the audio producer, viz consumer, and
+/// stream; the caller calls `stream.play()`.
 fn rebuild_stream(
     device: &cpal::Device,
     stream_rate: u32,
@@ -1624,10 +1643,6 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         audio::list_output_devices(&host, opts.verbose);
         return Ok(());
     }
-    if let Some(name) = &opts.unknown_theme {
-        eprintln!("Unknown theme '{}' (expected: classic, minimal, hifi)", name);
-    }
-
     // Persistent user preferences (config.json) — applies on every launch.
     // Read before the sources: `home:` is a source only once `home` is a
     // configured server.
@@ -1654,12 +1669,23 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut missing_saved: Vec<String> = Vec::new();
     // Saved server sources whose server is no longer configured.
     let mut gone_servers: Vec<String> = Vec::new();
-    // The picker comes up with no session, and when none of the session's
-    // sources is on disk (a drive unplugged, or a relative path saved by an
-    // older Keet and resumed from another folder, as a Start menu shortcut
-    // does): exiting closed the shortcut's window before the error could be read.
+    // The picker comes up with no session, and when the session's sources are
+    // gone or cannot be read (a drive unplugged, a server off): exiting closed
+    // a Start menu shortcut's window before the error could be read.
     let mut picked = false;
-    let (source_paths, shuffle, repeat_mode) = if opts.resume {
+    // The folder chosen there, with what was typed. The configured theme
+    // colours the screen (the session's is restored later, with its other
+    // settings). None: quit, a choice and not an error.
+    let repeat_typed = if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off };
+    let pick = |why: Option<String>| {
+        let kind = opts.theme
+            .or_else(|| app_config.theme.as_deref().and_then(theme::ThemeKind::from_str))
+            .unwrap_or(theme::ThemeKind::Classic);
+        let why = why.map(|w| ansi::sanitize_display(&format!("Last session: {w}")));
+        ui::run_first_launch_picker(kind, why.as_deref())
+            .map(|p| (vec![crate::track::Source::from(p)], opts.shuffle, repeat_typed))
+    };
+    let (mut source_paths, mut shuffle, mut repeat_mode) = if opts.resume {
         let resumed = resume_state_loaded.as_ref().and_then(|rs| {
             let (paths, missing, gone) = saved_sources(&rs.source_paths, &names, |p| p.exists());
             missing_saved = missing;
@@ -1679,33 +1705,27 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             Some(r) => r,
             None => {
                 picked = true;
-                // The configured theme colours the screen (the session's
-                // theme is restored later, with its other settings).
-                let kind = opts.theme
-                    .or_else(|| app_config.theme.as_deref().and_then(theme::ThemeKind::from_str))
-                    .unwrap_or(theme::ThemeKind::Classic);
-                // Typed --shuffle / --repeat apply to the folder chosen here
-                // too (they were dropped). Quitting the screen is a choice,
-                // not an error: no usage text, exit code 0.
-                match ui::run_first_launch_picker(kind) {
-                    Some(p) => (vec![p.into()], opts.shuffle, if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off }),
+                let missing = std::mem::take(&mut missing_saved).into_iter().map(|p| format!("not found: {p}"));
+                let why = missing.chain(std::mem::take(&mut gone_servers)).collect::<Vec<_>>();
+                match pick((!why.is_empty()).then(|| why.join("; "))) {
+                    Some(chosen) => chosen,
                     None => return Ok(()),
                 }
             }
         }
     } else {
-        let repeat = if opts.repeat { state::RepeatMode::All } else { state::RepeatMode::Off };
         // A path that is not valid UTF-8 cannot spell a server name.
         let sources = opts.sources.iter()
             .map(|p| p.to_str().map_or_else(|| p.clone().into(), |t| crate::track::parse_source(t, &names)))
             .collect::<Vec<crate::track::Source>>();
-        (sources, opts.shuffle, repeat)
+        (sources, opts.shuffle, repeat_typed)
     };
+    let mut ignored = opts.ignored.clone();
     let hq_resampler = opts.hq_resampler;
     let eq_arg = opts.eq.clone();
     let fx_arg = opts.fx.clone();
     let crossfade_secs = opts.crossfade_secs;
-    let rg_mode: RgMode = opts.rg_mode;
+    let rg_mode = opts.rg_mode;
     let device_arg: Option<String> = opts.device.clone();
     let exclusive = opts.exclusive;
     // A half-block cover is nothing but colour: with NO_COLOR it would be a
@@ -1718,7 +1738,16 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // the producer, the tab panel's onset decode all make DSD decoders).
     dsd::decoder::set_pcm_settings(app_config.dsd_pcm_rate(), app_config.dsd_filter(), app_config.dsd_gain_db());
 
-    let (mut playlist, skipped_sources, copied_sources) = load_initial_playlist(&source_paths)?;
+    let loaded = match load_initial_playlist(&source_paths) {
+        Err(why) if opts.resume && !picked => {
+            picked = true;
+            let Some(chosen) = pick(Some(why.to_string())) else { return Ok(()) };
+            (source_paths, shuffle, repeat_mode) = chosen;
+            load_initial_playlist(&source_paths)
+        }
+        loaded => loaded,
+    };
+    let (mut playlist, skipped_sources, copied_sources) = loaded?;
     let mut resume_at = resume_state_loaded.as_ref().and_then(|rs| resume_start(&playlist, &rs.track_path, &names));
     // Shuffled with the resumed track first: left where the shuffle put it,
     // the tracks before it never played.
@@ -1753,8 +1782,14 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         state.effects_preset_index.store(idx, Ordering::Relaxed);
     }
 
+    for (option, wanted, found) in [("--eq", &eq_arg, eq_arg_index), ("--fx", &fx_arg, fx_arg_index)] {
+        if let Some(name) = wanted.as_deref().filter(|_| found.is_none()) {
+            ignored.push(format!("{option} {name:?} (no such preset, nor a preset file)"));
+        }
+    }
+
     state.crossfade_secs.store(crossfade_secs, Ordering::Relaxed);
-    state.rg_mode.store(rg_mode as u8, Ordering::Relaxed);
+    state.rg_mode.store(rg_mode.unwrap_or(RgMode::Track) as u8, Ordering::Relaxed);
     state.exclusive.store(exclusive, Ordering::Relaxed);
 
     // Load crossfeed presets: built-ins plus any custom JSON in the config dir.
@@ -1792,8 +1827,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // Apply remaining config.json defaults. Each overrides the resumed value but
     // yields to an explicit CLI flag for the same setting.
-    let rg_flag = args.iter().any(|a| a == "--rg-mode");
-    apply_config(&state, &app_config, rg_flag, eq_arg.is_some(), &eq_presets, &cf_presets);
+    apply_config(&state, &app_config, rg_mode.is_some(), eq_arg_index.is_some(), &eq_presets, &cf_presets);
     // The Sixel cell size, settled before the first image is sized; a bad
     // value is named with the other config problems.
     let sixel_problem = match config::sixel_cell(app_config.sixel_cell.as_deref()) {
@@ -1816,8 +1850,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(idx) = fx_arg_index {
             state.effects_preset_index.store(idx, Ordering::Relaxed);
         }
-        if rg_flag {
-            state.rg_mode.store(rg_mode as u8, Ordering::Relaxed);
+        if let Some(m) = rg_mode {
+            state.rg_mode.store(m as u8, Ordering::Relaxed);
         }
     }
 
@@ -1872,15 +1906,9 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (docked, bad) = ui::docked_from_config(app_config.docked.as_deref().unwrap_or_default());
     ui.docked = docked;
     problems.extend(bad);
-    if let Some(style) = app_config.viz_style.as_deref() {
-        if state::VizStyle::from_str(style).is_none() {
-            problems.push(format!("viz_style ({style:?} is not dots or bars)"));
-        }
-    }
-    if let Some(meter) = app_config.vu_meter.as_deref() {
-        if state::VuKind::from_str(meter).is_none() {
-            problems.push(format!("vu_meter ({meter:?} is not dorrough, vu or k14)"));
-        }
+    problems.extend(unknown_names(&app_config, &eq_presets, &cf_presets));
+    if !ignored.is_empty() {
+        ui.queue_notice(format!("ignored {}", ignored.join(", ")), Duration::from_secs(8));
     }
     // Unreadable config values: each was skipped on its own (config::parse).
     for adjusted in &app_config.adjusted {
@@ -2406,6 +2434,33 @@ mod main_tests {
         // Entering HiFi with none set leaves it set too.
         state.set_theme(theme::ThemeKind::HiFi);
         assert_eq!(state.viz_mode(), state::VizMode::None);
+    }
+
+    /// Only a damaged state.json holds such a value; 5000 played as noise.
+    #[test]
+    fn a_saved_volume_stays_within_what_the_keys_allow() {
+        let state = PlayerState::new();
+        let rs: ResumeState = serde_json::from_str(r#"{"volume": 5000}"#).unwrap();
+        apply_resume_state(&state, &rs, &[], &[], &[]);
+        assert_eq!(state.volume.load(Ordering::Relaxed), state::MAX_VOLUME);
+    }
+
+    #[test]
+    fn a_name_in_config_json_that_means_nothing_is_said() {
+        let (eq, cf) = (eq::builtin_presets(), crossfeed::builtin_presets());
+        let named = |[theme, viz, viz_style, vu_meter, rg_mode, eq_name, crossfeed]: [&str; 7]| {
+            let some = |s: &str| Some(s.to_string());
+            let c = config::Config {
+                theme: some(theme), viz: some(viz), viz_style: some(viz_style), vu_meter: some(vu_meter),
+                rg_mode: some(rg_mode), eq: some(eq_name), crossfeed: some(crossfeed), ..Default::default()
+            };
+            unknown_names(&c, &eq, &cf).iter().map(|n| n.split(' ').next().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        assert_eq!(named(["hi-fi", "spectrun", "dot", "k15", "albun", "Nope", "loud"]),
+            ["theme", "viz", "viz_style", "vu_meter", "rg_mode", "eq", "crossfeed"]);
+        let preset = eq[1].name.to_uppercase();
+        assert!(named(["hifi", "polar", "bars", "k14", "album", &preset, "LIGHT"]).is_empty());
+        assert!(unknown_names(&config::Config::default(), &eq, &cf).is_empty());
     }
 
     #[test]

@@ -42,14 +42,14 @@ pub struct LibraryTree {
     pub artists: Vec<ArtistNode>,
 }
 
-/// Group tracks into artist → album → track, sorted artist→album→disc→track→title
-/// (case-insensitive for names). Untagged artist/album fall under
-/// "Unknown Artist" / "Unknown Album". Same-name artists/albums that differ only
-/// in case are merged, keeping the first-seen display spelling.
 /// (artist, album, disc_sort, track, title, playlist_index) — the flat rows we
 /// sort before folding into the nested tree.
 type BuildRow<'a> = (&'a str, &'a str, u32, Option<u32>, &'a str, usize);
 
+/// Group tracks into artist → album → track, sorted artist→album→disc→track→title
+/// (case-insensitive for names). Untagged artist/album fall under
+/// "Unknown Artist" / "Unknown Album". Same-name artists/albums that differ only
+/// in case are merged, keeping the first-seen display spelling.
 pub fn build(tags: &[TrackTags]) -> LibraryTree {
     // Names keep their display spelling; a parallel lowercase key drives
     // grouping/sorting so case variants merge and sort together.

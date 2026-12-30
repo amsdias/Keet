@@ -4,94 +4,69 @@
 //! missing or malformed file falls back to defaults — a broken config never
 //! blocks startup.
 
-use serde::Deserialize;
-
 /// User preferences. Every field is optional so a partial `config.json` is
 /// valid; absent keys fall back to Keet's built-in defaults / resume state.
-#[derive(Deserialize, Default, Debug)]
+#[derive(Default, Debug)]
 pub struct Config {
     /// Default UI theme: `"classic" | "minimal" | "hifi"`.
-    #[serde(default)]
     pub theme: Option<String>,
     /// Default visualization: `none | vu | spectrum | spectrum-vertical |
     /// oscilloscope | lissajous | polar | spectrogram | analysis | galaxy |
     /// cymatics`.
-    #[serde(default)]
     pub viz: Option<String>,
     /// Frames per second while a visualization moves (10–60, default 30).
     /// Still screens draw only when something changes.
-    #[serde(default)]
     pub viz_fps: Option<u32>,
     /// The visualization style: `dots` (braille) or `bars`.
-    #[serde(default)]
     pub viz_style: Option<String>,
     /// The VU visualization's meter: `dorrough`, `vu` or `k14`.
-    #[serde(default)]
     pub vu_meter: Option<String>,
     /// The panels docked into the player at startup: any of `playlist`,
     /// `lyrics`.
-    #[serde(default)]
     pub docked: Option<Vec<String>>,
     /// Mouse support (clicks, the wheel); off leaves the terminal's own
     /// text selection alone. Default on; `m` toggles it.
-    #[serde(default)]
     pub mouse: Option<bool>,
     /// The terminal's cell size in pixels, `[width, height]`, for Sixel images
     /// (the analysis spectrogram, the cover): replaces Keet's own guess
     /// (`viz::sixel_cell`). Too big makes an image overflow its block.
-    #[serde(default)]
     pub sixel_cell: Option<Vec<u32>>,
     /// Default ReplayGain mode: `track | album | off`.
-    #[serde(default)]
     pub rg_mode: Option<String>,
     /// Default EQ preset name (built-in or custom).
-    #[serde(default)]
     pub eq: Option<String>,
     /// Default crossfeed preset name: `off | light | medium | strong`.
-    #[serde(default)]
     pub crossfeed: Option<String>,
     /// Classic in truecolor (`classic_colors`) instead of the terminal's ANSI
     /// green / yellow / red. Off by default: ANSI follows the terminal's own
     /// palette, light backgrounds included.
-    #[serde(default)]
     pub classic_use_truecolor: bool,
     /// Save lyrics found on LRCLIB as a `.lrc` beside the track (synced
     /// ones, never over a file there). Off by default: Keet does not write
     /// into music folders unless asked.
-    #[serde(default)]
     pub save_lyrics_lrc: bool,
-    #[serde(default)]
     pub classic_colors: ClassicColors,
     /// The devices that take DSD over DoP (matched like `--device`).
-    #[serde(default)]
     pub dop_devices: Option<Vec<String>>,
     /// The devices played through their ASIO driver in exclusive mode
     /// (Windows; matched like `dop_devices`, against the driver too).
-    #[serde(default)]
     pub asio_devices: Option<Vec<String>>,
     /// DSD → PCM filter: `precise` (default), `minimum` or `standard`.
-    #[serde(default)]
     pub dsd_filter: Option<String>,
     /// DSD → PCM rate in kHz: 88.2, 176.4 or 352.8.
-    #[serde(default)]
     pub dsd_pcm_rate: Option<f64>,
     /// Gain for converted DSD, 0 to 6 dB in 0.5 dB steps.
-    #[serde(default)]
     pub dsd_gain_db: Option<f32>,
     /// Always stereo, even on a device with the channels for a multichannel
     /// file (a system set to 5.1, listened to on headphones).
-    #[serde(default)]
     pub downmix: Option<bool>,
     /// Music servers (Navidrome, Jellyfin …), played as `<name>:` sources.
-    #[serde(skip)]
     pub servers: Vec<ServerConfig>,
     /// Keys that were present but unreadable (wrong type), skipped one by
     /// one; shown on the status line at startup.
-    #[serde(skip)]
     pub problems: Vec<String>,
     /// Values taken, but not as written (a frame rate clamped to its
     /// range): each said on its own at startup.
-    #[serde(skip)]
     pub adjusted: Vec<String>,
 }
 
@@ -175,13 +150,10 @@ fn parse_servers(v: &serde_json::Value, problems: &mut Vec<String>) -> Vec<Serve
 
 /// Classic's three truecolor roles as `#RRGGBB`; any left out (or unreadable)
 /// keeps its default.
-#[derive(Deserialize, Default, Debug)]
+#[derive(Default, Debug)]
 pub struct ClassicColors {
-    #[serde(default)]
     pub highlight: Option<String>,
-    #[serde(default)]
     pub warning: Option<String>,
-    #[serde(default)]
     pub error: Option<String>,
 }
 

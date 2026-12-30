@@ -411,8 +411,6 @@ fn minimal_layout(term_w: usize, cover_enabled: bool) -> (usize, bool, bool, usi
     }
 }
 
-/// One SIGNAL row: "key" (dim, left) + value (fg or accent, right) padded
-/// to `width` columns.
 /// SIGNAL's output row: what reaches the DAC ("ASIO · 96.0k · 24-bit").
 fn output_value(state: &crate::state::PlayerState) -> String {
     let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
@@ -431,8 +429,7 @@ fn output_value(state: &crate::state::PlayerState) -> String {
 /// The meta line's format items: the track's place, depth and channels, the
 /// rate, then in exclusive mode the DAC's format.
 fn format_segments(state: &crate::state::PlayerState) -> Vec<String> {
-    let track_n = state.current_track.load(Ordering::Relaxed) + 1;
-    let track_total = state.total_tracks.load(Ordering::Relaxed);
+    let (track_n, track_total) = state.place();
     let src_rate = state.sample_rate.load(Ordering::Relaxed) as u32;
     let out_rate = state.output_rate.load(Ordering::Relaxed) as u32;
     let bits = state.bits_per_sample.load(Ordering::Relaxed);
@@ -475,6 +472,8 @@ fn format_segments(state: &crate::state::PlayerState) -> Vec<String> {
     segments
 }
 
+/// One SIGNAL row: "key" (dim, left) + value (fg or accent, right) padded
+/// to `width` columns.
 fn render_signal_row(p: &Palette, key: &str, value: &str, good: bool, width: usize) -> Line<'static> {
     let gap = width.saturating_sub(tui::width(key) + tui::width(value)).max(1);
     let mut l = LineBuf::new();

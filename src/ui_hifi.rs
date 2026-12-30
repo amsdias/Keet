@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, BorderType};
 use ratatui::Frame;
 
 use crate::eq::EQ_BANDS;
-use crate::state::{Hit, ViewMode};
+use crate::state::{Hit, ViewMode, MAX_VOLUME};
 use crate::theme::{palette, Palette, ThemeKind};
 use crate::tui::{self, Cols, LineBuf};
 use crate::state::UiState;
@@ -44,8 +44,6 @@ const VOL_SEGMENTS: usize = 3;
 const VOL_W: u16 = 7;
 /// The narrowest signal section worth drawing.
 const SIGNAL_MIN_W: u16 = 22;
-/// The volume's top (`state.volume_up` stops there); 100 is unity gain.
-const VOL_MAX: u32 = 150;
 /// The narrowest EQ unit: the scale and ten faders at their narrowest, and
 /// its box. Narrower, the top bands fell off its edge (still selectable),
 /// so the EQ is the dialog there.
@@ -209,8 +207,7 @@ fn draw_transport(f: &mut Frame, cx: &mut Ctx, r: Rect, p: &Palette) {
     let (artist, album) = cx.ui.metadata_cache.artist_album(idx);
 
     // Top border: K E E T │ ▶ PLAY · SHUF-ON · RPT-ALL  ...  TRACK 05 / 34
-    let track_n = idx + 1;
-    let track_total = state.total_tracks.load(Ordering::Relaxed);
+    let (track_n, track_total) = state.place();
     let shuffle_on = cx.ui.shuffle;
     let repeat_label = repeat_short(state.repeat_mode());
     // `‖`, not ⏸: that is also an emoji (a blue square, wider than its cell,
@@ -690,7 +687,7 @@ fn spectrum_dots(bands: &[f32; crate::state::SPECTRUM_BANDS], peaks: &[f32; crat
 fn volume_dots(vol: u32, rows: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
     const GAUGE_W: usize = 3;
     let total = VOL_SEGMENTS * 4;
-    let lit = (vol.min(VOL_MAX) as f32 / VOL_MAX as f32 * total as f32).round() as usize;
+    let lit = (vol.min(MAX_VOLUME) as f32 / MAX_VOLUME as f32 * total as f32).round() as usize;
     let pad = w.saturating_sub(GAUGE_W) / 2;
     let mut out = vec![Line::default()];
     for row in 0..VOL_SEGMENTS {
@@ -925,9 +922,6 @@ fn lamp_row(values: &[u32], lit: u32, label: impl Fn(u32) -> String, width: usiz
     l.into_line()
 }
 
-/// The signal section's rows, `w` columns: the output rate (what the DAC
-/// receives) and the source's bit depth as lamps; the effects, crossfeed
-/// and ReplayGain; the balance; the buffer.
 /// Whether the meter unit has its SIGNAL section in a window `window_w`
 /// columns wide (the unit spans it, borders inside).
 pub(crate) fn signal_shown(window_w: u16) -> bool {
@@ -1033,6 +1027,9 @@ fn depth_lamps(state: &crate::state::PlayerState, width: usize, p: &Palette) -> 
     }
 }
 
+/// The signal section's rows, `w` columns: the output rate (what the DAC
+/// receives) and the source's bit depth as lamps; the effects, crossfeed
+/// and ReplayGain; the balance; the buffer.
 fn signal_lines(cx: &Ctx, buf_pct: u32, w: usize, p: &Palette) -> Vec<Line<'static>> {
     let state = cx.state;
     let label = |l: &mut LineBuf, s: &str| {
@@ -1101,7 +1098,7 @@ fn signal_lines(cx: &Ctx, buf_pct: u32, w: usize, p: &Palette) -> Vec<Line<'stat
 fn volume_gauge(vol: u32, rows: usize, w: usize, p: &Palette) -> Vec<Line<'static>> {
     const STEPS: [char; 6] = ['▁', '▂', '▃', '▄', '▅', '▆'];
     const GAUGE_W: usize = 3;
-    let per = VOL_MAX as f32 / VOL_SEGMENTS as f32;
+    let per = MAX_VOLUME as f32 / VOL_SEGMENTS as f32;
     let pad = w.saturating_sub(GAUGE_W) / 2;
     let mut out = vec![Line::default()];
     for seg in (0..VOL_SEGMENTS).rev() {

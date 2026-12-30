@@ -245,6 +245,9 @@ pub enum RgMode {
     Off = 2,
 }
 
+/// The loudest the volume goes, in percent.
+pub const MAX_VOLUME: u32 = 150;
+
 impl RgMode {
     pub fn from_u8(value: u8) -> Self {
         match value {
@@ -1053,9 +1056,16 @@ impl PlayerState {
         self.seek_request.store((secs * 1000.0).round() as i64, Ordering::Relaxed);
     }
 
+    /// "Track N of M" as every theme says it. Between two rounds of repeat-all
+    /// the index is one past the end.
+    pub fn place(&self) -> (usize, usize) {
+        let total = self.total_tracks.load(Ordering::Relaxed);
+        ((self.current_track.load(Ordering::Relaxed) + 1).min(total.max(1)), total)
+    }
+
     pub fn volume_up(&self) {
         let cur = self.volume.load(Ordering::Relaxed);
-        self.volume.store((cur + 5).min(150), Ordering::Relaxed);
+        self.volume.store((cur + 5).min(MAX_VOLUME), Ordering::Relaxed);
     }
     pub fn volume_down(&self) {
         let cur = self.volume.load(Ordering::Relaxed);
@@ -1065,9 +1075,6 @@ impl PlayerState {
         self.volume.load(Ordering::Relaxed) as f32 / 100.0
     }
 
-    /// The rate an exclusive-mode switch toward `desired` would actually land
-    /// on, starting from `current`. Without captured caps, assume the switch
-    /// succeeds.
     /// Set the ring's layout (and width) before an open.
     pub fn set_ring(&self, layout: &[crate::channels::Pos]) {
         if let Ok(mut l) = self.ring_layout.lock() {
@@ -1118,6 +1125,9 @@ impl PlayerState {
         Some(format!("the ASIO driver kept {got} Hz (another program may be playing through it): resampling"))
     }
 
+    /// The rate an exclusive-mode switch toward `desired` would actually land
+    /// on, starting from `current`. Without captured caps, assume the switch
+    /// succeeds.
     pub fn exclusive_target_rate(&self, desired: u32, current: u32) -> u32 {
         self.exclusive_caps
             .lock()

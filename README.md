@@ -663,14 +663,23 @@ src/
 ├── audio.rs        Audio stream, sample rate switching, CoreAudio FFI
 ├── wasapi_out.rs   Windows exclusive-mode output (WASAPI)
 ├── wasapi_logic.rs Its decisions (layouts, error codes), tested on every OS
+├── asio_out.rs     Windows ASIO output, one thread per driver
+├── asio_logic.rs   Its decisions, tested on every OS
+├── asio_sys.rs     The ASIO binding
+├── alsa_dsd_out.rs Linux native DSD output (ALSA)
+├── reserve.rs      Linux: asks the sound server for a card (D-Bus)
+├── channels.rs     Channel layouts, and where each channel goes
 ├── decode.rs       Continuous decoder thread, gapless playback, ReplayGain, resampling
 ├── gapless.rs      AAC-in-MP4 encoder delay and padding (iTunSMPB, edit list)
+├── codecs.rs       Every file format reader and decoder, in one place
+├── dsd/            DSD: DSF and DFF readers, conversion to PCM, DoP, native
 ├── signal.rs       The bit-perfect verdict (which stages alter the samples)
 ├── eq.rs           10-band parametric EQ (RBJ biquads: peak/shelf/cut), response curve, headroom
 ├── eq_ui.rs        EQ editor renderer (the dialog, and Hi-Fi's EQ unit)
 ├── effects.rs      Reverb, chorus, delay effects with preset loading
 ├── crossfeed.rs    Meier-style headphone crossfeed (level/cutoff/ITD, JSON presets)
 ├── fade.rs         Click-free preset changes for the DSP stages
+├── wide_dsp.rs     EQ, ReplayGain and limiter for multichannel streams
 ├── playlist.rs     Playlist builder, M3U reader/writer, rescan, shuffle
 ├── track.rs        A playlist entry (a file or a server's song), the sources
 ├── server.rs       What Keet asks of a music server, whichever kind it is
@@ -679,6 +688,7 @@ src/
 ├── catalog.rs      The configured servers and the songs they listed
 ├── saved_list.rs   Saved copies of slow servers' song lists
 ├── remote_reader.rs  Streaming a server's song (read-ahead, seeks, resuming)
+├── fake_http.rs    A small web server for the tests
 ├── playlist_panel.rs  The playlist panel: list + library tree, floating or docked
 ├── library.rs      Artist→album→track tree (build/filter/navigation) + shared renderer
 ├── metadata.rs     Tag reading (artist, title, album, track #, lyrics, ReplayGain), background scan
@@ -691,6 +701,8 @@ src/
 ├── cover.rs        Album cover decoding, Kitty/iTerm2/Sixel/half-block rendering
 ├── resume.rs       Resume state persistence (save/restore sessions)
 ├── welcome.rs      First-launch screen (animated ripples, folder prompt)
+├── whats_new.rs    The release notes in the app
+├── trace.rs        KEET_TRACE's log file
 ├── viz.rs          VizAnalyser, StatsMonitor, spectrum/oscilloscope/lissajous/spectrogram rendering
 ├── viz_polar.rs    Polar spectrum (each channel's bands round a circle)
 ├── viz_galaxy.rs   Galaxy visualization (motion driven by loudness, bass, beats)
@@ -700,6 +712,7 @@ src/
 ├── tui.rs          ratatui plumbing: backend, styled-line building, image placement
 ├── hints.rs        Key bars whose keys the mouse can press
 ├── text_input.rs   The one-line text field (search, save as, open path)
+├── input.rs        Reading keys; puts a paste back together on Windows
 ├── ansi.rs         Display width, cutting and fitting lines, sanitising text
 ├── ui.rs           Render dispatch, dialogs, docking, keyboard and mouse input, playlist editing
 ├── ui_classic.rs   Classic theme: the player view

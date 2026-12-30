@@ -35,7 +35,7 @@ pub struct Options {
     pub eq: Option<String>,
     pub fx: Option<String>,
     pub crossfade_secs: u32,
-    pub rg_mode: RgMode,
+    pub rg_mode: Option<RgMode>,
     pub device: Option<String>,
     pub exclusive: bool,
     /// `--dop`: the device played on takes DoP, for this run only (never
@@ -46,8 +46,8 @@ pub struct Options {
     pub asio: bool,
     pub cover: bool,
     pub theme: Option<ThemeKind>,
-    /// A `--theme` value that names no theme (warned about, then ignored).
-    pub unknown_theme: Option<String>,
+    /// Options whose value names nothing, each said on the screen.
+    pub ignored: Vec<String>,
 }
 
 impl Default for Options {
@@ -67,14 +67,14 @@ impl Default for Options {
             eq: None,
             fx: None,
             crossfade_secs: 0,
-            rg_mode: RgMode::Track,
+            rg_mode: None,
             device: None,
             exclusive: false,
             dop: false,
             asio: false,
             cover: true,
             theme: None,
-            unknown_theme: None,
+            ignored: Vec::new(),
         }
     }
 }
@@ -126,10 +126,11 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
                     .ok_or_else(|| format!("--crossfade takes a whole number of seconds from 0 to {MAX_CROSSFADE_SECS}, not {v:?}"))?;
             }
             "--rg-mode" => {
-                o.rg_mode = match value().map(|v| v.to_lowercase()).as_deref() {
-                    Some("album") => RgMode::Album,
-                    Some("off") => RgMode::Off,
-                    _ => RgMode::Track,
+                if let Some(v) = value() {
+                    o.rg_mode = RgMode::from_str(&v);
+                    if o.rg_mode.is_none() {
+                        o.ignored.push(format!("--rg-mode {v:?} (not track, album or off)"));
+                    }
                 }
             }
             "--device" => o.device = value(),
@@ -137,7 +138,7 @@ pub fn parse(args: &[OsString]) -> Result<Options, String> {
                 if let Some(v) = value() {
                     match ThemeKind::from_str(&v) {
                         Some(t) => o.theme = Some(t),
-                        None => o.unknown_theme = Some(v),
+                        None => o.ignored.push(format!("--theme {v:?} (not classic, minimal or hifi)")),
                     }
                 }
             }
@@ -232,7 +233,6 @@ pub const KEYS: &[(&str, &[(&str, &str)])] = &[
     ]),
 ];
 
-/// The `--help` text.
 /// `--dop` in the help: what it is, and how to find out whether a DAC
 /// takes it (Keet cannot ask: no OS reports DoP support).
 pub const DOP_HELP: &str = "      --dop              With --exclusive: this DAC takes DSD over DoP (this run only;
@@ -243,6 +243,7 @@ pub const DOP_HELP: &str = "      --dop              With --exclusive: this DAC 
 pub const ASIO_HELP: &str = "      --asio             With --exclusive: play this device through its ASIO driver (this run only;
                          config.json asio_devices names devices for good)";
 
+/// The `--help` text.
 pub fn print_help() {
     println!("\x1B[1mKeet\x1B[0m {VERSION} — Terminal audio player with real-time visualization and parametric EQ");
     println!();
@@ -310,7 +311,7 @@ mod tests {
     fn no_arguments_resumes_the_saved_session() {
         let o = opts("").unwrap();
         assert!(o.resume && o.sources.is_empty());
-        assert_eq!(o.rg_mode, RgMode::Track);
+        assert_eq!(o.rg_mode, None);
         assert!(o.cover && !o.exclusive && !o.shuffle);
     }
 
@@ -347,7 +348,7 @@ mod tests {
         assert_eq!(o.eq.as_deref(), Some("Rock"));
         assert_eq!(o.fx.as_deref(), Some("Hall"));
         assert_eq!(o.crossfade_secs, 5);
-        assert_eq!(o.rg_mode, RgMode::Album);
+        assert_eq!(o.rg_mode, Some(RgMode::Album));
         assert_eq!(o.device.as_deref(), Some("FiiO"));
         assert_eq!(o.theme, Some(ThemeKind::HiFi));
         assert_eq!(o.sources, [PathBuf::from("song.flac")]);
@@ -365,10 +366,12 @@ mod tests {
     #[test]
     fn lenient_values_fall_back_to_defaults() {
         let o = opts("--rg-mode loud --theme neon a.mp3").unwrap();
-        assert_eq!(o.rg_mode, RgMode::Track);
-        assert_eq!(o.theme, None);
-        assert_eq!(o.unknown_theme.as_deref(), Some("neon"));
-        assert_eq!(opts("--rg-mode off a.mp3").unwrap().rg_mode, RgMode::Off);
+        assert_eq!((o.rg_mode, o.theme), (None, None));
+        // Both are said on the screen: a plain message there was wiped by the
+        // first frame, and `loud` said nothing at all.
+        assert_eq!(o.ignored, ["--rg-mode \"loud\" (not track, album or off)", "--theme \"neon\" (not classic, minimal or hifi)"]);
+        let o = opts("--rg-mode off a.mp3").unwrap();
+        assert_eq!((o.rg_mode, o.ignored.len()), (Some(RgMode::Off), 0));
     }
 
     #[test]

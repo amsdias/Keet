@@ -2234,10 +2234,6 @@ fn analysis_sixel_palette() -> &'static [(u8, u8, u8)] {
     })
 }
 
-/// See `render_spectrogram_analysis_body`. A window too narrow to hold the
-/// image (or the half-block grid) gets blank rows: a picture cannot be cut to
-/// width the way text can — a Kitty/Sixel image placed wider than the window
-/// overflows it whatever the text around it says.
 /// What the analysis spectrogram draws this frame.
 #[derive(Clone)]
 pub enum AnalysisOut {
@@ -2260,6 +2256,10 @@ impl AnalysisOut {
 /// the width, the axis and the rows.
 type AnalysisKey = (u64, usize, bool, usize);
 
+/// See `render_spectrogram_analysis_body`. A window too narrow to hold the
+/// image (or the half-block grid) gets blank rows: a picture cannot be cut to
+/// width the way text can — a Kitty/Sixel image placed wider than the window
+/// overflows it whatever the text around it says.
 pub fn render_spectrogram_analysis(analyser: &VizAnalyser, width: usize, log_axis: bool, paused: bool, rows: usize, force: bool) -> AnalysisOut {
     let out = render_spectrogram_analysis_body(analyser, width, log_axis, paused, rows, force);
     let fits = match &out {
@@ -2471,10 +2471,6 @@ fn analysis_is_sixel() -> bool {
     )
 }
 
-/// Decide the analysis-spectrogram render geometry for a graphics protocol:
-/// `Some((w, h))` = render the image that big; `None` = half-block fallback.
-/// Sixel sizing uses the probed terminal cell metrics when available
-/// (pixel-exact block fill), else the conservative 8×16 px floor.
 /// Whether this protocol renders a pixel image, and so carries the frequency
 /// legend INSIDE it rather than as prefix text. Must agree with
 /// `analysis_image_geometry_with` returning `Some` — a mismatch either strands
@@ -2514,6 +2510,8 @@ fn sixel_cell_for(configured: Option<(usize, usize)>, windows_terminal: bool) ->
     configured.unwrap_or(if windows_terminal { WINDOWS_TERMINAL_SIXEL_CELL } else { SIXEL_CELL_FLOOR })
 }
 
+/// Decide the analysis-spectrogram render geometry for a graphics protocol:
+/// `Some((w, h))` = render the image that big; `None` = half-block fallback.
 fn analysis_image_geometry(
     protocol: crate::cover::GraphicsProtocol,
     cols: usize,
@@ -2549,9 +2547,8 @@ fn analysis_image_geometry_with(
         // hop history is still stretched across the width (logical_cols stays
         // at SPECTRO_ANALYSIS_COLS), so depth is unchanged.
         GP::Kitty => Some((cols * cell.0, rows * cell.1)),
-        // Sixel renders 1:1 pixels with no scaling. `cell` is the probed cell
-        // size (pixel-exact fill) or the conservative 8×16 floor when the
-        // CSI 16 t probe got no answer. Overflowing the reserved block is
+        // Sixel renders 1:1 pixels with no scaling, `cell` (`sixel_cell`) a
+        // terminal cell. Overflowing the reserved block is
         // catastrophic — an image whose bottom edge passes the screen bottom
         // triggers sixel auto-scroll EVERY frame (status line marches up
         // forever) — while underfilling just leaves blank cells at the

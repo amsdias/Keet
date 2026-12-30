@@ -198,6 +198,24 @@ pub struct PlayerSetup {
     pub exclusive_away: Option<String>,
 }
 
+/// How long repeat-all waits before the next round when the last one found
+/// nothing it could play.
+const ROUND_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long the music waits for the sources to be read again between two
+/// rounds. Longer (a silent server, a big library on a slow drive), the round
+/// starts with the list as it is and the reading goes on behind it.
+const REREAD_WAIT: Duration = Duration::from_secs(5);
+
+/// A new round of repeat-all tries every file again (one that would not open
+/// may be on a drive that is back). Returns how long to wait before it: a
+/// round that played nothing would spin.
+fn new_round(state: &PlayerState, playlist: &[crate::track::Track]) -> Duration {
+    let none_played = playlist.iter().all(|t| state.is_unplayable(t));
+    state.forget_unplayable(false);
+    if none_played { ROUND_PAUSE } else { Duration::ZERO }
+}
+
 impl Player {
     pub fn new(s: PlayerSetup) -> Self {
         let stream_rate = s.stream_rate;
@@ -792,9 +810,12 @@ impl Player {
             (self.ui.sources.clone(), self.playlist.clone(), self.ui.removed_paths.clone());
         let (sources_then, playlist_then, removed_then) = (sources.clone(), current.clone(), removed.len());
         let (tx, rx) = std::sync::mpsc::channel();
+        let pause = new_round(&self.state, &self.playlist);
         thread::spawn(move || {
+            thread::sleep(pause);
             let _ = tx.send(next_cycle(&sources, &current, &removed));
         });
+        let give_up = Instant::now() + pause + REREAD_WAIT;
         let mut next = loop {
             match rx.try_recv() {
                 Ok(list) => break list,
@@ -809,6 +830,16 @@ impl Player {
                     // the playlist, and this rebuild is of the old one.
                     if self.ui.sources != sources_then {
                         return true;
+                    }
+                    // A track picked meanwhile plays now, from this list.
+                    if self.state.jump_to_track.load(Ordering::Relaxed) >= 0 {
+                        break self.playlist.clone();
+                    }
+                    if Instant::now() >= give_up {
+                        if self.ui.rescan_receiver.is_none() {
+                            ui::update_in_background(&mut self.ui, &self.playlist, &sources_then);
+                        }
+                        break self.playlist.clone();
                     }
                     self.paint_wait_frame();
                     thread::sleep(Duration::from_millis(20));
@@ -2179,15 +2210,6 @@ impl Player {
         crate::term::flush();
     }
 
-    /// Detect an endpoint change the stream never reported.
-    ///
-    /// Unplugging a device does not always raise a stream error: WASAPI
-    /// shared mode reroutes the stream to the new default endpoint
-    /// transparently, so playback carries on and the error callback never
-    /// fires — leaving the header naming a device that is no longer producing
-    /// sound. Only meaningful when we follow the default (an explicit
-    /// --device stays put), and polled at ~1 Hz because enumerating endpoints
-    /// is a COM call.
     /// While exclusive mode's device is unplugged, look for it every 2 s by
     /// its id (not its name, nor the system default, which need not come
     /// back to it); found, a recovery reopens it exclusively and playback
@@ -2260,6 +2282,15 @@ impl Player {
         }
     }
 
+    /// Detect an endpoint change the stream never reported.
+    ///
+    /// Unplugging a device does not always raise a stream error: WASAPI
+    /// shared mode reroutes the stream to the new default endpoint
+    /// transparently, so playback carries on and the error callback never
+    /// fires — leaving the header naming a device that is no longer producing
+    /// sound. Only meaningful when we follow the default (an explicit
+    /// --device stays put), and polled at ~1 Hz because enumerating endpoints
+    /// is a COM call.
     fn follow_default_device(&mut self) {
         // The OS rerouted our default-device stream (cpal DeviceChanged, e.g.
         // AirPods connecting). The stream is STILL PLAYING on the new output
@@ -2942,6 +2973,21 @@ impl ServerHold {
 #[cfg(test)]
 mod tests {
     use super::{scrobble_due, Buffering};
+
+    /// A drive that dropped out for a few seconds: its songs stayed passed
+    /// over for good, and repeat-all played the one song it still had.
+    #[test]
+    fn a_new_round_tries_every_file_again() {
+        let state = crate::state::PlayerState::new();
+        let list = ["/a", "/b"].map(|p| crate::track::Track::from(std::path::PathBuf::from(p)));
+        state.mark_unplayable(&list[1], false);
+        assert_eq!(super::new_round(&state, &list), super::Duration::ZERO);
+        assert!(!state.is_unplayable(&list[1]));
+        // Nothing in the list played: a breath first, or the rounds spin.
+        list.iter().for_each(|t| state.mark_unplayable(t, false));
+        assert_eq!(super::new_round(&state, &list), super::ROUND_PAUSE);
+        assert!(!list.iter().any(|t| state.is_unplayable(t)));
+    }
 
     #[test]
     fn a_play_is_told_once_and_counted_once() {

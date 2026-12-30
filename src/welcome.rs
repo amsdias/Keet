@@ -114,6 +114,8 @@ pub struct View<'a> {
     pub native: bool,
     pub mode: &'a Mode,
     pub note: Option<&'a Note>,
+    /// Why the last session did not open; None when there is none.
+    pub why: Option<&'a str>,
 }
 
 /// How far the scene has faded in `t` seconds after it opened: 0 → 1,
@@ -220,8 +222,10 @@ fn text_lines(view: &View, width: usize, big: bool, t: f32, fade: f32) -> Vec<Li
         lines.push(l.into_line());
     }
     lines.push(Line::default());
-    let situation = "No music given, and no session to resume.";
-    lines.push(tui::line(truncate_plain(situation, width), p.dim));
+    match view.why {
+        Some(why) => lines.extend(tui::wrap(why, width.min(70)).into_iter().map(|l| tui::line(l, p.danger))),
+        None => lines.push(tui::line(truncate_plain("No music given, and no session to resume.", width), p.dim)),
+    }
     lines.push(Line::default());
     match view.mode {
         Mode::Keys => {
@@ -435,6 +439,7 @@ fn dirs_home() -> Option<PathBuf> {
 }
 
 /// Run the screen until a folder is chosen (Some) or the user quits (None).
+/// `why` is said on it: the reason the last session did not open.
 /// Owns the terminal while it runs: raw mode, the alternate screen and a
 /// hidden cursor, all given back before it returns. `check` says why a
 /// path has nothing to play (Err): the screen stays, the path still typed
@@ -442,6 +447,7 @@ fn dirs_home() -> Option<PathBuf> {
 /// its own thread (`pick_folder`), the screen still drawn meanwhile.
 pub fn run(
     kind: ThemeKind,
+    why: Option<&str>,
     native: bool,
     pick_folder: fn() -> Option<PathBuf>,
     check: impl Fn(&std::path::Path) -> Result<(), String>,
@@ -477,7 +483,7 @@ pub fn run(
     };
 
     let chosen = 'screen: loop {
-        let view = View { kind, palette, native, mode: &mode, note: note.as_ref() };
+        let view = View { kind, palette, native, mode: &mode, note: note.as_ref(), why };
         let t = opened.elapsed().as_secs_f32();
         crate::term::out!("\x1B[?2026h");
         let _ = term.draw(|f| {
@@ -609,7 +615,18 @@ mod tests {
     }
 
     fn view<'a>(mode: &'a Mode, note: Option<&'a Note>, kind: ThemeKind) -> View<'a> {
-        View { kind, palette: crate::theme::palette(kind), native: true, mode, note }
+        View { kind, palette: crate::theme::palette(kind), native: true, mode, note, why: None }
+    }
+
+    /// A session that could not be opened is why the screen is up: the whole
+    /// reason shows, over as many lines as it takes.
+    #[test]
+    fn the_reason_a_session_did_not_open_is_shown_whole() {
+        let why = "Last session: home: cannot reach http://192.168.1.20:4533 (connection refused)";
+        let v = View { why: Some(why), ..view(&Mode::Keys, None, ThemeKind::Classic) };
+        let shown = plain(&text_lines(&v, 40, false, 1.0, 1.0)).join(" ");
+        assert!(shown.contains(why), "{shown:?}");
+        assert!(!shown.contains("no session"), "{shown:?}");
     }
 
     fn plain(lines: &[Line]) -> Vec<String> {
